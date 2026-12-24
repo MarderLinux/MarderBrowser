@@ -1,7 +1,8 @@
 # Marder Browser design
 
-Target: MarderLinux. Review date: 2026-12-24. Windows runs upstream smoke
-tests only. This document describes the intended product and release checks.
+First target: MarderLinux. Review date: 2026-12-24. Windows currently
+runs upstream smoke tests. See the [platform roadmap](platforms.md)
+for later ports. This document describes the intended product and release checks.
 
 ## Base and maintenance
 
