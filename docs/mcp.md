@@ -75,3 +75,9 @@ On MarderLinux also check a real client, panel visibility and
 keyboard focus, rejection, stop during a pending action, restart after a
 crash, user profile isolation and an upgrade. Inspect downloads and
 background traffic before release.
+
+# Page inspection limits
+
+Page reads inspect at most 2,000 candidate controls and 20,000 text nodes.
+Results contain up to 100 controls and 24,000 characters of text. Pages with
+many hidden nodes may produce incomplete results. Read again after navigation.

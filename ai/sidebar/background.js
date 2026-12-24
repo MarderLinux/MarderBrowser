@@ -4,7 +4,8 @@ function capturePage() {
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const lines = [];
   let length = 0;
-  while (length < 40000 && walker.nextNode()) {
+  let visited = 0;
+  while (length < 40000 && visited++ < 20000 && walker.nextNode()) {
     const parent = walker.currentNode.parentElement;
     if (!parent || parent.closest('script,style,noscript,svg,[hidden],[aria-hidden="true"],input,textarea,select,iframe,canvas,video,audio,form,button,[contenteditable]') ||
         !parent.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;

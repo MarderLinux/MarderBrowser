@@ -26,6 +26,20 @@ test("capture excludes hidden and form text and limits the rendered page", () =>
   assert.ok(!result.text.includes("hidden") && !result.text.includes("form value"));
 });
 
+test("capture bounds work on pages with many hidden text nodes", () => {
+  let visited = 0;
+  const walker = { nextNode() { visited++; return true; },
+    currentNode: { parentElement: { closest: () => null, checkVisibility: () => false } } };
+  const context = {
+    browser: { runtime: { onMessage: { addListener() {} } } },
+    document: { body: {}, title: "Fixture", createTreeWalker: () => walker },
+    NodeFilter: { SHOW_TEXT: 4 }, location: { href: "http://localhost/page" },
+  };
+  runInNewContext(source, context);
+  assert.equal(runInNewContext("capturePage().text", context), "");
+  assert.equal(visited, 20000);
+});
+
 test("capture requires the extension, an active matching tab and host permission", async () => {
   let listener;
   let allowed = true;

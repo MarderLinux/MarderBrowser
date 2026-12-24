@@ -67,7 +67,9 @@ function inPage(origin, operation, index, input) {
     const items = [];
     const controls = [];
     const elements = document.querySelectorAll("a[href],button,input,textarea,[role=button]");
+    let inspected = 0;
     for (const element of elements) {
+      if (inspected++ >= 2000) break;
       const description = describe(element);
       if (!description) continue;
       items.push({ element, description });
@@ -78,7 +80,8 @@ function inPage(origin, operation, index, input) {
     const lines = [];
     let length = 0;
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    while (length < 24000 && walker.nextNode()) {
+    let visited = 0;
+    while (length < 24000 && visited++ < 20000 && walker.nextNode()) {
       const parent = walker.currentNode.parentElement;
       if (!parent || parent.closest("script,style,noscript,textarea,select,[contenteditable],[hidden],[aria-hidden=true]")) continue;
       if (!visible(parent)) continue;

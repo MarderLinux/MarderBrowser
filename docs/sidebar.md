@@ -5,7 +5,8 @@ and translation. It has no default provider and sends nothing until the user
 reviews the complete request and selects Send. The source and response are
 rendered as text. Web content is untrusted.
 Page capture excludes hidden elements and form controls and limits the text
-to 40,000 characters. Review the request for sensitive information before sending.
+to 40,000 characters and 20,000 text nodes. Large pages may be incomplete.
+Review the request for sensitive information before sending.
 
 Enter a complete OpenAI-compatible chat completions URL and model in settings.
 HTTPS and loopback HTTP services are supported. An optional key is stored
