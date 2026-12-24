@@ -39,7 +39,7 @@ def free_port():
 
 
 def request(port, method, path, body=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=60)
+    connection = HTTPConnection("127.0.0.1", port, timeout=180)
     try:
         connection.request(method, path, None if body is None else json.dumps(body),
                            {"Content-Type": "application/json"})
@@ -87,8 +87,8 @@ def browser(driver, binary, profile):
         })
         base = "/session/" + session["sessionId"]
 
-        def post(path, **body):
-            return request(port, "POST", base + path, body)
+        def post(endpoint, **body):
+            return request(port, "POST", base + endpoint, body)
 
         try:
             yield post

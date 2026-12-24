@@ -3,7 +3,6 @@
 import argparse
 import json
 from pathlib import Path
-import shutil
 import tempfile
 import time
 from zipfile import ZipFile
@@ -23,15 +22,13 @@ def main():
         root = Path(temp)
         profile = root / "profile"
         profile.mkdir()
-        binary_dir = root / "browser"
-        shutil.copytree(args.firefox.resolve().parent, binary_dir)
         addon = root / "helper.xpi"
         source = ROOT / "ai" / "sidebar"
         with ZipFile(addon, "w") as archive:
             for path in source.iterdir():
                 if path.is_file():
                     archive.write(path, path.name)
-        with browser(args.driver.resolve(), binary_dir / args.firefox.name, profile) as post:
+        with browser(args.driver.resolve(), args.firefox.resolve(), profile) as post:
             assert post("/moz/addon/install", path=str(addon), temporary=True) == ADDON_ID
             uuid = None
             for _ in range(50):
@@ -48,6 +45,18 @@ def main():
                 time.sleep(0.1)
             assert uuid, "Extension UUID missing"
             base = "moz-extension://" + uuid + "/"
+            post("/url", url=base + "sidebar.html")
+            empty = post("/execute/async", args=[], script="""
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                  for (let i = 0; i < 50; i++) {
+                    if (document.querySelector("main a")) return done(true);
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                  }
+                  done(false);
+                })();
+            """)
+            assert empty, "Empty sidebar must link to settings"
             post("/url", url=base + "settings.html")
             saved = post("/execute/async", args=[], script="""
                 const done = arguments[arguments.length - 1];

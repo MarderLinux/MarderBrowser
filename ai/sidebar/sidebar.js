@@ -220,7 +220,11 @@ async function providers() {
     const link = document.createElement("a");
     link.href = browser.runtime.getURL("settings.html");
     link.textContent = "KI-Dienst einrichten";
-    document.querySelector("main").insertBefore(link, $("capture"));
+    link.addEventListener("click", event => {
+      event.preventDefault();
+      browser.runtime.openOptionsPage();
+    });
+    $("capture").parentElement.before(link);
   }
 }
 
