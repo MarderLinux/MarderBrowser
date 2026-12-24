@@ -45,6 +45,8 @@ checks. They do not launch a browser. Verify actual toolbar clicks, multiple
 windows, cleanup and native host registration on MarderLinux.
 To check temporary extension installation on Windows or Linux, run
 `python3 -B tests/bau-browser.py "$firefox" "$geckodriver" "$work"`.
+Run `python3 -B tests/bau-profiles.py "$work"` to check simultaneous profile
+directories and cleanup after a simulated launcher error without starting browsers.
 
 ## Reproduce the comparison
 
