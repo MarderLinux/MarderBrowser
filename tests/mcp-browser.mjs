@@ -23,7 +23,8 @@ test("isolated ESR BiDi actions and stale controls", async t => {
   await once(server, "listening");
   t.after(() => server.close());
   const origin = "http://127.0.0.1:" + server.address().port;
-  const browser = await launch(binary, scratch, () => {}, { test: true });
+  let exitEvents = 0;
+  const browser = await launch(binary, scratch, () => { exitEvents++; }, { test: true });
   t.after(browser.stop);
   const { send } = browser;
   const context = (await send("browsingContext.getTree")).contexts[0].context;
@@ -110,6 +111,9 @@ test("isolated ESR BiDi actions and stale controls", async t => {
     return true;
   };
   await assert.rejects(action("click", "Apply"), /denied/);
-  await browser.stop();
+  const stopping = browser.stop();
+  assert.equal(browser.stop(), stopping);
+  await stopping;
+  assert.ok(exitEvents > 0);
   assert.deepEqual(await readdir(scratch), []);
 });
