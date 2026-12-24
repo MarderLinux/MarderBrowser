@@ -1,0 +1,46 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "Preferences": {
+      "browser.discovery.enabled": { "Value": false, "Status": "default" },
+      "browser.shell.checkDefaultBrowser": { "Value": false, "Status": "default" },
+      "browser.urlbar.sponsoredTopSites": { "Value": false, "Status": "default" },
+      "browser.aboutwelcome.enabled": { "Value": false, "Status": "default" },
+      "browser.startup.firstrunSkipsHomepage": { "Value": false, "Status": "default" }
+    },
+    "AIControls": {
+      "Default": { "Value": "blocked" }
+    },
+    "EnableTrackingProtection": {
+      "Value": true,
+      "Cryptomining": true,
+      "Fingerprinting": true,
+      "EmailTracking": true
+    },
+    "Homepage": { "StartPage": "none" },
+    "NewTabPage": false,
+    "SearchEngines": {
+      "Default": "DuckDuckGo",
+      "DefaultPrivate": "DuckDuckGo"
+    },
+    "SearchSuggestEnabled": false,
+    "FirefoxHome": {
+      "SponsoredTopSites": false,
+      "SponsoredStories": false,
+      "Stories": false
+    },
+    "FirefoxSuggest": {
+      "SponsoredSuggestions": false,
+      "OnlineEnabled": false
+    },
+    "ExtensionSettings": {
+      "uBlock0@raymondhill.net": {
+        "installation_mode": "force_installed",
+        "install_url": "file:///usr/lib/marder-browser/distribution/ublock_origin-1.78.2.xpi",
+        "default_area": "navbar",
+        "private_browsing": true
+      }
+    }
+  }
+}

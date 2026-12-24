@@ -3,6 +3,8 @@
 The browser of [MarderLinux](https://github.com/MarderLinux), for people and AI agents. It is based on Firefox ESR.
 
 See the [design and release checks](docs/design.md). Development is in progress.
+The [normal-mode test guide](docs/normal.md) covers staging and checking
+the browser defaults with a signed copy of uBlock Origin.
 
 ## What it will do
 
