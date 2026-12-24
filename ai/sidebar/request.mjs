@@ -19,7 +19,13 @@ export function destination(value) {
 
 export function grantPattern(value) {
   const url = new URL(destination(value));
-  return `${url.protocol}//${url.host}/*`;
+  return hostPattern(url.href);
+}
+
+export function hostPattern(value) {
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Unsupported page.");
+  return `${url.protocol}//${url.hostname}/*`;
 }
 
 function field(value, maximum) {

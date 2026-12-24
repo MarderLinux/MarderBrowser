@@ -1,4 +1,4 @@
-import { destination, grantPattern, preview } from "./request.mjs";
+import { destination, grantPattern, hostPattern, preview } from "./request.mjs";
 
 const $ = id => document.getElementById(id);
 const endpoint = $("provider");
@@ -11,6 +11,12 @@ const request = $("request");
 let page;
 let draft;
 let pageTab;
+let activeTab;
+
+async function refreshTab() {
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  activeTab = tab;
+}
 
 function clearDraft() {
   draft?.cancel();
@@ -42,8 +48,6 @@ async function message(tab, value) {
   return browser.runtime.sendMessage({
     ...value,
     tabId: tab.id,
-    endpoint: endpoint.value,
-    origin: new URL(endpoint.value).origin,
     pageOrigin: new URL(tab.url).origin,
   });
 }
@@ -52,10 +56,10 @@ async function capture() {
   clearDraft();
   status.textContent = "";
   try {
-    const tab = await selectedTab();
+    const tab = activeTab;
+    if (!tab?.url || !/^https?:/.test(tab.url)) throw new Error("Öffne zuerst eine normale Webseite.");
     const pageOrigin = new URL(tab.url).origin;
-    if (!await browser.permissions.contains({ origins: [pageOrigin + "/*"] }) &&
-        !await browser.permissions.request({ origins: [pageOrigin + "/*"] })) {
+    if (!await browser.permissions.request({ origins: [hostPattern(tab.url)] })) {
       throw new Error("Zugriff auf diese Seite wurde nicht freigegeben.");
     }
     const result = await message(tab, { kind: "capture" });
@@ -82,7 +86,7 @@ $("forget").addEventListener("click", () => {
   page = undefined;
   pageTab = undefined;
   if (source.dataset.origin) {
-    browser.permissions.remove({ origins: [source.dataset.origin + "/*"] });
+    browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
     delete source.dataset.origin;
   }
   source.textContent = "Keine Seite ausgewählt";
@@ -110,18 +114,17 @@ $("preview").addEventListener("click", async () => {
       endpoint: endpoint.value,
       page: page.selection || page.text,
     };
+    const target = destination(snapshot.endpoint);
+    if (!await browser.permissions.request({ origins: [grantPattern(target)] })) {
+      throw new Error("Zugriff auf diesen Empfänger wurde nicht freigegeben.");
+    }
     const tab = await selectedTab();
     if (tab.id !== snapshot.tab || tab.url !== snapshot.url) throw new Error("Die Seite hat sich geändert. Lies sie bitte erneut ein.");
-    const target = destination(snapshot.endpoint);
     const options = { endpoint: target, model: "", task: snapshot.task, prompt: snapshot.prompt };
     const saved = await browser.storage.local.get("providerConfigs");
     const configured = saved.providerConfigs?.find(item => item.endpoint === target);
     options.model = configured?.model || "";
     if (!configured?.model) throw new Error("Lege zuerst Modell und Adresse in den Einstellungen fest.");
-    if (new URL(target).protocol === "https:") {
-      const allowed = await browser.permissions.request({ origins: [grantPattern(target)] });
-      if (!allowed) throw new Error("Zugriff auf diesen Empfänger wurde nicht freigegeben.");
-    }
     options.page = snapshot.page;
     const result = preview(options);
     if (task.value !== snapshot.task || prompt.value !== snapshot.prompt || endpoint.value !== snapshot.endpoint) {
@@ -159,10 +162,8 @@ $("send").addEventListener("click", async event => {
   try {
     const tab = await selectedTab();
     if (tab.id !== tabId || tab.url !== sentUrl) throw new Error("Die Seite hat sich geändert. Prüfe eine neue Anfrage.");
-    if (new URL(sentTarget).protocol === "https:") {
-      const permission = { origins: [grantPattern(sentTarget)] };
-      if (!await browser.permissions.contains(permission)) throw new Error("Die Freigabe für den Empfänger wurde zurückgezogen.");
-    }
+    const permission = { origins: [grantPattern(sentTarget)] };
+    if (!await browser.permissions.contains(permission)) throw new Error("Die Freigabe für den Empfänger wurde zurückgezogen.");
     const result = await current.send();
     if (draft !== current) throw new Error("Anfrage verworfen.");
     $("reply").textContent = result;
@@ -177,17 +178,19 @@ $("send").addEventListener("click", async event => {
 });
 
 browser.tabs.onActivated.addListener(({ tabId }) => {
+  refreshTab();
   if (pageTab !== undefined && tabId !== pageTab) {
     clearDraft();
     status.textContent = "Tab gewechselt. Prüfe die Quelle erneut.";
   }
 });
 browser.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.url) refreshTab();
   if (tabId === pageTab && change.url && change.url !== page?.url) {
     clearDraft();
     page = undefined;
     if (source.dataset.origin) {
-      browser.permissions.remove({ origins: [source.dataset.origin + "/*"] });
+      browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
       delete source.dataset.origin;
     }
     source.textContent = "Seite geändert. Bitte erneut einlesen.";
@@ -222,4 +225,5 @@ async function providers() {
 }
 
 updatePrompt();
+refreshTab();
 providers();
