@@ -43,6 +43,8 @@ Run `node --test tests/bau-action.mjs` and
 `python3 -B tests/bau-host.py "$work"` for simulated action and launcher
 checks. They do not launch a browser. Verify actual toolbar clicks, multiple
 windows, cleanup and native host registration on MarderLinux.
+To check temporary extension installation on Windows or Linux, run
+`python3 -B tests/bau-browser.py "$firefox" "$geckodriver" "$work"`.
 
 ## Reproduce the comparison
 

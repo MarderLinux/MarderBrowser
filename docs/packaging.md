@@ -58,6 +58,9 @@ Check the staging operation without installing anything with
 `python3 -B tests/stage.py "$xpi" "$work"` from the repository root.
 Install the Bau launcher and its adjacent preferences only after verifying
 the distribution's launcher paths. Keep user profiles out of the package.
+The [Bau toolbar prototype](bau.md) also needs its native host, browser path
+configuration and a signed or built-in extension. Verify registration and
+independent window cleanup before enabling it in a release.
 
 The [sidebar helper](sidebar.md) is a development extension. Its native
 keyring bridge needs Python 3 and Secret Service. Generate the native host
