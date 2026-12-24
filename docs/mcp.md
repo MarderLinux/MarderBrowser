@@ -9,6 +9,10 @@ an existing private scratch directory.
 node ai/mcp/main.mjs "$browser" "$work"
 ```
 
+On Linux, `work` must be a directory owned by the current user with no group
+or other permissions. On Windows, check the directory's access controls
+before use. The launcher checks ownership and mode where user IDs are available.
+
 1. The control panel opens beside a browser with a new temporary profile.
    Visit the site in that browser. Leave banking, mail, password managers
    and other sensitive sites blocked. All sites start blocked.
@@ -56,6 +60,7 @@ can still render sensitive information as ordinary text or pixels.
 
 ```sh
 node tests/mcp-server.mjs
+node --test tests/mcp-workdir.mjs
 python3 -B tests/mcp-panel.py
 node tests/mcp-browser.mjs "$browser" "$work"
 ```

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -22,6 +22,12 @@ const defaults = {
   "permissions.default.microphone": 2,
   "permissions.default.desktop-notification": 2,
 };
+
+export function validateWorkDirectory(info, uid) {
+  if (!info.isDirectory() || (uid !== undefined && (info.uid !== uid || (info.mode & 0o077) !== 0))) {
+    throw new Error("Use a private working directory owned by the current user.");
+  }
+}
 
 async function endpoint(profile, child, signal) {
   const file = join(profile, "WebDriverBiDiServer.json");
@@ -73,7 +79,9 @@ function connect(socket, stop) {
 }
 
 export async function launch(binary, work, onExit, { test = false, signal } = {}) {
-  const profile = await mkdtemp(join(resolve(work), "marder-agent-"));
+  const directory = resolve(work);
+  validateWorkDirectory(await lstat(directory), process.getuid?.());
+  const profile = await mkdtemp(join(directory, "marder-agent-"));
   let child;
   let socket;
   let send;
