@@ -18,6 +18,7 @@ and `work` to an existing scratch directory. From this repository run
 
 ```sh
 node branding/stage.mjs "$source_dir" "$firefox" "$work"
+node tests/branding.mjs "$source_dir/browser/branding/marder"
 ```
 
 The target `browser/branding/marder` must be new. Check the generated
