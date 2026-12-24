@@ -74,6 +74,19 @@ executable name and installed paths against the actual artifact. Retain
 third-party notices and provide matching source, including uBlock Origin
 source and build information, as described in [design](design.md).
 
+Check the executable and application metadata in the unpacked package before
+release. Supply the actual installed executable file name:
+
+```sh
+python3 -B "$repo/settings/check-identity.py" "$runtime" marder-browser
+```
+
+This check requires a Marder application and remoting identity. Resolve any
+failures in the build configuration or packaging before shipping. Run the
+synthetic checks with `python3 -B tests/package-identity.py`. These checks do
+not replace testing the built browser's name, profile separation and desktop
+integration on MarderLinux.
+
 ## Release checks
 
 1. Run the normal, Bau, sidebar and MCP checks on MarderLinux. Test offline
