@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 64" width="360" height="64">
+  <title>Marder Browser</title>
+  <style>
+    text { fill: #211d1a; font: bold 38px sans-serif; }
+    @media (prefers-color-scheme: dark) { text { fill: #f6deb9; } }
+  </style>
+  <text x="0" y="45" textLength="352" lengthAdjust="spacingAndGlyphs">Marder Browser</text>
+</svg>

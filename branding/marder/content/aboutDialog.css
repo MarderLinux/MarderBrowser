@@ -1,0 +1,21 @@
+@media (forced-colors: none) {
+  #aboutDialogContainer {
+    background: #0b0b0d;
+    color: #f6deb9;
+    color-scheme: dark;
+  }
+
+  #bottomBox {
+    background: #19171a;
+  }
+}
+
+#rightBox {
+  background-size: auto 44px;
+  margin-inline: 30px;
+  padding-top: 64px;
+}
+
+#bottomBox {
+  padding: 15px 10px;
+}
