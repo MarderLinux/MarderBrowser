@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { readdir, mkdtemp, rm } from "node:fs/promises";
+import { readdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +26,24 @@ test("isolated ESR BiDi actions and stale controls", async t => {
   let exitEvents = 0;
   const browser = await launch(binary, scratch, () => { exitEvents++; }, { test: true });
   t.after(browser.stop);
+  const [profile] = await readdir(scratch);
+  const { ws_port: port } = JSON.parse(await readFile(join(scratch, profile, "WebDriverBiDiServer.json"), "utf8"));
+  const other = new WebSocket("ws://127.0.0.1:" + port + "/session");
+  try {
+    await once(other, "open", { signal: AbortSignal.timeout(5000) });
+    const request = async (id, method, params = {}) => {
+      const reply = once(other, "message", { signal: AbortSignal.timeout(5000) });
+      other.send(JSON.stringify({ id, method, params }));
+      const [event] = await reply;
+      return JSON.parse(event.data);
+    };
+    const second = await request(1, "session.new", { capabilities: {} });
+    assert.equal(second.type, "error", "A second BiDi session must be rejected");
+    assert.equal((await request(2, "browsingContext.getTree")).type, "error",
+      "An unassociated connection must not read the active session");
+  } finally {
+    other.close();
+  }
   const { send } = browser;
   const context = (await send("browsingContext.getTree")).contexts[0].context;
   const navigate = () => send("browsingContext.navigate", { context, url: origin, wait: "complete" });

@@ -63,7 +63,10 @@ node tests/mcp-browser.mjs "$browser" "$work"
 The tests cover authentication, method restrictions, redaction, concurrent
 requests, native buttons, a local HTTP fixture in ESR, stale controls,
 revocation and profile cleanup. The browser test supplies synthetic
-approvals. On MarderLinux also check a real client, panel visibility and
+approvals. It also checks that a second local BiDi connection cannot create
+a session or read the active session in the tested ESR. This does not provide
+OS isolation or protect against a hostile process running as the same user.
+On MarderLinux also check a real client, panel visibility and
 keyboard focus, rejection, stop during a pending action, restart after a
 crash, user profile isolation and an upgrade. Inspect downloads and
 background traffic before release.
