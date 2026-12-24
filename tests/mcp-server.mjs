@@ -51,7 +51,21 @@ test("loopback authentication, versioning and redaction", async t => {
   } };
   const headers = { "MCP-Protocol-Version": modern, "Mcp-Method": "server/discover" };
   const discovery = await post(server, "server/discover", params, headers);
-  assert.deepEqual((await discovery.json()).result.supportedVersions, [modern, legacy]);
+  const discovered = (await discovery.json()).result;
+  assert.deepEqual(discovered.supportedVersions, [modern, legacy]);
+  assert.equal(discovered.resultType, "complete");
+  assert.equal(discovered._meta["io.modelcontextprotocol/serverInfo"].name, "marder-browser");
+  const invalid = await post(server, "server/discover", {
+    _meta: { "io.modelcontextprotocol/protocolVersion": modern },
+  }, headers);
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error.code, -32602);
+  const modernList = await post(server, "tools/list", params, { ...headers, "Mcp-Method": "tools/list" });
+  assert.equal((await modernList.json()).result.tools.length, 5);
+  const modernCall = await post(server, "tools/call", { ...params, name: "tabs" }, {
+    ...headers, "Mcp-Method": "tools/call", "Mcp-Name": "tabs",
+  });
+  assert.equal((await modernCall.json()).result.content[0].text, "[]");
   assert.equal((await post(server, "tools/list", params, headers)).status, 400);
   const tools = await post(server, "tools/list");
   assert.deepEqual((await tools.json()).result.tools.map(tool => tool.name),
@@ -66,7 +80,7 @@ test("loopback authentication, versioning and redaction", async t => {
   const result = await denied.json();
   assert.ok(result.result.isError);
   assert.doesNotMatch(JSON.stringify(result), /omitted|private/);
-  assert.deepEqual(events, [["tabs", "completed"], ["type", "blocked"]]);
+  assert.deepEqual(events, [["tabs", "completed"], ["tabs", "completed"], ["type", "blocked"]]);
 });
 
 test("concurrent actions cannot share an approval", async t => {

@@ -72,6 +72,10 @@ export async function listen(send, panel) {
           (method === "tools/call" && headers["mcp-name"] !== params.name)) {
         return error(-32020, "Header mismatch");
       }
+      const clientCapabilities = params._meta?.["io.modelcontextprotocol/clientCapabilities"];
+      if (!clientCapabilities || typeof clientCapabilities !== "object" || Array.isArray(clientCapabilities)) {
+        return error(-32602, "Missing or invalid client capabilities");
+      }
     } else if (!version && method !== "initialize") {
       return error(-32020, "Missing protocol version");
     }
