@@ -70,4 +70,9 @@ test("preview, one-shot consent and cancellation against a local provider", asyn
   slow.cancel();
   await assert.rejects(pending, /cancelled/);
   assert.equal(received.length, 5);
+  const authenticated = preview({ ...example, endpoint });
+  await assert.rejects(authenticated.send("bad\nkey"));
+  assert.equal(await authenticated.send("fixture-key"), "Local answer");
+  assert.equal(received[5].headers.authorization, "Bearer fixture-key");
+  assert.ok(!authenticated.body.includes("fixture-key"));
 });

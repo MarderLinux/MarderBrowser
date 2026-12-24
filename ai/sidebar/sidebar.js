@@ -1,4 +1,5 @@
 import { destination, grantPattern, hostPattern, preview } from "./request.mjs";
+import { keyring } from "./keyring.mjs";
 
 const $ = id => document.getElementById(id);
 const endpoint = $("provider");
@@ -12,6 +13,7 @@ let page;
 let draft;
 let pageTab;
 let activeTab;
+let draftNeedsKey = false;
 
 async function refreshTab() {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
@@ -21,6 +23,7 @@ async function refreshTab() {
 function clearDraft() {
   draft?.cancel();
   draft = undefined;
+  draftNeedsKey = false;
   review.hidden = true;
   request.textContent = "";
 }
@@ -137,7 +140,8 @@ $("preview").addEventListener("click", async () => {
       throw new Error("Die Seite hat sich während der Freigabe geändert.");
     }
     draft = result;
-    $("destination").textContent = `Empfänger: ${result.url} · Modell: ${options.model}`;
+    draftNeedsKey = Boolean(configured.useKey);
+    $("destination").textContent = `Empfänger: ${result.url} · Modell: ${options.model} · ${draftNeedsKey ? "Mit Schlüssel aus dem Systemschlüsselbund" : "Ohne Schlüssel"}`;
     request.textContent = result.body;
     review.hidden = false;
     status.textContent = "Prüfe Empfänger und jeden gesendeten Satz.";
@@ -164,7 +168,10 @@ $("send").addEventListener("click", async event => {
     if (tab.id !== tabId || tab.url !== sentUrl) throw new Error("Die Seite hat sich geändert. Prüfe eine neue Anfrage.");
     const permission = { origins: [grantPattern(sentTarget)] };
     if (!await browser.permissions.contains(permission)) throw new Error("Die Freigabe für den Empfänger wurde zurückgezogen.");
-    const result = await current.send();
+    const token = draftNeedsKey ? await keyring("lookup", sentTarget) : undefined;
+    if (draftNeedsKey && !token) throw new Error("Im Schlüsselbund fehlt der Schlüssel.");
+    if (draft !== current) throw new Error("Anfrage verworfen.");
+    const result = await current.send(token);
     if (draft !== current) throw new Error("Anfrage verworfen.");
     $("reply").textContent = result;
     $("reply").hidden = false;

@@ -3,7 +3,7 @@
   "name": "Marder helper",
   "version": "0.1.0",
   "description": "Optional sidebar helper with a visible request preview.",
-  "permissions": ["tabs", "storage", "scripting"],
+  "permissions": ["tabs", "storage", "scripting", "nativeMessaging"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": { "scripts": ["background.js"] },
   "options_ui": { "page": "settings.html", "open_in_tab": true },

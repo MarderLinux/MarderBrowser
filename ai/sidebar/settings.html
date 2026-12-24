@@ -14,6 +14,9 @@
     <input id="endpoint" required maxlength="2000" autocomplete="url" placeholder="http://localhost:11434/v1/chat/completions">
     <label for="model">Modellname</label>
     <input id="model" required maxlength="160" autocomplete="off">
+    <label for="secret">API-Schlüssel (optional)</label>
+    <input id="secret" type="password" maxlength="4096" autocomplete="new-password">
+    <p>Schlüssel werden ausschließlich im Systemschlüsselbund gespeichert.</p>
     <button class="primary">Speichern</button>
   </form>
   <h2>Gespeicherte Dienste</h2>

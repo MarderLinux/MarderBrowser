@@ -6,9 +6,16 @@ reviews the complete request and selects Send. The source and response are
 rendered as text. Web content is untrusted.
 
 Enter a complete OpenAI-compatible chat completions URL and model in settings.
-The current implementation supports keyless HTTPS and loopback HTTP services.
-Credentials and the system keyring adapter remain pending. Do not put keys in
-URLs or extension storage.
+HTTPS and loopback HTTP services are supported. An optional key is stored
+through the Linux Secret Service bridge. It is never stored in extension
+storage or included in the request preview. Do not put keys in URLs.
+
+The bridge requires Python 3, `/usr/bin/secret-tool` and an unlocked Secret
+Service session. Package `keyring.py` as an executable and register a Firefox
+native messaging manifest named `org.marderbrowser.keyring` with its absolute
+installed path, type `stdio` and `allowed_extensions` containing only
+`helper@marderbrowser.org`. Registration and real keyring tests remain pending.
+Keyless providers do not require the bridge.
 
 Firefox host permissions cover a scheme and hostname across ports. The browser
 permission prompt therefore covers more than one port. The helper checks the
@@ -26,3 +33,5 @@ fixture. Run `python tests/sidebar-browser.py FIREFOX GECKODRIVER WORK` to
 check temporary installation and settings in a disposable browser profile.
 The latter requires a writable work directory and a working local browser
 automation environment. It does not exercise interactive permission prompts.
+Run `python tests/sidebar-keyring.py` for bridge tests with a simulated
+keyring client. These tests do not access the system keyring.

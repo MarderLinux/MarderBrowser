@@ -56,14 +56,17 @@ export function preview({ endpoint, model, task, prompt, page }) {
     url,
     body,
     cancel: () => abort.abort(),
-    async send() {
+    async send(token) {
       if (used || abort.signal.aborted) throw new Error("Create a fresh preview.");
+      if (token !== undefined && (typeof token !== "string" || !/^[!-~]{1,4096}$/.test(token))) {
+        throw new Error("Invalid provider credential.");
+      }
       used = true;
       const timer = setTimeout(() => abort.abort(), 60000);
       try {
         const response = await fetch(url, {
           method: "POST", body, signal: abort.signal,
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: "Bearer " + token } : {}) },
           credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
         });
         if (!response.ok) throw new Error("Provider rejected the request.");
