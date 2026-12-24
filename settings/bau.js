@@ -1,0 +1,16 @@
+user_pref("browser.privatebrowsing.autostart", true);
+user_pref("privacy.resistFingerprinting", true);
+user_pref("privacy.resistFingerprinting.letterboxing", true);
+user_pref("browser.cache.disk.enable", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("browser.sessionstore.resuming_after_os_restart", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.formfill.enable", false);
+user_pref("browser.download.useDownloadDir", false);
+user_pref("browser.link.open_newwindow", 3);
+user_pref("browser.link.open_newwindow.restriction", 0);
+user_pref("signon.rememberSignons", false);
+user_pref("signon.autofillForms", false);
+user_pref("extensions.formautofill.addresses.enabled", false);
+user_pref("extensions.formautofill.creditCards.enabled", false);
+user_pref("identity.fxaccounts.enabled", false);
