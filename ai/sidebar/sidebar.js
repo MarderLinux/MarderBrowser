@@ -1,6 +1,8 @@
 import { destination, grantPattern, hostPattern, preview } from "./request.mjs";
 import { keyring } from "./keyring.mjs";
+import { displayError, localize, t } from "./strings.mjs";
 
+localize();
 const $ = id => document.getElementById(id);
 const endpoint = $("provider");
 const source = $("source");
@@ -30,9 +32,9 @@ function clearDraft() {
 
 function updatePrompt() {
   const labels = {
-    summarize: ["Frage zur Seite", "", false],
-    question: ["Deine Frage", "Was möchtest du über die Seite wissen?", true],
-    translate: ["Zielsprache", "Deutsch", true],
+    summarize: [t("pageQuestion"), "", false],
+    question: [t("yourQuestion"), t("questionHint"), true],
+    translate: [t("language"), t("languageHint"), true],
   };
   const [label, placeholder, visible] = labels[task.value];
   $("prompt-label").textContent = label;
@@ -43,7 +45,7 @@ function updatePrompt() {
 
 async function selectedTab() {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-  if (!tabs[0]?.id || !/^https?:/.test(tabs[0].url)) throw new Error("Öffne zuerst eine normale Webseite.");
+  if (!tabs[0]?.id || !/^https?:/.test(tabs[0].url)) throw new Error(t("noPage"));
   return tabs[0];
 }
 
@@ -60,26 +62,24 @@ async function capture() {
   status.textContent = "";
   try {
     const tab = activeTab;
-    if (!tab?.url || !/^https?:/.test(tab.url)) throw new Error("Öffne zuerst eine normale Webseite.");
+    if (!tab?.url || !/^https?:/.test(tab.url)) throw new Error(t("noPage"));
     const pageOrigin = new URL(tab.url).origin;
     if (!await browser.permissions.request({ origins: [hostPattern(tab.url)] })) {
-      throw new Error("Zugriff auf diese Seite wurde nicht freigegeben.");
+      throw new Error(t("pageDenied"));
     }
     const result = await message(tab, { kind: "capture" });
-    if (result.error) throw new Error(result.error);
+    if (result.error) throw new Error(t("changed"));
     page = result;
     pageTab = tab.id;
     source.dataset.origin = pageOrigin;
-    source.textContent = `${result.title || "Ohne Titel"} · ${new URL(result.url).origin}`;
-    status.textContent = result.selection
-      ? "Markierten Text erkannt. Du kannst ihn unten auswählen."
-      : "Seiteninhalt bereit. Prüfe den gesendeten Text vor der Anfrage.";
+    source.textContent = `${result.title || t("untitled")} · ${new URL(result.url).origin}`;
+    status.textContent = t("pageReady");
   } catch (error) {
     delete source.dataset.origin;
     page = undefined;
     pageTab = undefined;
-    source.textContent = "Keine Seite ausgewählt";
-    status.textContent = error.message;
+    source.textContent = t("none");
+    status.textContent = displayError(error);
   }
 }
 
@@ -92,10 +92,10 @@ $("forget").addEventListener("click", () => {
     browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
     delete source.dataset.origin;
   }
-  source.textContent = "Keine Seite ausgewählt";
+  source.textContent = t("none");
   $("reply").textContent = "";
   $("reply").hidden = true;
-  status.textContent = "Seiteninhalt und Antwort gelöscht.";
+  status.textContent = t("cleared");
 });
 
 task.addEventListener("change", () => {
@@ -108,7 +108,7 @@ prompt.addEventListener("input", clearDraft);
 $("preview").addEventListener("click", async () => {
   clearDraft();
   try {
-    if (!page) throw new Error("Lies zuerst eine Seite ein.");
+    if (!page) throw new Error(t("readFirst"));
     const snapshot = {
       tab: pageTab,
       url: page.url,
@@ -119,41 +119,41 @@ $("preview").addEventListener("click", async () => {
     };
     const target = destination(snapshot.endpoint);
     if (!await browser.permissions.request({ origins: [grantPattern(target)] })) {
-      throw new Error("Zugriff auf diesen Empfänger wurde nicht freigegeben.");
+      throw new Error(t("targetDenied"));
     }
     const tab = await selectedTab();
-    if (tab.id !== snapshot.tab || tab.url !== snapshot.url) throw new Error("Die Seite hat sich geändert. Lies sie bitte erneut ein.");
+    if (tab.id !== snapshot.tab || tab.url !== snapshot.url) throw new Error(t("changed"));
     const options = { endpoint: target, model: "", task: snapshot.task, prompt: snapshot.prompt };
     const saved = await browser.storage.local.get("providerConfigs");
     const configured = saved.providerConfigs?.find(item => item.endpoint === target);
     options.model = configured?.model || "";
-    if (!configured?.model) throw new Error("Lege zuerst Modell und Adresse in den Einstellungen fest.");
+    if (!configured?.model) throw new Error(t("configure"));
     options.page = snapshot.page;
     const result = preview(options);
     if (task.value !== snapshot.task || prompt.value !== snapshot.prompt || endpoint.value !== snapshot.endpoint) {
       result.cancel();
-      throw new Error("Die Anfrageoptionen haben sich während der Freigabe geändert.");
+      throw new Error(t("optionsChanged"));
     }
     const check = await message(tab, { kind: "capture" });
     if (check.error || check.url !== snapshot.url || (check.selection || check.text) !== snapshot.page) {
       result.cancel();
-      throw new Error("Die Seite hat sich während der Freigabe geändert.");
+      throw new Error(t("changed"));
     }
     draft = result;
     draftNeedsKey = Boolean(configured.useKey);
-    $("destination").textContent = `Empfänger: ${result.url} · Modell: ${options.model} · ${draftNeedsKey ? "Mit Schlüssel aus dem Systemschlüsselbund" : "Ohne Schlüssel"}`;
+    $("destination").textContent = `${t("recipient")}: ${result.url} · ${t("model")}: ${options.model} · ${t(draftNeedsKey ? "withKey" : "withoutKey")}`;
     request.textContent = result.body;
     review.hidden = false;
-    status.textContent = "Prüfe Empfänger und jeden gesendeten Satz.";
+    status.textContent = t("reviewHint");
     $("reply").hidden = true;
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = displayError(error);
   }
 });
 
 $("discard").addEventListener("click", () => {
   clearDraft();
-  status.textContent = "Anfrage verworfen.";
+  status.textContent = t("cancelled");
 });
 
 $("send").addEventListener("click", async event => {
@@ -165,20 +165,20 @@ $("send").addEventListener("click", async event => {
   $("send").disabled = true;
   try {
     const tab = await selectedTab();
-    if (tab.id !== tabId || tab.url !== sentUrl) throw new Error("Die Seite hat sich geändert. Prüfe eine neue Anfrage.");
+    if (tab.id !== tabId || tab.url !== sentUrl) throw new Error(t("changed"));
     const permission = { origins: [grantPattern(sentTarget)] };
-    if (!await browser.permissions.contains(permission)) throw new Error("Die Freigabe für den Empfänger wurde zurückgezogen.");
+    if (!await browser.permissions.contains(permission)) throw new Error(t("revoked"));
     const token = draftNeedsKey ? await keyring("lookup", sentTarget) : undefined;
-    if (draftNeedsKey && !token) throw new Error("Im Schlüsselbund fehlt der Schlüssel.");
-    if (draft !== current) throw new Error("Anfrage verworfen.");
+    if (draftNeedsKey && !token) throw new Error(t("missingKey"));
+    if (draft !== current) throw new Error(t("cancelled"));
     const result = await current.send(token);
-    if (draft !== current) throw new Error("Anfrage verworfen.");
+    if (draft !== current) throw new Error(t("cancelled"));
     $("reply").textContent = result;
     $("reply").hidden = false;
-    status.textContent = "Antwort empfangen. Behandle sie als KI-Inhalt und prüfe sie.";
+    status.textContent = t("received");
     clearDraft();
   } catch (error) {
-    if (draft === current) status.textContent = error.message;
+    if (draft === current) status.textContent = displayError(error);
   } finally {
     $("send").disabled = false;
   }
@@ -188,7 +188,7 @@ browser.tabs.onActivated.addListener(({ tabId }) => {
   refreshTab();
   if (pageTab !== undefined && tabId !== pageTab) {
     clearDraft();
-    status.textContent = "Tab gewechselt. Prüfe die Quelle erneut.";
+    status.textContent = t("switched");
   }
 });
 browser.tabs.onUpdated.addListener((tabId, change) => {
@@ -200,8 +200,8 @@ browser.tabs.onUpdated.addListener((tabId, change) => {
       browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
       delete source.dataset.origin;
     }
-    source.textContent = "Seite geändert. Bitte erneut einlesen.";
-    status.textContent = "Anfrage abgebrochen, weil sich die Seite geändert hat.";
+    source.textContent = t("changed");
+    status.textContent = t("changed");
   }
 });
 
@@ -221,12 +221,12 @@ async function providers() {
   }
   if (!endpoint.options.length) {
     const option = document.createElement("option");
-    option.textContent = "Dienst in Einstellungen anlegen";
+    option.textContent = t("noProviders");
     endpoint.append(option);
     $("preview").disabled = true;
     const link = document.createElement("a");
     link.href = browser.runtime.getURL("settings.html");
-    link.textContent = "KI-Dienst einrichten";
+    link.textContent = t("setup");
     link.addEventListener("click", event => {
       event.preventDefault();
       browser.runtime.openOptionsPage();

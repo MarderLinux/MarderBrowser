@@ -42,3 +42,6 @@ The latter requires a writable work directory and a working local browser
 automation environment. It does not exercise interactive permission prompts.
 Run `python tests/sidebar-keyring.py` for bridge tests with a simulated
 keyring client. These tests do not access the system keyring.
+The interface selects German for German browser locales and English otherwise.
+Run `node --test tests/sidebar-strings.mjs` to check language selection and
+error redaction.

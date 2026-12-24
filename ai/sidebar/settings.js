@@ -1,6 +1,8 @@
 import { destination } from "./request.mjs";
 import { keyring } from "./keyring.mjs";
+import { displayError, localize, t } from "./strings.mjs";
 
+localize();
 const $ = id => document.getElementById(id);
 const form = $("settings");
 const list = $("providers");
@@ -14,7 +16,7 @@ function render(configs) {
     description.textContent = `${item.name || new URL(item.endpoint).host} · ${item.model}`;
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.textContent = "Löschen";
+    remove.textContent = t("remove");
     remove.addEventListener("click", async () => {
       try {
         if (item.useKey) await keyring("delete", item.endpoint);
@@ -22,7 +24,7 @@ function render(configs) {
         await browser.storage.local.set({ providerConfigs: current.providerConfigs.filter(saved => saved.endpoint !== item.endpoint) });
         await load();
       } catch {
-        status.textContent = "Der Schlüssel konnte nicht gelöscht werden.";
+        status.textContent = t("savedFailure");
       }
     });
     row.append(description, remove);
@@ -37,10 +39,11 @@ async function load() {
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
+  delete status.dataset.state;
   try {
     const address = destination($("endpoint").value.trim());
     const model = $("model").value.trim();
-    if (!model || model.length > 160) throw new Error("Trage einen Modellnamen ein.");
+    if (!model || model.length > 160) throw new Error(t("modelRequired"));
     const data = await browser.storage.local.get("providerConfigs");
     const configs = data.providerConfigs || [];
     const suppliedKey = $("secret").value;
@@ -52,14 +55,15 @@ form.addEventListener("submit", async event => {
       model,
       useKey: Boolean(suppliedKey || previous?.useKey),
     });
-    if (JSON.stringify(next).length > 16000) throw new Error("Zu viele oder zu lange Einstellungen.");
+    if (JSON.stringify(next).length > 16000) throw new Error(t("tooMany"));
     if (suppliedKey) await keyring("store", address, suppliedKey);
     await browser.storage.local.set({ providerConfigs: next });
     form.reset();
-    status.textContent = "Adresse und Modell wurden lokal gespeichert.";
+    status.dataset.state = "saved";
+    status.textContent = t("saved");
     await load();
   } catch (error) {
-    status.textContent = error.message;
+    status.textContent = displayError(error);
   }
 });
 

@@ -66,14 +66,14 @@ def main():
                 document.getElementById("settings").requestSubmit();
                 (async () => {
                   for (let i = 0; i < 50; i++) {
-                    const status = document.getElementById("status").textContent;
-                    if (status) return done(status);
+                        const status = document.getElementById("status");
+                        if (status.dataset.state) return done(status.dataset.state);
                     await new Promise(resolve => setTimeout(resolve, 100));
                   }
                   done("");
                 })();
             """)
-            assert "gespeichert" in saved, saved
+            assert saved == "saved", saved
             post("/url", url=base + "sidebar.html")
             result = post("/execute/async", args=[], script="""
                 const done = arguments[arguments.length - 1];

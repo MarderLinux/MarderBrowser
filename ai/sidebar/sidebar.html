@@ -1,27 +1,27 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Marder Helfer</title>
+<title data-i18n="helper">Marder Helper</title>
 <link rel="stylesheet" href="sidebar.css">
 <main>
-  <h1>Marder Helfer</h1>
-  <label for="provider">KI-Dienst</label>
+  <h1 data-i18n="helper">Marder Helper</h1>
+  <label for="provider" data-i18n="service">AI service</label>
   <select id="provider"><option>Wird geladen</option></select>
-  <h2>Seiteninhalt</h2>
-  <p>Die Browserfreigabe gilt für den Host auf allen Ports. Die Auswahl wird auf die aktive Seite begrenzt.</p>
-  <div class="row"><button id="capture">Aktuelle Seite lesen</button><button id="forget">Löschen</button></div>
-  <output id="source" aria-live="polite">Keine Seite ausgewählt</output>
-  <label for="task">Aufgabe</label>
-  <select id="task"><option value="summarize">Zusammenfassen</option><option value="question">Frage</option><option value="translate">Übersetzen</option></select>
-  <label id="prompt-label" for="prompt">Frage zur Seite</label>
+  <h2 data-i18n="page">Page content</h2>
+  <p data-i18n="permission">Browser permission covers the host on all ports.</p>
+  <div class="row"><button id="capture" data-i18n="capture">Read current page</button><button id="forget" data-i18n="forget">Clear</button></div>
+  <output id="source" aria-live="polite" data-i18n="none">No page selected</output>
+  <label for="task" data-i18n="task">Task</label>
+  <select id="task"><option value="summarize" data-i18n="summarize">Summarize</option><option value="question" data-i18n="question">Question</option><option value="translate" data-i18n="translate">Translate</option></select>
+  <label id="prompt-label" for="prompt" data-i18n="pageQuestion">Question about the page</label>
   <input id="prompt" autocomplete="off" maxlength="2000">
-  <button id="preview" class="primary">Anfrage prüfen</button>
+  <button id="preview" class="primary" data-i18n="preview">Review request</button>
   <section id="review" hidden aria-live="polite">
-    <h2>Diese Anfrage geht an die KI</h2>
+    <h2 data-i18n="review">This request goes to the AI</h2>
     <p id="destination"></p>
     <pre id="request"></pre>
-    <div class="row"><button id="send" class="primary">Jetzt senden</button><button id="discard">Verwerfen</button></div>
+    <div class="row"><button id="send" class="primary" data-i18n="send">Send now</button><button id="discard" data-i18n="discard">Discard</button></div>
   </section>
   <p id="status" role="status" aria-live="polite"></p>
   <pre id="reply" hidden></pre>
