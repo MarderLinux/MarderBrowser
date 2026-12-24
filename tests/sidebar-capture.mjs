@@ -5,6 +5,27 @@ import { runInNewContext } from "node:vm";
 
 const source = await readFile(new URL("../ai/sidebar/background.js", import.meta.url), "utf8");
 
+test("capture excludes hidden and form text and limits the rendered page", () => {
+  const nodes = [
+    { data: " Visible   text ", parentElement: { closest: () => null, checkVisibility: () => true } },
+    { data: "hidden", parentElement: { closest: () => null, checkVisibility: () => false } },
+    { data: "form value", parentElement: { closest: () => ({}), checkVisibility: () => true } },
+    { data: "x".repeat(41000), parentElement: { closest: () => null, checkVisibility: () => true } },
+  ];
+  const walker = { index: -1, nextNode() { return ++this.index < nodes.length; },
+    get currentNode() { return nodes[this.index]; } };
+  const context = {
+    browser: { runtime: { onMessage: { addListener() {} } } },
+    document: { body: {}, title: "Fixture", createTreeWalker: () => walker },
+    NodeFilter: { SHOW_TEXT: 4 }, location: { href: "http://localhost/page" },
+  };
+  runInNewContext(source, context);
+  const result = runInNewContext("capturePage()", context);
+  assert.ok(result.text.startsWith("Visible text x"));
+  assert.equal(result.text.length, 40000);
+  assert.ok(!result.text.includes("hidden") && !result.text.includes("form value"));
+});
+
 test("capture requires the extension, an active matching tab and host permission", async () => {
   let listener;
   let allowed = true;

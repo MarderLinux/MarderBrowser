@@ -1,8 +1,20 @@
 function capturePage() {
-  const body = document.body?.cloneNode(true);
+  const body = document.body;
   if (!body) return null;
-  body.querySelectorAll('script,style,noscript,svg,[hidden],[aria-hidden="true"],input,textarea,select,iframe,canvas,video,audio,form,button,[contenteditable]').forEach(node => node.remove());
-  const text = body.textContent.replace(/\s+/g, " ").trim().slice(0, 40000);
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const lines = [];
+  let length = 0;
+  while (length < 40000 && walker.nextNode()) {
+    const parent = walker.currentNode.parentElement;
+    if (!parent || parent.closest('script,style,noscript,svg,[hidden],[aria-hidden="true"],input,textarea,select,iframe,canvas,video,audio,form,button,[contenteditable]') ||
+        !parent.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const line = walker.currentNode.data.replace(/\s+/g, " ").trim().slice(0, 40000 - length);
+    if (line) {
+      lines.push(line);
+      length += line.length + 1;
+    }
+  }
+  const text = lines.join(" ").slice(0, 40000);
   return { url: location.href, title: document.title.slice(0, 240), text };
 }
 
