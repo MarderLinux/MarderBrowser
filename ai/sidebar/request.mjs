@@ -17,6 +17,11 @@ export function destination(value) {
   return url.href;
 }
 
+export function grantPattern(value) {
+  const url = new URL(destination(value));
+  return `${url.protocol}//${url.host}/*`;
+}
+
 function field(value, maximum) {
   if (typeof value !== "string" || !value.trim() || value.length > maximum) {
     throw new Error("Check the required fields and text lengths.");

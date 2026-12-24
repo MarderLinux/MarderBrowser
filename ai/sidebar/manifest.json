@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Marder helper",
+  "version": "0.1.0",
+  "description": "Optional sidebar helper with a visible request preview.",
+  "permissions": ["activeTab", "storage"],
+  "optional_permissions": [],
+  "optional_host_permissions": ["https://*/*"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"],
+  "background": { "scripts": ["background.js"] },
+  "options_ui": { "page": "settings.html", "open_in_tab": true },
+  "browser_specific_settings": {
+    "gecko": {
+      "strict_min_version": "128.0"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "Marder helper",
+    "default_panel": "sidebar.html"
+  }
+}

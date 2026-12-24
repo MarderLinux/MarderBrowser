@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marder Helfer einrichten</title>
+<link rel="stylesheet" href="sidebar.css">
+<main class="settings">
+  <h1>KI-Dienst einrichten</h1>
+  <p>Adressen und Modellnamen werden lokal im Firefox-Profil gespeichert. Die Verbindung hat kein gespeichertes Zugangspasswort.</p>
+  <form id="settings" novalidate>
+    <label for="name">Anzeigename</label>
+    <input id="name" maxlength="80" autocomplete="off" placeholder="Lokaler Dienst">
+    <label for="endpoint">Adresse des Dienstes</label>
+    <input id="endpoint" required maxlength="2000" autocomplete="url" placeholder="http://localhost:11434/v1/chat/completions">
+    <label for="model">Modellname</label>
+    <input id="model" required maxlength="160" autocomplete="off">
+    <button class="primary">Speichern</button>
+  </form>
+  <h2>Gespeicherte Dienste</h2>
+  <ul id="providers"></ul>
+  <p id="status" role="status" aria-live="polite"></p>
+</main>
+<script type="module" src="settings.js"></script>
+</html>

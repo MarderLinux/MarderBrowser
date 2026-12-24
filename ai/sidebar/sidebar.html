@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marder Helfer</title>
+<link rel="stylesheet" href="sidebar.css">
+<main>
+  <h1>Marder Helfer</h1>
+  <label for="provider">KI-Dienst</label>
+  <select id="provider"><option>Wird geladen</option></select>
+  <label for="page">Seiteninhalt</label>
+  <div class="row"><button id="capture">Aktuelle Seite lesen</button><button id="forget">Löschen</button></div>
+  <output id="source" aria-live="polite">Keine Seite ausgewählt</output>
+  <label for="task">Aufgabe</label>
+  <select id="task"><option value="summarize">Zusammenfassen</option><option value="question">Frage</option><option value="translate">Übersetzen</option></select>
+  <label id="prompt-label" for="prompt">Frage zur Seite</label>
+  <input id="prompt" autocomplete="off" maxlength="2000">
+  <button id="preview" class="primary">Anfrage prüfen</button>
+  <section id="review" hidden aria-live="polite">
+    <h2>Diese Anfrage geht an die KI</h2>
+    <p id="destination"></p>
+    <pre id="request"></pre>
+    <div class="row"><button id="send" class="primary">Jetzt senden</button><button id="discard">Verwerfen</button></div>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+  <pre id="reply" hidden></pre>
+</main>
+<script type="module" src="sidebar.js"></script>
+</html>

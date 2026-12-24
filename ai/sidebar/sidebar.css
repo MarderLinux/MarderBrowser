@@ -1,0 +1,21 @@
+:root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 260px; }
+main { display: grid; gap: .55rem; padding: 1rem; }
+h1 { margin: 0 0 .4rem; font-size: 1.3rem; }
+h2 { font-size: 1.05rem; }
+label { margin-top: .35rem; font-weight: 650; }
+input, select, button { width: 100%; min-height: 2.55rem; border: 1px solid GrayText; border-radius: .35rem; padding: .5rem; font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #d78343; outline-offset: 2px; }
+.primary { font-weight: 700; }
+.row { display: flex; gap: .5rem; }
+.row > * { flex: 1; }
+output { min-height: 2.2rem; overflow-wrap: anywhere; color: GrayText; }
+section { border-top: 1px solid GrayText; padding-top: .6rem; }
+pre { max-height: 19rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; border: 1px solid GrayText; border-radius: .35rem; padding: .6rem; font: 12px/1.4 ui-monospace, monospace; user-select: text; }
+p { overflow-wrap: anywhere; }
+main.settings { max-width: 46rem; margin: 0 auto; padding: 2rem; }
+ul { padding-left: 1.2rem; }
+li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: .5rem 0; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
