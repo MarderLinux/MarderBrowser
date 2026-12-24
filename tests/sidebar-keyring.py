@@ -1,7 +1,11 @@
 """Test the native bridge without contacting a system keyring."""
 
 import importlib.util
+import json
 from pathlib import Path
+import struct
+import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 
@@ -13,6 +17,15 @@ ADDRESS = "https://example.org/v1/chat/completions"
 
 
 class BridgeTests(unittest.TestCase):
+    def test_native_framing_rejects_invalid_operation(self):
+        body = json.dumps({"operation": "invalid", "endpoint": ADDRESS}).encode()
+        result = subprocess.run([sys.executable, str(SOURCE)],
+                                input=struct.pack("=I", len(body)) + body,
+                                capture_output=True, timeout=10, check=True)
+        size = struct.unpack("=I", result.stdout[:4])[0]
+        self.assertEqual(len(result.stdout[4:]), size)
+        self.assertEqual(json.loads(result.stdout[4:]), {"ok": False})
+
     def test_store_uses_stdin(self):
         def run(command, **options):
             self.assertEqual(command[:2], [bridge.SECRET_TOOL, "store"])

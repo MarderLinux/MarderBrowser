@@ -17,6 +17,13 @@ installed path, type `stdio` and `allowed_extensions` containing only
 `helper@marderbrowser.org`. Registration and real keyring tests remain pending.
 Keyless providers do not require the bridge.
 
+Generate the manifest on the packaging host with
+`python3 ai/sidebar/host-manifest.py /absolute/installed/path/keyring.py`.
+The package should place its output at
+`/usr/lib/mozilla/native-messaging-hosts/org.marderbrowser.keyring.json`
+if that is the directory searched by the packaged browser. Verify this with
+the MarderLinux build before shipping.
+
 Firefox host permissions cover a scheme and hostname across ports. The browser
 permission prompt therefore covers more than one port. The helper checks the
 selected page's full origin and the exact configured endpoint separately.
