@@ -76,13 +76,25 @@ export async function launch(binary, work, onExit, { test = false, signal } = {}
   const profile = await mkdtemp(join(resolve(work), "marder-agent-"));
   let child;
   let socket;
+  let send;
   let closing;
   const close = async () => {
-    socket?.close();
     if (child?.pid && child.exitCode === null && !child.signalCode) {
       const exited = once(child, "exit");
-      child.kill();
+      if (send && socket?.readyState === WebSocket.OPEN) {
+        const accepted = await Promise.race([
+          send("browser.close").then(() => true, () => false),
+          delay(1500, false, { ref: false }),
+        ]);
+        if (accepted) await Promise.race([exited, delay(2500, null, { ref: false })]);
+      }
+      socket?.close();
+      if (child.exitCode === null && !child.signalCode) child.kill();
+      const ended = await Promise.race([exited.then(() => true), delay(2000, false, { ref: false })]);
+      if (!ended && child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
       await exited;
+    } else {
+      socket?.close();
     }
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   };
@@ -116,7 +128,7 @@ export async function launch(binary, work, onExit, { test = false, signal } = {}
     socket = new WebSocket(await endpoint(profile, child, signal));
     const timeout = AbortSignal.timeout(10000);
     await once(socket, "open", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    const send = connect(socket, onExit);
+    send = connect(socket, onExit);
     await send("session.new", { capabilities: {} });
     signal?.removeEventListener("abort", stop);
     return { send, stop };

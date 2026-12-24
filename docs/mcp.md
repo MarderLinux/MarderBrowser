@@ -34,6 +34,8 @@ node ai/mcp/main.mjs "$browser" "$work"
    shown. **STOP** closes the listener and browser and removes the temporary
    profile. Closing the panel has the same effect. An abnormal system exit
    can leave a temporary profile. Review the scratch directory after a crash.
+The launcher requests a browser shutdown first and terminates its own browser
+process if it does not exit within the short grace period.
 
 ## Scope and tests
 
