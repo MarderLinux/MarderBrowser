@@ -2,7 +2,7 @@
 
 The browser of [MarderLinux](https://github.com/MarderLinux), for people and AI agents. It is based on Firefox ESR.
 
-> **Status: planning.** There is nothing to install yet.
+See the [design and release checks](docs/design.md). Development is in progress.
 
 ## What it will do
 
@@ -14,3 +14,5 @@ The browser of [MarderLinux](https://github.com/MarderLinux), for people and AI 
 Everything with AI is optional and off by default.
 
 Firefox is a trademark of the Mozilla Foundation. This project is not connected to Mozilla.
+
+Marder Browser source is licensed under [MPL 2.0](LICENSE).
