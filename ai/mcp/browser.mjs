@@ -23,9 +23,10 @@ const defaults = {
   "permissions.default.desktop-notification": 2,
 };
 
-async function endpoint(profile, child) {
+async function endpoint(profile, child, signal) {
   const file = join(profile, "WebDriverBiDiServer.json");
   for (let attempt = 0; attempt < 300; attempt++) {
+    signal?.throwIfAborted();
     if (child.exitCode !== null || child.signalCode) throw new Error("Browser exited");
     try {
       const { ws_port: port } = JSON.parse(await readFile(file, "utf8"));
@@ -71,7 +72,7 @@ function connect(socket, stop) {
   };
 }
 
-export async function launch(binary, work, onExit, { test = false } = {}) {
+export async function launch(binary, work, onExit, { test = false, signal } = {}) {
   const profile = await mkdtemp(join(resolve(work), "marder-agent-"));
   let child;
   let socket;
@@ -103,16 +104,21 @@ export async function launch(binary, work, onExit, { test = false } = {}) {
     const lines = Object.entries(prefs).map(([name, value]) =>
       "user_pref(" + JSON.stringify(name) + ", " + JSON.stringify(value) + ");");
     await writeFile(join(profile, "user.js"), lines.join("\n"), { flag: "wx" });
+    signal?.throwIfAborted();
     child = spawn(resolve(binary), args, {
       stdio: "ignore", windowsHide: true,
       env: { ...process.env, MOZ_CRASHREPORTER_DISABLE: "1" },
     });
     await once(child, "spawn");
     child.once("exit", onExit);
-    socket = new WebSocket(await endpoint(profile, child));
-    await once(socket, "open", { signal: AbortSignal.timeout(10000) });
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", stop, { once: true });
+    socket = new WebSocket(await endpoint(profile, child, signal));
+    const timeout = AbortSignal.timeout(10000);
+    await once(socket, "open", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     const send = connect(socket, onExit);
     await send("session.new", { capabilities: {} });
+    signal?.removeEventListener("abort", stop);
     return { send, stop };
   } catch (error) {
     await stop();

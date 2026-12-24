@@ -58,7 +58,8 @@ function inPage(origin, operation, index, input) {
     return {
       kind: field ? "field" : element.localName,
       label: label.slice(0, 120),
-      destination: element.href || element.formAction || element.form?.action || "",
+      destination: element.href || (element.hasAttribute("formaction")
+        ? element.formAction : element.form?.action) || "",
     };
   };
 
@@ -116,6 +117,20 @@ function content(value) {
 export function controller(send, panel) {
   const snapshots = new Map();
 
+  async function checkViewport(tab, origin) {
+    const tree = await send("browsingContext.getTree", { root: tab });
+    const ids = [];
+    function inspect(frame) {
+      if (site(frame.url) !== origin || !Array.isArray(frame.children)) {
+        throw new Error("Unverified frame");
+      }
+      ids.push(frame.context);
+      frame.children.forEach(inspect);
+    }
+    inspect(tree.contexts[0]);
+    return JSON.stringify(ids);
+  }
+
   async function tabs() {
     const result = await send("browsingContext.getTree", { maxDepth: 0 });
     return result.contexts.map(context => ({
@@ -134,14 +149,15 @@ export function controller(send, panel) {
     return { realm: response.realm, data: response.result.value };
   }
 
-  return async function call(name, args) {
+  return async function call(name, args, signal) {
     if (!validCall(name, args)) throw new Error("Invalid call");
     const visible = await tabs();
+    signal?.throwIfAborted();
     if (name === "tabs") return content(visible);
     const { tab, control } = args;
     const origin = visible.find(entry => entry.tab === tab)?.origin;
     if (!origin) throw new Error("Site unavailable");
-    const permitted = () => panel.allowed(origin);
+    const permitted = () => !signal?.aborted && panel.allowed(origin);
     const target = { context: tab, sandbox: "marder" };
     if (name === "read") {
       const { realm, data } = await page(target, origin, "read");
@@ -154,10 +170,10 @@ export function controller(send, panel) {
     }
 
     if (name === "screenshot") {
+      const before = await checkViewport(tab, origin);
       const { data } = await send("browsingContext.captureScreenshot", { context: tab });
-      const current = (await tabs()).find(item => item.tab === tab);
-      if (current?.origin !== origin || data.length > 8000000 ||
-          !await panel.approve({ name, origin, image: data }) || !permitted()) {
+      if (await checkViewport(tab, origin) !== before || !permitted() || data.length > 8000000 ||
+          !await panel.approve({ name, origin, image: data }, signal) || !permitted()) {
         throw new Error("Image withheld");
       }
       return { content: [
@@ -175,9 +191,11 @@ export function controller(send, panel) {
     const description = JSON.parse(data);
     if (name === "type" && description.kind !== "field") throw new Error("Invalid field");
     const destination = site(description.destination);
-    if (!permitted() || !await panel.approve({
+    const allowed = () => permitted() &&
+      (!description.destination || (destination && panel.allowed(destination)));
+    if (!allowed() || !await panel.approve({
       name, origin, destination, label: description.label, text: args.text,
-    }) || !permitted()) throw new Error("Action denied");
+    }, signal) || !allowed()) throw new Error("Action denied");
     await page(realm, origin, name, index, args.text ?? "");
     return content({ status: "done" });
   };

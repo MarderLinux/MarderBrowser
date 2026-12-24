@@ -6,7 +6,8 @@ import { site } from "../ai/mcp/tools.mjs";
 const legacy = "2025-11-25";
 const modern = "2026-07-28";
 
-async function post(server, method, params = {}, headers = {}, id = 1) {
+async function post(server, method, params = {}, headers = {}) {
+  const id = method.startsWith("notifications/") ? undefined : 1;
   return fetch(server.url, {
     method: "POST",
     headers: {
@@ -80,8 +81,10 @@ test("concurrent actions cannot share an approval", async t => {
   await started.promise;
   try {
     assert.equal((await post(server, "tools/call", { name: "tabs" })).status, 409);
+    const cancel = await post(server, "notifications/cancelled", { requestId: 1 });
+    assert.equal(cancel.status, 202);
   } finally {
     pending.resolve({ contexts: [] });
   }
-  assert.equal((await first).status, 200);
+  assert.equal((await (await first).json()).result.isError, true);
 });

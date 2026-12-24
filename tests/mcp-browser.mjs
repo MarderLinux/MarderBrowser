@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { launch } from "../ai/mcp/browser.mjs";
+import { listen } from "../ai/mcp/server.mjs";
 import { controller } from "../ai/mcp/tools.mjs";
 
 test("isolated ESR BiDi actions and stale controls", async t => {
@@ -30,16 +31,32 @@ test("isolated ESR BiDi actions and stale controls", async t => {
   await navigate();
   let grant = false;
   let approve = async () => false;
-  const call = controller(send, {
+  const panel = {
     allowed: value => grant && value === origin,
     approve: request => approve(request),
-  });
+    audit() {},
+  };
+  const call = controller(send, panel);
+  const mcp = await listen(send, panel);
+  t.after(() => mcp.stop());
   const result = async (name, args) => JSON.parse((await call(name, args)).content[0].text);
   assert.deepEqual(await result("tabs", {}), []);
   await assert.rejects(call("read", { tab: context }));
   grant = true;
   const [{ tab }] = await result("tabs", {});
   assert.equal(tab, context);
+  const response = await fetch(mcp.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "Mcp-Protocol-Version": "2025-11-25",
+      Authorization: "Bearer " + mcp.token,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "read", arguments: { tab } } }),
+  });
+  assert.match((await response.json()).result.content[0].text, /Example/);
   const read = async () => (await result("read", { tab })).untrustedPageContent;
   const first = await read();
   assert.match(first.text, /Example/);
@@ -59,6 +76,21 @@ test("isolated ESR BiDi actions and stale controls", async t => {
   const image = (await call("screenshot", { tab })).content[1];
   assert.ok(image.data.startsWith("iVBOR"));
   assert.equal(image.data, preview);
+  const evaluate = expression => send("script.evaluate", {
+    target: { context }, expression, awaitPromise: true,
+  });
+  await evaluate(`document.body.insertAdjacentHTML("beforeend",
+    '<a href="https://example.org">External</a><form action="https://example.org"><button>Submit</button></form>')`);
+  await assert.rejects(action("click", "External"), /denied/);
+  await assert.rejects(action("click", "Submit"), /denied/);
+  await evaluate(`new Promise(resolve => {
+    const frame = document.createElement("iframe");
+    frame.onload = () => resolve(true);
+    frame.src = "data:text/html,private";
+    document.body.append(frame);
+  })`);
+  await assert.rejects(call("screenshot", { tab }), /frame/);
+  await navigate();
   await action("type", "Query", { text: "example input" });
   const value = await send("script.evaluate", {
     target: { context }, expression: "document.querySelector('[aria-label]').value", awaitPromise: false,

@@ -31,7 +31,7 @@ async function parseBody(request) {
 export async function listen(send, panel) {
   const token = randomBytes(32).toString("base64url");
   const call = controller(send, panel);
-  let busy = false;
+  let active;
   let stopped = false;
 
   async function handle(request, response) {
@@ -75,7 +75,12 @@ export async function listen(send, panel) {
     } else if (!version && method !== "initialize") {
       return error(-32020, "Missing protocol version");
     }
-    if (method.startsWith("notifications/") && id === undefined) return reply(202);
+    if (method.startsWith("notifications/") && id === undefined) {
+      if (method === "notifications/cancelled" && active && active.id === params.requestId) {
+        active.cancel();
+      }
+      return reply(202);
+    }
     if (!Number.isSafeInteger(id) && typeof id !== "string") return error(-32600, "Invalid ID");
     function success(result) {
       if (version === modern) {
@@ -96,10 +101,14 @@ export async function listen(send, panel) {
 
     const { name, arguments: args = {} } = params;
     if (!validCall(name, args)) return error(-32602, "Invalid tool or arguments");
-    if (busy) return error(-32000, "An action is pending", 409);
-    busy = true;
+    if (active) return error(-32000, "An action is pending", 409);
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    active = { id, cancel };
+    response.once("close", cancel);
     try {
-      const result = await call(name, args);
+      const result = await call(name, args, abort.signal);
+      abort.signal.throwIfAborted();
       if (stopped) return;
       panel.audit(name, "completed");
       success(result);
@@ -108,7 +117,8 @@ export async function listen(send, panel) {
       panel.audit(name, "blocked");
       success({ isError: true, content: [{ type: "text", text: "Action blocked or unavailable." }] });
     } finally {
-      busy = false;
+      response.off("close", cancel);
+      active = undefined;
     }
   }
 
@@ -123,6 +133,7 @@ export async function listen(send, panel) {
     token,
     stop() {
       stopped = true;
+      active?.cancel();
       server.close();
       server.closeAllConnections();
     },
