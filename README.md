@@ -7,6 +7,8 @@ The [normal-mode test guide](docs/normal.md) covers staging and checking
 the browser defaults with a signed copy of uBlock Origin.
 See [local browser control](docs/mcp.md) for the opt-in MCP server and tests.
 The [platform roadmap](docs/platforms.md) starts with MarderLinux.
+See the [packaging preparation guide](docs/packaging.md) for the Linux trial.
+The [sidebar helper guide](docs/sidebar.md) records its remaining checks.
 
 ## What it will do
 

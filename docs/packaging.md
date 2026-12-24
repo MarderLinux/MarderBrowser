@@ -1,0 +1,89 @@
+# MarderLinux packaging
+
+This is the preparation guide for the MarderLinux package maintainer.
+No release package has been built or verified on MarderLinux yet. The package
+recipe belongs to the distribution. Keep the browser repository and distribution
+recipe separate.
+
+## Inputs
+
+- Pin the Firefox ESR release and exact source revision. Verify the official
+  source and artifact downloads using their published checksums or signatures.
+- Record the Marder Browser commit, branding inputs, configuration and any
+  patches. Pin the signed uBlock Origin XPI from [normal mode](normal.md).
+- Use Mozilla's [Linux build prerequisites](https://firefox-source-docs.mozilla.org/setup/linux_build.html)
+  and [artifact build instructions](https://firefox-source-docs.mozilla.org/contributing/build/artifact_builds.html).
+  Check that artifacts exist for the exact revision and architecture. Obtain
+  any missing build dependencies through the approved distribution process.
+- Measure free space before downloads. Keep the project reserve and the
+  approved download limit. Run with low priority and at most two CPU threads.
+  A full source build requires separate approval.
+
+## Artifact trial
+
+Use an ordinary user and a clean, disposable ESR checkout. The following
+variables are absolute paths on the build host. `repo` is this repository,
+`source_dir` the checkout, `firefox` a verified upstream executable and
+`work` a private scratch directory. Select two CPUs available to the user
+for `cpu_set`.
+
+```sh
+export MOZCONFIG="$repo/branding/mozconfig"
+taskset -c "$cpu_set" nice -n 19 node "$repo/branding/stage.mjs" "$source_dir" "$firefox" "$work"
+cd "$source_dir"
+taskset -c "$cpu_set" nice -n 19 ./mach build -j2
+taskset -c "$cpu_set" nice -n 19 ./mach package
+```
+
+The branding generator requires a fresh `browser/branding/marder` directory.
+The artifact trial validates resources and UI only. It cannot deliver changes
+to native code. Stop if artifacts do not match. Do not silently fall back to
+a full build. Record elapsed time, peak memory, disk usage and build logs.
+
+## Package staging
+
+Unpack the trial package into a clean package staging root. Set `runtime` to
+the directory in that root which will contain the browser executable.
+For the intended installation prefix `/usr/lib/marder-browser`, run
+
+```sh
+python3 -B "$repo/settings/stage.py" "$runtime" "$xpi"
+```
+
+The script checks the XPI hash, ID and version and refuses to overwrite
+existing files. Its policy uses the installed absolute path. For a disposable
+test tree, supply `--prefix "$runtime"` instead. Keep the XPI and policy
+together. Review [normal mode](normal.md) and [Bau](bau.md) before testing.
+Check the staging operation without installing anything with
+`python3 -B tests/stage.py "$xpi" "$work"` from the repository root.
+Install the Bau launcher and its adjacent preferences only after verifying
+the distribution's launcher paths. Keep user profiles out of the package.
+
+The [sidebar helper](sidebar.md) is a development extension. Its native
+keyring bridge needs Python 3 and Secret Service. Generate the native host
+manifest as documented there. The extension's production signing or built-in
+integration and its opt-in UI still need verification. Do not disable add-on
+signature checks to install it. Do not enable AI or configure a provider in
+the package. The MCP service must also remain off until explicitly started.
+
+Include desktop entry and icon resources under the Marder name. Verify the
+executable name and installed paths against the actual artifact. Retain
+third-party notices and provide matching source, including uBlock Origin
+source and build information, as described in [design](design.md).
+
+## Release checks
+
+1. Run the normal, Bau, sidebar and MCP checks on MarderLinux. Test offline
+   first launch, ad blocking, per-site exceptions, login persistence and
+   search. Inspect policy errors and network traffic.
+2. Check names and logos in all shipped locales and themes. Test separate
+   Bau windows, cleanup after closing and crashes, and normal-profile
+   isolation. Compare with Mullvad on the same host and record failures.
+3. Test sidebar permissions, the real keyring and MCP approvals with a
+   disposable profile. Verify AI is off on first launch.
+4. Test an upgrade from the previous package and confirm profile retention.
+   Verify distribution-managed security updates before disabling upstream
+   application updates. Do not ship a stale ESR.
+5. Have the distribution maintainer sign the package and repository metadata
+   after the user resolves the signing question. Publish matching source and
+   notices with the binary.
