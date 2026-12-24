@@ -53,11 +53,11 @@ def request(port, method, path, body=None):
 
 
 @contextmanager
-def browser(driver, binary, profile):
+def browser(driver, binary, profile, environment=None):
     port = free_port()
     command = [driver, "--port", str(port), "--marionette-port", str(free_port()),
                "--allow-system-access", "--log", "error"]
-    env = dict(os.environ, MOZ_CRASHREPORTER_DISABLE="1", MOZ_NO_REMOTE="1")
+    env = dict(environment or os.environ, MOZ_CRASHREPORTER_DISABLE="1", MOZ_NO_REMOTE="1")
     process = subprocess.Popen(command, env=env)
     try:
         for _ in range(100):

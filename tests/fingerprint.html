@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser privacy comparison</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif }
+  body { max-width: 39rem; margin: 8vh auto; padding: 1rem }
+  table { width: 100%; border-collapse: collapse }
+  th, td { padding: .8rem 0; border-bottom: 1px solid GrayText; text-align: left }
+  td { text-align: right }
+  button { font: inherit; margin-top: 1.5rem; padding: .5rem 1rem }
+</style>
+<h1>Browser privacy comparison</h1>
+<p>Use the same window size and zoom for each run. These checks stay on
+this page. They measure a few browser properties and give no anonymity score.</p>
+<table>
+  <tbody>
+    <tr><th scope="row">Current UTC offset is zero</th><td id="utc"></td></tr>
+    <tr><th scope="row">Reports two logical processors</th><td id="twoCpus"></td></tr>
+    <tr><th scope="row">Screen size equals viewport size</th><td id="screenMatchesViewport"></td></tr>
+    <tr><th scope="row">Both dimensions are multiples of 100</th><td id="hundredPixelGrid"></td></tr>
+  </tbody>
+</table>
+<button type="button">Measure again</button>
+<script>
+  function measure() {
+    const values = {
+      utc: new Date().getTimezoneOffset() === 0,
+      twoCpus: navigator.hardwareConcurrency === 2,
+      screenMatchesViewport: screen.width === innerWidth && screen.height === innerHeight,
+      hundredPixelGrid: innerWidth % 100 === 0 && innerHeight % 100 === 0,
+    };
+    for (const [id, value] of Object.entries(values)) {
+      document.getElementById(id).textContent = value ? "Yes" : "No";
+    }
+    return values;
+  }
+  document.querySelector("button").addEventListener("click", measure);
+  measure();
+</script>
+</html>
