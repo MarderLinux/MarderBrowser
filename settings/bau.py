@@ -33,17 +33,25 @@ def run(binary, runtime):
                 return browser.wait()
 
 
+def runtime_directory():
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base or not Path(base).is_absolute():
+        raise ValueError("Set a private XDG_RUNTIME_DIR")
+    runtime = Path(base)
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Expected a private runtime directory owned by this user")
+    return runtime
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("browser", type=Path)
     args = parser.parse_args()
-    base = os.environ.get("XDG_RUNTIME_DIR")
-    if not base or not Path(base).is_absolute():
-        parser.error("Set a private XDG_RUNTIME_DIR")
-    runtime = Path(base)
-    info = runtime.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        parser.error("Expected a private runtime directory owned by this user")
+    try:
+        runtime = runtime_directory()
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     return run(args.browser.resolve(strict=True), runtime)
 
 

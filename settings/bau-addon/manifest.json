@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Marder Bau",
+  "version": "0.1.0",
+  "description": "Open a separate disposable Bau window.",
+  "permissions": ["nativeMessaging"],
+  "background": { "scripts": ["background.js"] },
+  "action": {
+    "default_title": "Open Bau window",
+    "default_icon": "bau.svg"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bau@marderbrowser.org",
+      "strict_min_version": "128.0"
+    }
+  }
+}

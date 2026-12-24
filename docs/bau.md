@@ -22,6 +22,28 @@ Downloads the user explicitly saves and external system records have their
 own lifetime. The native window action, close behavior with additional
 windows and interrupted-session cleanup still need integration testing.
 
+## Toolbar action prototype
+
+The separate `settings/bau-addon` extension requests a new session through
+native messaging. Each click requests an independent launcher process. It
+does not enable the AI helper. The badge reports a failed launch request.
+
+For a Linux trial, place `bau-host.py`, `bau.py` and `bau.js` together in
+the browser runtime directory. Make `bau-host.py` executable. Create
+`bau-browser.json` in that directory with a `browser` field containing the
+absolute path to the executable in the same directory. Generate the native
+manifest with
+`python3 settings/bau-host-manifest.py /absolute/installed/path/bau-host.py`.
+Register it as `org.marderbrowser.bau.json` in the browser's native messaging
+host directory. See the [Mozilla native manifest reference](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests).
+The extension needs production signing or built-in integration before
+distribution. Do not disable signature checks.
+
+Run `node --test tests/bau-action.mjs` and
+`python3 -B tests/bau-host.py "$work"` for simulated action and launcher
+checks. They do not launch a browser. Verify actual toolbar clicks, multiple
+windows, cleanup and native host registration on MarderLinux.
+
 ## Reproduce the comparison
 
 Use the [normal test prerequisites](normal.md) and run
