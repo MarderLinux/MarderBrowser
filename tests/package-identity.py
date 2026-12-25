@@ -22,6 +22,7 @@ def main():
         assert module.check(root, "marder-browser")["name"] == "MarderBrowser"
         for content in (
             "[App]\nName=Firefox\n",
+            "[App]\nName=MarderBrowser\n",
             "[App]\nName=MarderBrowser\nRemotingName=firefox\n",
             "[App]\nName=MarderFirefox\n",
             "[App]\nName=\n",

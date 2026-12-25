@@ -54,6 +54,8 @@ directory. It does not contact a remote service.
 
 Install `branding/marder-browser.desktop` in the desktop applications directory
 and `branding/marder.svg` as the scalable `marder-browser` application icon.
-Provide the `marder-browser` executable on PATH. Check the actual window
+Provide the `marder-browser` executable on PATH. The build configuration sets
+the remoting name explicitly to keep desktop activation separate from Firefox.
+Check the actual window
 class, taskbar icon, About dialog and desktop launch on MarderLinux before
 setting a matching StartupWMClass in the desktop entry if needed.

@@ -1,5 +1,6 @@
 ac_add_options --enable-artifact-builds
 ac_add_options --with-branding=browser/branding/marder
 ac_add_options --with-app-basename=MarderBrowser
+export MOZ_APP_REMOTINGNAME=marder-browser
 mk_add_options MOZ_MAKE_FLAGS="-j2"
 mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/obj-marder

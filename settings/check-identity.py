@@ -19,8 +19,9 @@ def check(runtime, binary):
         raise ValueError("Missing application name")
     identity = {"executable": binary, "name": name}
     remoting = metadata.get("App", "RemotingName", fallback="").strip()
-    if remoting:
-        identity["remoting name"] = remoting
+    if not remoting:
+        raise ValueError("Missing remoting name")
+    identity["remoting name"] = remoting
     for field, value in identity.items():
         if "marder" not in value.casefold() or any(
             brand in value.casefold() for brand in ("firefox", "brave", "mullvad", "tor browser")
