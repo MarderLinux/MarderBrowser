@@ -36,6 +36,11 @@ function releaseOrigin(origin) {
   browser.permissions.remove({ origins: [hostPattern(origin)] }).catch(() => {});
 }
 
+function clearReply() {
+  $("reply").textContent = "";
+  $("reply").hidden = true;
+}
+
 function clearPage() {
   captureSequence++;
   clearDraft();
@@ -44,6 +49,7 @@ function clearPage() {
   releaseOrigin(source.dataset.origin);
   delete source.dataset.origin;
   source.textContent = t("none");
+  clearReply();
 }
 
 function updatePrompt() {
@@ -75,6 +81,7 @@ async function message(tab, value) {
 
 async function capture() {
   clearDraft();
+  clearReply();
   const sequence = ++captureSequence;
   $("capture").disabled = true;
   status.textContent = "";
@@ -113,8 +120,6 @@ async function capture() {
 $("capture").addEventListener("click", capture);
 $("forget").addEventListener("click", () => {
   clearPage();
-  $("reply").textContent = "";
-  $("reply").hidden = true;
   status.textContent = t("cleared");
 });
 

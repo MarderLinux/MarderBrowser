@@ -42,8 +42,11 @@ test("switching tabs clears the page and releases its permission", async () => {
   await new Promise(setImmediate);
   await f.capture();
   assert.equal(f.node("source").dataset.origin, "https://example.org");
+  f.node("reply").textContent = "Previous reply";
   f.activate(2);
   assert.equal(f.node("source").dataset.origin, undefined);
+  assert.equal(f.node("reply").textContent, "");
+  assert.equal(f.node("reply").hidden, true);
   assert.equal(f.removed[0].origins[0], "https://example.org/*");
 });
 
