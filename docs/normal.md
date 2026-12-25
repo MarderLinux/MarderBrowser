@@ -46,7 +46,8 @@ fixture. External HTTP(S) uses a closed proxy port. It checks active uBlock
 Origin, a blocked banner request, a control request, privacy defaults,
 search and persistence of a synthetic cookie across restart.
 The test enables `extensions.installDistroAddons` because WebDriver disables
-distribution add-ons by default. It also checks removal across a restart.
+distribution add-ons by default. It checks disabling across a restart,
+re-enabling, removal and another restart.
 
 On MarderLinux also check a disconnected first launch, toolbar placement,
 the per-site switch and reload, a real login on a test account, policy errors

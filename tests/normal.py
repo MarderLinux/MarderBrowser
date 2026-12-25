@@ -167,6 +167,38 @@ def check(driver, binary, profile, server):
     with browser(driver, binary, profile) as post:
         post("/moz/context", context="chrome")
         try:
+            disabled = post("/execute/async", args=[ADDON], script="""
+                const [id, done] = arguments;
+                const { AddonManager } = ChromeUtils.importESModule(
+                  "resource://gre/modules/AddonManager.sys.mjs");
+                AddonManager.getAddonByID(id).then(async addon => {
+                  await addon.disable();
+                  done(!addon.isActive);
+                }).catch(() => done(false));
+            """)
+            assert disabled, "The default extension could not be disabled"
+        finally:
+            post("/moz/context", context="content")
+    with browser(driver, binary, profile) as post:
+        assert not read_settings(post)["active"], "Disabled extension was re-enabled"
+        post("/moz/context", context="chrome")
+        try:
+            enabled = post("/execute/async", args=[ADDON], script="""
+                const [id, done] = arguments;
+                const { AddonManager } = ChromeUtils.importESModule(
+                  "resource://gre/modules/AddonManager.sys.mjs");
+                AddonManager.getAddonByID(id).then(async addon => {
+                  await addon.enable();
+                  done(addon.isActive);
+                }).catch(() => done(false));
+            """)
+            assert enabled, "The default extension could not be enabled"
+        finally:
+            post("/moz/context", context="content")
+
+    with browser(driver, binary, profile) as post:
+        post("/moz/context", context="chrome")
+        try:
             removed = post("/execute/async", args=[ADDON], script="""
                 const [id, done] = arguments;
                 const { AddonManager } = ChromeUtils.importESModule(
