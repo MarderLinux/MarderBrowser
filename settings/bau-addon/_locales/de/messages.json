@@ -1,0 +1,5 @@
+{
+  "description": { "message": "Ein separates Bau-Fenster mit flüchtigem Profil öffnen." },
+  "open": { "message": "Bau-Fenster öffnen" },
+  "failed": { "message": "Bau konnte nicht geöffnet werden. Prüfe die Installation des Starters." }
+}

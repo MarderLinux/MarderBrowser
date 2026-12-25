@@ -23,9 +23,10 @@ def main():
         profile.mkdir()
         addon = root / "bau.xpi"
         with ZipFile(addon, "w") as archive:
-            for path in (ROOT / "settings" / "bau-addon").iterdir():
+            source = ROOT / "settings" / "bau-addon"
+            for path in source.rglob("*"):
                 if path.is_file():
-                    archive.write(path, path.name)
+                    archive.write(path, path.relative_to(source).as_posix())
         with browser(args.driver.resolve(), args.firefox.resolve(), profile) as post:
             assert post("/moz/addon/install", path=str(addon), temporary=True) == ADDON_ID
             post("/moz/context", context="chrome")

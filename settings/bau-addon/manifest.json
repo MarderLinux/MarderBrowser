@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Marder Bau",
+  "default_locale": "en",
   "version": "0.1.0",
-  "description": "Open a separate disposable Bau window.",
+  "description": "__MSG_description__",
   "permissions": ["nativeMessaging"],
   "background": { "scripts": ["background.js"] },
   "action": {
-    "default_title": "Open Bau window",
+    "default_title": "__MSG_open__",
     "default_icon": "bau.svg"
   },
   "browser_specific_settings": {

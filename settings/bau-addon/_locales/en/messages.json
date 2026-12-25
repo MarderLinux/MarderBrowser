@@ -1,0 +1,5 @@
+{
+  "description": { "message": "Open a separate disposable Bau window." },
+  "open": { "message": "Open Bau window" },
+  "failed": { "message": "Bau could not be opened. Check the launcher installation." }
+}
