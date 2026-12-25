@@ -364,7 +364,7 @@ class Host:
         elif action != "status" or not self.job:
             raise ValueError("Unknown action")
         result = self.job.status()
-        if result["state"] in ("complete", "cancelled", "failed"):
+        if result["state"] in ("complete", "cancelled"):
             self.release()
         return result
 

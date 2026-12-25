@@ -72,7 +72,8 @@ Check actual network destinations in a clean packaged profile.
 
 ## Profiles and controls
 
-- Normal keeps logins. Start blank, search with DuckDuckGo, disable sponsored
+- Normal keeps logins. Show the local Marder home page and blank new tabs,
+  search with DuckDuckGo, disable sponsored
   content and telemetry, enable tracking protection and provide uBlock Origin's
   site switch. Check the first offline launch, blocking on a local fixture,
   site exceptions and cookie persistence after restart.
