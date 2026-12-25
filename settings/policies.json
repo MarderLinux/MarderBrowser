@@ -34,13 +34,11 @@
       "SponsoredSuggestions": false,
       "OnlineEnabled": false
     },
+    "Extensions": {
+      "Install": ["file:///usr/lib/marder-browser/distribution/ublock_origin-1.78.2.xpi"]
+    },
     "ExtensionSettings": {
-      "uBlock0@raymondhill.net": {
-        "installation_mode": "force_installed",
-        "install_url": "file:///usr/lib/marder-browser/distribution/ublock_origin-1.78.2.xpi",
-        "default_area": "navbar",
-        "private_browsing": true
-      }
+      "uBlock0@raymondhill.net": { "private_browsing": true }
     }
   }
 }

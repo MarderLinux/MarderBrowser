@@ -21,9 +21,10 @@ def main():
         stage(runtime, args.xpi, runtime)
         distribution = runtime / "distribution"
         policy = json.loads((distribution / "policies.json").read_text(encoding="utf-8"))
-        addon = policy["policies"]["ExtensionSettings"][ADDON]
-        assert addon["install_url"] == (distribution / f"ublock_origin-{VERSION}.xpi").as_uri()
-        assert addon["installation_mode"] == "force_installed"
+        installs = policy["policies"]["Extensions"]["Install"]
+        assert installs == [(distribution / f"ublock_origin-{VERSION}.xpi").as_uri()]
+        assert "Locked" not in policy["policies"]["Extensions"]
+        assert "installation_mode" not in policy["policies"]["ExtensionSettings"][ADDON]
         assert (runtime / "defaults" / "pref" / "marder.js").is_file()
         try:
             stage(runtime, args.xpi, runtime)

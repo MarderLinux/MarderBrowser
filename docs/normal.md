@@ -5,6 +5,10 @@ login cookies. New tabs and the home page start blank. DuckDuckGo handles
 searches. Tracking protection and the uBlock Origin toolbar button are on.
 To allow a site in uBlock Origin, open the button, select power and reload.
 Check the browser shield separately if tracking protection affects the site.
+The initial uBlock installation uses the `Extensions.Install` policy without
+an extension lock. Users can disable or remove it in the extension manager.
+Changing the installation URL in a later package can reinstall it, so test
+upgrades after removal before release.
 
 ## Stage the files
 

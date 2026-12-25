@@ -25,12 +25,12 @@ def stage(root, xpi, prefix=None):
             raise ValueError("Unexpected add-on ID or version")
 
     config = json.loads((SETTINGS / "policies.json").read_text(encoding="utf-8"))
-    addon = config["policies"]["ExtensionSettings"][ADDON]
-    name = Path(urlsplit(addon["install_url"]).path).name
+    installs = config["policies"]["Extensions"]["Install"]
+    name = Path(urlsplit(installs[0]).path).name
     if name != f"ublock_origin-{VERSION}.xpi":
         raise ValueError("Policy and package version differ")
     if prefix is not None:
-        addon["install_url"] = (prefix / "distribution" / name).as_uri()
+        installs[0] = (prefix / "distribution" / name).as_uri()
 
     distribution = root / "distribution"
     defaults = root / "defaults" / "pref"

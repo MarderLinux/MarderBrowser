@@ -111,6 +111,8 @@ def read_settings(post):
             const prefs = Services.prefs;
             AddonManager.getAddonByID(id).then(addon => done({
               active: addon?.isActive ?? false,
+              removable: Boolean(addon?.permissions & AddonManager.PERM_CAN_UNINSTALL),
+              disableable: Boolean(addon?.permissions & AddonManager.PERM_CAN_DISABLE),
               version: addon?.version,
               search: SearchService.defaultEngine?.name,
               telemetry: prefs.getBoolPref("datareporting.healthreport.uploadEnabled"),
@@ -142,6 +144,7 @@ def check(driver, binary, profile, server):
                 time.sleep(0.2)
             print(settings, flush=True)
             assert settings["active"] and settings["search"] == "DuckDuckGo"
+            assert settings["removable"] and settings["disableable"]
             assert settings["version"] == VERSION
             assert settings["tracking"] and settings["home"] == "about:blank"
             assert settings["chat"] == "blocked"
@@ -157,6 +160,24 @@ def check(driver, binary, profile, server):
             else:
                 post("/cookie", cookie={"name": "fixture", "value": "retained",
                                         "expiry": int(time.time()) + 3600})
+
+    with browser(driver, binary, profile) as post:
+        post("/moz/context", context="chrome")
+        try:
+            removed = post("/execute/async", args=[ADDON], script="""
+                const [id, done] = arguments;
+                const { AddonManager } = ChromeUtils.importESModule(
+                  "resource://gre/modules/AddonManager.sys.mjs");
+                AddonManager.getAddonByID(id).then(async addon => {
+                  await addon.uninstall();
+                  done(!(await AddonManager.getAddonByID(id)));
+                }).catch(() => done(false));
+            """)
+            assert removed, "The default extension could not be removed"
+        finally:
+            post("/moz/context", context="content")
+    with browser(driver, binary, profile) as post:
+        assert not read_settings(post)["active"], "Removed extension was reinstalled"
 
 
 def main():
