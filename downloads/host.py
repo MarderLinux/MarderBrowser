@@ -387,7 +387,13 @@ class Host:
         return result
 
 
+def terminate_host(_signum, _frame):
+    raise SystemExit(0)
+
+
 def main():
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, terminate_host)
     host = Host()
     source, target = sys.stdin.buffer, sys.stdout.buffer
     try:

@@ -107,6 +107,12 @@ def main():
                 self.state = "cancelled"
 
     native = host.Host()
+    try:
+        host.terminate_host(None, None)
+    except SystemExit as error:
+        assert error.code == 0
+    else:
+        raise AssertionError("Termination did not trigger cleanup")
     native.job = FailedJob()
     with patch.object(native, "release") as release:
         assert native.handle({"action": "status"})["state"] == "failed"

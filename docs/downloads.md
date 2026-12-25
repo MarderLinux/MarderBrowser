@@ -93,6 +93,10 @@ Linux build must reject the first and omit the cookie on the second.
 
 The extension needs production signing or built-in integration. Register the
 native manifest using `python3 downloads/host-manifest.py /absolute/path/host.py`.
+Save its output as
+`/usr/lib/mozilla/native-messaging-hosts/org.marderbrowser.downloads.json`
+in the package, using the installed absolute path to the executable host.
+See [Mozilla's manifest locations](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests).
 Make the host executable. Test the menu, native messaging, missing engine,
 restart, slow servers, redirects, file collisions and cleanup on MarderLinux.
 Check permission prompts and browser fallback on sites requiring cookies.
