@@ -65,7 +65,7 @@ browser.menus.onClicked.addListener(async (info, tab) => {
   try {
     const url = address(info.linkUrl);
     const id = crypto.randomUUID();
-    drafts.set(id, { url, name: suggestedName(url) });
+    drafts.set(id, { url, name: suggestedName(url), sourceTab: tab?.id });
     const page = await browser.tabs.create({ url: browser.runtime.getURL("download.html") + "#" + id });
     drafts.get(id).tab = page.id;
   } catch { /* Invalid links are left to the browser. */ }
@@ -94,7 +94,10 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
   if (message.action === "start") {
     const draft = drafts.get(message.id);
     if (!draft || (activeId && activeId !== message.id)) throw new Error("Another download is active.");
-    const result = await native("start", { url: draft.url, name: message.name, directory: message.directory });
+    const result = await native("start", {
+      url: draft.url, name: message.name, directory: message.directory, cookies: message.cookies,
+      recover: message.recover === true,
+    });
     if (!result.error) {
       activeId = message.id;
       activeTab = sender.tab?.id;

@@ -12,18 +12,29 @@ The host uses a private staging directory in the chosen folder and publishes
 the finished file without overwriting an existing file. Files are never opened
 automatically. The extension is unavailable in private windows, including Bau.
 
-The current prototype does not forward browser cookies. Use **Download normally**
-for authenticated downloads or when aria2 fails. This avoids forwarding a
-cookie header to a redirect target. Normal downloads use the browser's own
-cookie handling. Fast downloads cannot currently be recovered from the UI
-after a browser restart. These limitations need resolution before release.
+Cookies are off by default. After selecting the cookie option and starting,
+the browser requests permission for the destination host and reads cookies for
+the link from the source tab's cookie store. Permission is removed after the
+read. Cookies are passed to the helper through native messaging and to aria2
+through standard input, never through command arguments or a log. The patched
+engine sends the header only to the original scheme, host and port. Use
+**Download normally** if permission is denied or the helper cannot read cookies.
+
+To recover an interrupted download, reopen the same link, choose the same
+destination and file name, and select the resume option. The helper requires
+one matching private staging directory and an aria2 control file. It stores a
+hash of the address and the file name, not the address or cookies. A server
+must support resuming, and the source file must be unchanged. The address hash
+does not verify file contents. A crash before a checkpoint can leave an
+unrecoverable staging directory. Normal downloads remain available.
 
 ## Engine restrictions
 
 The official, unmodified aria2 1.37.0 followed an HTTP redirect to FTP in
 the local Windows test. The browser therefore requires a dedicated build
 with [the HTTP-only patch](../patches/aria2-http-only.patch). It rejects
-non-HTTP(S) redirects and disables server-provided cookies. The patch applies
+non-HTTP(S) redirects, disables server-provided cookies and restricts explicit
+cookie headers to the original origin. The patch applies
 to the 1.37.0 source blob checked on Windows. It has not yet been compiled
 or tested with a patched binary. Do not enable the extension in a release
 until the guarded tests pass on MarderLinux.
@@ -31,7 +42,7 @@ until the guarded tests pass on MarderLinux.
 Install the dedicated executable at `/usr/lib/marder-browser/aria2c`.
 After building and testing it, generate
 `/usr/lib/marder-browser/aria2-http-only.json` with
-`{"profile":"marder-http-only-v1","sha256":"<binary SHA-256>"}`.
+`{"profile":"marder-http-only-v2","sha256":"<binary SHA-256>"}`.
 Keep both files owned by the package manager and not writable by users.
 The manifest checks integrity against the installed package; it does not
 prove that a binary was built with the patch. Verify the patch and run
@@ -47,7 +58,8 @@ python3 -B tests/downloads.py "$aria2" "$work" --guarded
 ```
 
 The second command checks invalid addresses and names, file contents,
-pause/resume, cancellation, connection count and FTP redirect rejection.
+pause/resume, recovery from a saved checkpoint, cancellation, connection count,
+FTP redirect rejection and cookie isolation across a port redirect.
 The Windows portable upstream build can run the test without `--guarded`
 for comparison. Its SHA-256 was checked against the
 [Microsoft WinGet manifest](https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/a/aria2/aria2/1.37.0/aria2.aria2.installer.yaml);
@@ -68,7 +80,8 @@ connection by 20 ms per 64 KiB. These are elapsed times on this PC.
 
 Unthrottled startup and scheduling varied substantially. These results do
 not predict Internet performance. The upstream binary followed the FTP
-redirect; the patched Linux build must reject it.
+redirect and forwarded a synthetic cookie across a port redirect. The patched
+Linux build must reject the first and omit the cookie on the second.
 
 ## Remaining release checks
 
@@ -76,5 +89,6 @@ The extension needs production signing or built-in integration. Register the
 native manifest using `python3 downloads/host-manifest.py /absolute/path/host.py`.
 Make the host executable. Test the menu, native messaging, missing engine,
 restart, slow servers, redirects, file collisions and cleanup on MarderLinux.
-Check the browser fallback on sites requiring cookies and document the
-remaining authenticated fast-download and restart-recovery work.
+Check permission prompts and browser fallback on sites requiring cookies.
+Test interruption and recovery on the actual Linux filesystem, including
+unchanged and changed source files, missing checkpoints and ambiguous matches.

@@ -4,8 +4,9 @@ document.querySelectorAll("[data-text]").forEach(node => { node.textContent = te
 const id = location.hash.slice(1);
 let polling;
 let started = false;
-const send = action => browser.runtime.sendMessage({
-  action, id, name: $("name").value, directory: $("directory").value,
+let draft;
+const send = (action, cookies) => browser.runtime.sendMessage({
+  action, id, name: $("name").value, directory: $("directory").value, cookies, recover: $("recover").checked,
 });
 
 function render(result) {
@@ -29,7 +30,8 @@ async function action(name) {
   catch { $("status").textContent = text("unavailable"); clearInterval(polling); }
 }
 
-browser.runtime.sendMessage({ action: "draft", id }).then(draft => {
+browser.runtime.sendMessage({ action: "draft", id }).then(result => {
+  draft = result;
   $("url").value = draft.url;
   $("name").value = draft.name;
   $("directory").value = draft.directory;
@@ -47,12 +49,19 @@ $("start").onclick = async () => {
   if (started) return;
   started = true;
   try {
-    const result = await send("start");
+    let cookies;
+    if ($("cookies").checked) {
+      try { cookies = await selectedCookies(draft); }
+      catch { $("status").textContent = text("cookieFailure"); return; }
+    }
+    const result = await send("start", cookies);
     render(result);
     if (result.state) {
       $("start").disabled = true;
       $("normal").disabled = true;
       $("name").disabled = $("directory").disabled = true;
+      $("cookies").disabled = true;
+      $("recover").disabled = true;
       polling = setInterval(() => action("status"), 1000);
     }
   } catch { $("status").textContent = text("unavailable"); }

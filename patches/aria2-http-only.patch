@@ -31,3 +31,23 @@
    }
  
    A2_LOG_NOTICE(fmt(MSG_REDIRECT, cuid_,
+--- a/src/HttpRequest.cc
++++ b/src/HttpRequest.cc
+@@ -277,8 +277,17 @@
+       requestLine += "\r\n";
+     }
+   }
++  // Cookie headers are restricted to the original scheme, host and port.
++  Request original;
++  const bool sameOrigin = original.setUri(request_->getUri()) &&
++                          original.getProtocol() == request_->getProtocol() &&
++                          original.getHost() == request_->getHost() &&
++                          original.getPort() == request_->getPort();
+   // append additional headers given by user.
+   for (const auto& hd : headers_) {
++    if (util::istartsWith(hd, "Cookie:") && !sameOrigin) {
++      continue;
++    }
+     requestLine += hd;
+     requestLine += "\r\n";
+   }

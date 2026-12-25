@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import socketserver
+import subprocess
 import tempfile
 from threading import Event, Lock, Thread
 import time
@@ -25,6 +26,13 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path in ("/cookie-redirect", "/cookie-target"):
+            self.server.cookies_seen.append(self.headers.get("Cookie"))
+        if self.path == "/cookie-redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.redirect_port}/cookie-target")
+            self.end_headers()
+            return
         if self.path == "/redirect-ftp":
             self.send_response(302)
             self.send_header("Location", self.server.ftp_address)
@@ -50,7 +58,9 @@ class Fixture(BaseHTTPRequestHandler):
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
             self.end_headers()
             for offset in range(start, end + 1, 65536):
-                if self.path.startswith("/pause"):
+                if self.path.startswith("/restart"):
+                    time.sleep(0.12)
+                elif self.path.startswith("/pause"):
                     time.sleep(0.06)
                 elif self.path.startswith("/slow"):
                     time.sleep(0.02)
@@ -92,7 +102,7 @@ def main():
         engine.chmod(0o700)
         manifest = root / "aria2-http-only.json"
         assert not host.verified_engine(engine)
-        manifest.write_text(json.dumps({"profile": "marder-http-only-v1",
+        manifest.write_text(json.dumps({"profile": "marder-http-only-v2",
                                         "sha256": sha256(b"fixture").hexdigest()}), encoding="utf-8")
         assert host.verified_engine(engine)
         engine.write_bytes(b"changed")
@@ -109,15 +119,27 @@ def main():
         except ValueError:
             continue
         raise AssertionError("Invalid file name accepted")
+    for cookies in ([{"name": "a", "value": "x\r\ny"}], [{"name": "a;", "value": "x"}]):
+        try:
+            host.cookie_header(cookies)
+        except ValueError:
+            continue
+        raise AssertionError("Invalid cookies accepted")
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as target, \
             socketserver.TCPServer(("127.0.0.1", 0), FtpProbe) as ftp:
         server.lock, server.active, server.peak = Lock(), 0, 0
+        target.lock, target.active, target.peak = Lock(), 0, 0
+        server.cookies_seen, target.cookies_seen = [], []
+        server.redirect_port = target.server_port
         ftp.connected = Event()
         server.ftp_address = f"ftp://127.0.0.1:{ftp.server_address[1]}/file"
         thread = Thread(target=server.serve_forever, daemon=True)
         ftp_thread = Thread(target=ftp.serve_forever, daemon=True)
+        target_thread = Thread(target=target.serve_forever, daemon=True)
         thread.start()
         ftp_thread.start()
+        target_thread.start()
         try:
             with tempfile.TemporaryDirectory(dir=args.work.resolve(strict=True)) as temp:
                 root = Path(temp)
@@ -149,6 +171,15 @@ def main():
                     assert not ftp.connected.is_set(), "The engine followed an FTP redirect"
                 job.stop(cancel=True)
                 job = host.Job(args.aria2.resolve(strict=True),
+                               f"http://127.0.0.1:{server.server_port}/cookie-redirect",
+                               str(root), "cookie.bin", [{"name": "fixture", "value": "synthetic"}])
+                job.start()
+                assert wait(job)["state"] == "complete"
+                assert server.cookies_seen and all(value == "fixture=synthetic" for value in server.cookies_seen)
+                print("Cookie forwarded across port redirect:", any(target.cookies_seen), flush=True)
+                if args.guarded:
+                    assert not any(target.cookies_seen), "Cookie escaped the original origin"
+                job = host.Job(args.aria2.resolve(strict=True),
                                f"http://127.0.0.1:{server.server_port}/pause",
                                str(root), "resumed.bin")
                 job.start()
@@ -160,6 +191,25 @@ def main():
                 job.start()
                 assert wait(job)["state"] == "complete"
                 assert sha256((root / "resumed.bin").read_bytes()).digest() == sha256(DATA).digest()
+                url = f"http://127.0.0.1:{server.server_port}/restart"
+                job = host.Job(args.aria2.resolve(strict=True), url, str(root), "restart.bin")
+                stopped = subprocess.run([str(args.aria2.resolve(strict=True)), "--no-conf=true",
+                                          "--stop=1", "--dir=" + str(job.work), "--out=payload",
+                                          "--file-allocation=none", "--enable-rpc=false", url],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                assert stopped.returncode == 7, stopped.returncode
+                assert (job.work / "payload.aria2").is_file(), "No restart checkpoint"
+                try:
+                    host.Job(args.aria2.resolve(strict=True), url + "?other", str(root), "restart.bin", recover=True)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("A different address was accepted for recovery")
+                job = host.Job(args.aria2.resolve(strict=True), url, str(root), "restart.bin", recover=True)
+                job.start()
+                result = wait(job)
+                assert result["state"] == "complete", result
+                assert sha256((root / "restart.bin").read_bytes()).digest() == sha256(DATA).digest()
                 job = host.Job(args.aria2.resolve(strict=True),
                                f"http://127.0.0.1:{server.server_port}/pause",
                                str(root), "cancelled.bin")
@@ -170,8 +220,10 @@ def main():
                 assert not (root / "cancelled.bin").exists()
         finally:
             server.shutdown()
+            target.shutdown()
             ftp.shutdown()
             thread.join()
+            target_thread.join()
             ftp_thread.join()
     print("Download checks passed")
 

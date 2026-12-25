@@ -10,10 +10,12 @@ button { padding: .5rem; margin: .2rem; }
 progress { width: 100%; }
 </style>
 <h1 data-text="fast">Fast download</h1>
-<p data-text="intro">Optional download with up to four connections. Cookies are not transferred.</p>
+<p data-text="intro">Optional download with up to four connections. Cookies require your permission.</p>
 <label><span data-text="url">Address</span><input id="url" readonly></label>
 <label><span data-text="name">File name</span><input id="name" maxlength="180"></label>
 <label><span data-text="directory">Destination folder (absolute path)</span><input id="directory"></label>
+<label><input id="cookies" type="checkbox" style="width:auto"> <span data-text="cookies">Use cookies for this address</span></label>
+<label><input id="recover" type="checkbox" style="width:auto"> <span data-text="recover">Resume a matching interrupted download</span></label>
 <button id="start" data-text="fast">Fast download</button>
 <button id="normal" data-text="normal">Download normally</button>
 <progress id="progress" max="100" value="0"></progress>
@@ -22,5 +24,6 @@ progress { width: 100%; }
 <button id="resume" data-text="resume" disabled>Resume</button>
 <button id="cancel" data-text="cancel" disabled>Cancel</button>
 <script src="strings.js"></script>
+<script src="cookies.js"></script>
 <script src="download.js"></script>
 </html>

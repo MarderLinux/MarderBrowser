@@ -6,6 +6,33 @@ import { runInNewContext } from "node:vm";
 
 const sources = await Promise.all(["strings.js", "background.js"].map(file =>
   readFile(new URL("../downloads/extension/" + file, import.meta.url), "utf8")));
+const cookieSource = await readFile(new URL("../downloads/extension/cookies.js", import.meta.url), "utf8");
+
+test("cookies are requested only on demand and restricted to the source tab", async () => {
+  const calls = [];
+  const browser = {
+    permissions: {
+      request: async value => { calls.push(["request", value]); return true; },
+      remove: async value => { calls.push(["remove", value]); },
+    },
+    cookies: {
+      getAllCookieStores: async () => [{ id: "other", tabIds: [1] }, { id: "source", tabIds: [2] }],
+      getAll: async value => { calls.push(["cookies", value]); return [{ name: "a", value: "b", path: "/" }]; },
+    },
+  };
+  const select = runInNewContext(cookieSource + "; selectedCookies", { browser, URL });
+  assert.equal(calls.length, 0);
+  const result = await select({ url: "https://example.org:8443/file", sourceTab: 2 });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), [{ name: "a", value: "b" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["request", { permissions: ["cookies"], origins: ["https://example.org/*"] }],
+    ["cookies", { url: "https://example.org:8443/file", storeId: "source" }],
+    ["remove", { permissions: ["cookies"], origins: ["https://example.org/*"] }],
+  ]);
+  calls.length = 0;
+  await assert.rejects(select({ url: "https://example.org/file", sourceTab: 99 }));
+  assert.deepEqual(calls.map(item => item[0]), ["request", "remove"]);
+});
 
 function fixture(available) {
   const menus = [], calls = [], pages = [];

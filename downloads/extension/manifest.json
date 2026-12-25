@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Offer an optional local aria2 download for links.",
   "permissions": ["menus", "nativeMessaging", "downloads"],
+  "optional_permissions": ["cookies", "http://*/*", "https://*/*"],
   "incognito": "not_allowed",
   "background": { "scripts": ["strings.js", "background.js"], "persistent": true },
   "browser_specific_settings": {
