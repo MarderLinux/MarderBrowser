@@ -29,9 +29,10 @@ export function validateWorkDirectory(info, uid) {
   }
 }
 
-async function endpoint(profile, child, signal) {
+async function endpoint(profile, child, signal, timeoutMs) {
   const file = join(profile, "WebDriverBiDiServer.json");
-  for (let attempt = 0; attempt < 300; attempt++) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     signal?.throwIfAborted();
     if (child.exitCode !== null || child.signalCode) throw new Error("Browser exited");
     try {
@@ -133,7 +134,7 @@ export async function launch(binary, work, onExit, { test = false, signal } = {}
     child.once("exit", onExit);
     signal?.throwIfAborted();
     signal?.addEventListener("abort", stop, { once: true });
-    socket = new WebSocket(await endpoint(profile, child, signal));
+    socket = new WebSocket(await endpoint(profile, child, signal, test ? 60000 : 30000));
     const timeout = AbortSignal.timeout(10000);
     await once(socket, "open", { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     send = connect(socket, onExit);
