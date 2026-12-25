@@ -7,7 +7,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from threading import Thread
 
-from normal import Fixture, browser
+from normal import Fixture, browser, read_settings
 from settings.bau import session
 from settings.stage import stage
 
@@ -85,7 +85,9 @@ def check(driver, binary, root, server):
                 assert values["private"] and values["resistance"] and values["letterbox"]
                 assert not values["remember"] and not values["diskCache"]
                 assert "/control.png" in server.requests
-                assert "/ads/banners/check.png" not in server.requests
+                if "/ads/banners/check.png" in server.requests:
+                    settings = read_settings(post)
+                    raise AssertionError(f"Banner reached fixture; add-on active now: {settings.get('active')}")
         assert not profile.parent.exists()
 
     with browser(driver, binary, normal) as post:

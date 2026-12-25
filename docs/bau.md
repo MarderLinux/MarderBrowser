@@ -88,3 +88,10 @@ loaded the control image and removed their profile directories on exit.
 Normal mode retained its own markers and measurements. The two-processor
 check failed in both strict sessions. The driver also disables password
 saving in its normal test profile, so that comparison is inconclusive.
+
+In two later Windows runs a Bau session requested the banner once each.
+An intervening retry passed. The add-on was active when checked after the
+second failure. The test navigates immediately after startup, while the
+extension is installed by policy. The cause is unconfirmed.
+Keep the first-navigation assertion and verify extension startup on Linux
+before claiming that blocking works from the first page.
