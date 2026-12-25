@@ -16,6 +16,7 @@ let draft;
 let pageTab;
 let activeTab;
 let draftNeedsKey = false;
+let captureSequence = 0;
 
 async function refreshTab() {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
@@ -28,6 +29,21 @@ function clearDraft() {
   draftNeedsKey = false;
   review.hidden = true;
   request.textContent = "";
+}
+
+function releaseOrigin(origin) {
+  if (!origin) return;
+  browser.permissions.remove({ origins: [hostPattern(origin)] }).catch(() => {});
+}
+
+function clearPage() {
+  captureSequence++;
+  clearDraft();
+  page = undefined;
+  pageTab = undefined;
+  releaseOrigin(source.dataset.origin);
+  delete source.dataset.origin;
+  source.textContent = t("none");
 }
 
 function updatePrompt() {
@@ -59,7 +75,10 @@ async function message(tab, value) {
 
 async function capture() {
   clearDraft();
+  const sequence = ++captureSequence;
+  $("capture").disabled = true;
   status.textContent = "";
+  let grantedOrigin;
   try {
     const tab = activeTab;
     if (!tab?.url || !/^https?:/.test(tab.url)) throw new Error(t("noPage"));
@@ -67,32 +86,33 @@ async function capture() {
     if (!await browser.permissions.request({ origins: [hostPattern(tab.url)] })) {
       throw new Error(t("pageDenied"));
     }
+    grantedOrigin = pageOrigin;
     const result = await message(tab, { kind: "capture" });
-    if (result.error) throw new Error(t("changed"));
+    if (result.error || result.url !== tab.url || sequence !== captureSequence) throw new Error(t("changed"));
+    if (source.dataset.origin && hostPattern(source.dataset.origin) !== hostPattern(pageOrigin)) {
+      releaseOrigin(source.dataset.origin);
+    }
     page = result;
     pageTab = tab.id;
     source.dataset.origin = pageOrigin;
     source.textContent = `${result.title || t("untitled")} · ${new URL(result.url).origin}`;
     status.textContent = t("pageReady");
   } catch (error) {
+    releaseOrigin(grantedOrigin);
+    if (source.dataset.origin && source.dataset.origin !== grantedOrigin) releaseOrigin(source.dataset.origin);
     delete source.dataset.origin;
     page = undefined;
     pageTab = undefined;
     source.textContent = t("none");
     status.textContent = displayError(error);
+  } finally {
+    $("capture").disabled = false;
   }
 }
 
 $("capture").addEventListener("click", capture);
 $("forget").addEventListener("click", () => {
-  clearDraft();
-  page = undefined;
-  pageTab = undefined;
-  if (source.dataset.origin) {
-    browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
-    delete source.dataset.origin;
-  }
-  source.textContent = t("none");
+  clearPage();
   $("reply").textContent = "";
   $("reply").hidden = true;
   status.textContent = t("cleared");
@@ -185,21 +205,17 @@ $("send").addEventListener("click", async event => {
 });
 
 browser.tabs.onActivated.addListener(({ tabId }) => {
+  captureSequence++;
   refreshTab();
   if (pageTab !== undefined && tabId !== pageTab) {
-    clearDraft();
+    clearPage();
     status.textContent = t("switched");
   }
 });
 browser.tabs.onUpdated.addListener((tabId, change) => {
   if (change.url) refreshTab();
   if (tabId === pageTab && change.url && change.url !== page?.url) {
-    clearDraft();
-    page = undefined;
-    if (source.dataset.origin) {
-      browser.permissions.remove({ origins: [hostPattern(source.dataset.origin)] });
-      delete source.dataset.origin;
-    }
+    clearPage();
     source.textContent = t("changed");
     status.textContent = t("changed");
   }

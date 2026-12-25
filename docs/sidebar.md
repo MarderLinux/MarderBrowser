@@ -31,13 +31,15 @@ Firefox host permissions cover a scheme and hostname across ports. The browser
 permission prompt therefore covers more than one port. The helper checks the
 selected page's full origin and the exact configured endpoint separately.
 Permissions are requested on user interaction. Removing a page also requests
-removal of its host permission.
+removal of its host permission. Switching tabs, navigating away or failing
+to read a page clears the captured text and releases its permission.
 
 The helper is not yet bundled in the browser. Native sidebar integration,
 automatic installation and Linux verification remain pending. The development
 extension must be explicitly loaded for manual testing.
 
-Run `node --test tests/sidebar.mjs tests/sidebar-capture.mjs` with Node.js 24 to check preview, all three
+Run `node --test tests/sidebar.mjs tests/sidebar-capture.mjs tests/sidebar-permissions.mjs`
+with Node.js 24 to check preview, permission cleanup, all three
 tasks, single use, cancellation and redirect rejection against a loopback
 fixture. Run `python tests/sidebar-browser.py FIREFOX GECKODRIVER WORK` to
 check temporary installation and settings in a disposable browser profile.
