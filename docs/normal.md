@@ -1,7 +1,8 @@
 # Normal mode
 
 Use a clean copy of ESR 153 for testing. The normal profile keeps first-party
-login cookies. New tabs and the home page start blank. DuckDuckGo handles
+login cookies. New tabs start blank. The local home page displays the
+Marder name and symbol without network requests. DuckDuckGo handles
 searches. Tracking protection and the uBlock Origin toolbar button are on.
 To allow a site in uBlock Origin, open the button, select power and reload.
 Check the browser shield separately if tracking protection affects the site.

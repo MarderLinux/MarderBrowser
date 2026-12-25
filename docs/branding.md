@@ -47,3 +47,13 @@ Review upstream strings outside branding, including fallback resources.
 Check the binary identity and profile isolation again after a source build.
 Keep the trial internal. The [normal-mode files](normal.md) need staging
 in the browser directory before package tests.
+
+The local start page contains only the Marder name and symbol. New tabs stay
+blank. The staging script copies the page and its SVG into the distribution
+directory. It does not contact a remote service.
+
+Install `branding/marder-browser.desktop` in the desktop applications directory
+and `branding/marder.svg` as the scalable `marder-browser` application icon.
+Provide the `marder-browser` executable on PATH. Check the actual window
+class, taskbar icon, About dialog and desktop launch on MarderLinux before
+setting a matching StartupWMClass in the desktop entry if needed.

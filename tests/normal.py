@@ -146,7 +146,9 @@ def check(driver, binary, profile, server):
             assert settings["active"] and settings["search"] == "DuckDuckGo"
             assert settings["removable"] and settings["disableable"]
             assert settings["version"] == VERSION
-            assert settings["tracking"] and settings["home"] == "about:blank"
+            assert settings["tracking"] and settings["home"].endswith("/distribution/start.html")
+            post("/url", url=settings["home"])
+            assert post("/execute/sync", args=[], script="return document.title") == "Marder Browser"
             assert settings["chat"] == "blocked"
             for key in ("telemetry", "unified", "usage", "submission", "sponsored", "shortcuts", "discovery"):
                 assert settings[key] is False, key

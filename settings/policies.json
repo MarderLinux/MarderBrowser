@@ -18,7 +18,10 @@
       "Fingerprinting": true,
       "EmailTracking": true
     },
-    "Homepage": { "StartPage": "none" },
+    "Homepage": {
+      "StartPage": "homepage",
+      "URL": "file:///usr/lib/marder-browser/distribution/start.html"
+    },
     "NewTabPage": false,
     "SearchEngines": {
       "Default": "DuckDuckGo",
