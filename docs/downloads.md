@@ -83,6 +83,8 @@ connection by 20 ms per 64 KiB. These are elapsed times on this PC.
 | Throttled, first run | 3.969 s | 1.062 s | 4 |
 | Unthrottled, later run | 0.031 s | 39.860 s | 4 |
 | Throttled, later run | 3.953 s | 1.125 s | 4 |
+| Unthrottled, 18:46 UTC run | 0.078 s | 0.547 s | 4 |
+| Throttled, 18:46 UTC run | 3.938 s | 1.063 s | 4 |
 
 Unthrottled startup and scheduling varied substantially. These results do
 not predict Internet performance. The upstream binary followed the FTP
