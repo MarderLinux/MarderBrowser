@@ -85,11 +85,12 @@ def main():
                   }
                   done({provider: document.querySelector("#provider").value,
                         review: document.querySelector("#review").hidden,
+                        manage: document.querySelector("#manage").getAttribute("href"),
                         tasks: document.querySelector("#task").options.length});
                 })();
             """)
             assert result["provider"] == "http://localhost:11434/v1/chat/completions", result
-            assert result["review"] and result["tasks"] == 3, result
+            assert result["review"] and result["tasks"] == 3 and result["manage"] == "settings.html", result
     print("Sidebar browser checks passed")
 
 

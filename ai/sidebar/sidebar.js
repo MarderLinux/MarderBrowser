@@ -118,6 +118,10 @@ async function capture() {
 }
 
 $("capture").addEventListener("click", capture);
+$("manage").addEventListener("click", event => {
+  event.preventDefault();
+  browser.runtime.openOptionsPage();
+});
 $("forget").addEventListener("click", () => {
   clearPage();
   status.textContent = t("cleared");
@@ -245,14 +249,6 @@ async function providers() {
     option.textContent = t("noProviders");
     endpoint.append(option);
     $("preview").disabled = true;
-    const link = document.createElement("a");
-    link.href = browser.runtime.getURL("settings.html");
-    link.textContent = t("setup");
-    link.addEventListener("click", event => {
-      event.preventDefault();
-      browser.runtime.openOptionsPage();
-    });
-    $("capture").parentElement.before(link);
   }
 }
 

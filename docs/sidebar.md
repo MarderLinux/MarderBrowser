@@ -9,6 +9,7 @@ to 40,000 characters and 20,000 text nodes. Large pages may be incomplete.
 Review the request for sensitive information before sending.
 
 Enter a complete OpenAI-compatible chat completions URL and model in settings.
+Use **Manage services** in the sidebar to add or remove a service at any time.
 HTTPS and loopback HTTP services are supported. An optional key is stored
 through the Linux Secret Service bridge. It is never stored in extension
 storage or included in the request preview. Do not put keys in URLs.
