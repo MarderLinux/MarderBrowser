@@ -7,7 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from settings.stage import ADDON, VERSION, stage
+from settings.stage import ADDON, stage
 
 
 def main():
@@ -21,11 +21,10 @@ def main():
         stage(runtime, args.xpi, runtime)
         distribution = runtime / "distribution"
         policy = json.loads((distribution / "policies.json").read_text(encoding="utf-8"))
-        installs = policy["policies"]["Extensions"]["Install"]
-        assert installs == [(distribution / f"ublock_origin-{VERSION}.xpi").as_uri()]
+        assert (distribution / "extensions" / f"{ADDON}.xpi").read_bytes() == args.xpi.read_bytes()
         assert policy["policies"]["Homepage"]["URL"] == (distribution / "start.html").as_uri()
         assert (distribution / "start.html").is_file() and (distribution / "marder.svg").is_file()
-        assert "Locked" not in policy["policies"]["Extensions"]
+        assert "Extensions" not in policy["policies"]
         assert "installation_mode" not in policy["policies"]["ExtensionSettings"][ADDON]
         assert (runtime / "defaults" / "pref" / "marder.js").is_file()
         try:

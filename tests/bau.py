@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 
 from normal import Fixture, browser, read_settings
 from settings.bau import session
@@ -13,6 +14,10 @@ from settings.stage import stage
 
 
 class ComparisonFixture(Fixture):
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def do_GET(self):
         if self.path != "/fingerprint":
             return super().do_GET()
@@ -87,7 +92,15 @@ def check(driver, binary, root, server):
                 assert "/control.png" in server.requests
                 if "/ads/banners/check.png" in server.requests:
                     settings = read_settings(post)
-                    raise AssertionError(f"Banner reached fixture; add-on active now: {settings.get('active')}")
+                    probes = []
+                    for delay in (0.5, 2, 5):
+                        time.sleep(delay)
+                        post("/url", url="about:blank")
+                        server.requests.clear()
+                        post("/url", url=url)
+                        probes.append("/ads/banners/check.png" in server.requests)
+                    raise AssertionError(f"Banner reached fixture; add-on active now: {settings.get('active')}; "
+                                         f"later requests: {probes}")
         assert not profile.parent.exists()
 
     with browser(driver, binary, normal) as post:

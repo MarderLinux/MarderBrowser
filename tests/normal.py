@@ -72,6 +72,7 @@ def browser(driver, binary, profile, environment=None):
             "binary": str(binary),
             "args": ["-headless", "-profile", str(profile)],
             "prefs": {
+                "extensions.installDistroAddons": True,
                 "network.proxy.type": 1,
                 "network.proxy.http": "127.0.0.1",
                 "network.proxy.http_port": 1,

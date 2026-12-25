@@ -6,10 +6,11 @@ Marder name and symbol without network requests. DuckDuckGo handles
 searches. Tracking protection and the uBlock Origin toolbar button are on.
 To allow a site in uBlock Origin, open the button, select power and reload.
 Check the browser shield separately if tracking protection affects the site.
-The initial uBlock installation uses the `Extensions.Install` policy without
-an extension lock. Users can disable or remove it in the extension manager.
-Changing the installation URL in a later package can reinstall it, so test
-upgrades after removal before release.
+The signed uBlock XPI is bundled in `distribution/extensions/`. Firefox
+installs it into each new profile. Users can disable or remove it in the
+extension manager. Firefox records the initial installation in the profile
+and does not reinstall a removed distribution add-on. Test upgrades after
+removal before release. See [Mozilla's distribution documentation](https://firefox-source-docs.mozilla.org/browser/DistributionIni.html).
 
 ## Stage the files
 
@@ -27,7 +28,8 @@ the first argument and `--prefix`. Keep that directory in place while
 running the browser. Always start with a clean staging tree. Keep upstream
 signature checks and add-on updates enabled. Review [source and license
 requirements](design.md) before distributing any files. On upgrade, refresh
-the version, hash, file URL and source together and test an existing profile.
+the version, hash, download link and source together and test an existing profile.
+Distribution add-on upgrades normally follow an application version change.
 
 ## Browser check
 
@@ -43,6 +45,8 @@ settings. It uses a fresh profile, a temporary browser copy and a loopback
 fixture. External HTTP(S) uses a closed proxy port. It checks active uBlock
 Origin, a blocked banner request, a control request, privacy defaults,
 search and persistence of a synthetic cookie across restart.
+The test enables `extensions.installDistroAddons` because WebDriver disables
+distribution add-ons by default. It also checks removal across a restart.
 
 On MarderLinux also check a disconnected first launch, toolbar placement,
 the per-site switch and reload, a real login on a test account, policy errors

@@ -52,8 +52,9 @@ python3 -B "$repo/settings/stage.py" "$runtime" "$xpi"
 
 The script checks the XPI hash, ID and version and refuses to overwrite
 existing files. Its policy uses the installed absolute path. For a disposable
-test tree, supply `--prefix "$runtime"` instead. Keep the XPI and policy
-together. Review [normal mode](normal.md) and [Bau](bau.md) before testing.
+test tree, supply `--prefix "$runtime"` instead. Keep the XPI in
+`distribution/extensions/` and the policy in `distribution/`. Review
+[normal mode](normal.md) and [Bau](bau.md) before testing.
 Check the staging operation without installing anything with
 `python3 -B tests/stage.py "$xpi" "$work"` from the repository root.
 Install the Bau launcher and its adjacent preferences only after verifying

@@ -5,7 +5,6 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 SETTINGS = Path(__file__).parent
@@ -26,18 +25,13 @@ def stage(root, xpi, prefix=None):
             raise ValueError("Unexpected add-on ID or version")
 
     config = json.loads((SETTINGS / "policies.json").read_text(encoding="utf-8"))
-    installs = config["policies"]["Extensions"]["Install"]
-    name = Path(urlsplit(installs[0]).path).name
-    if name != f"ublock_origin-{VERSION}.xpi":
-        raise ValueError("Policy and package version differ")
     if prefix is not None:
-        installs[0] = (prefix / "distribution" / name).as_uri()
         config["policies"]["Homepage"]["URL"] = (prefix / "distribution" / "start.html").as_uri()
 
     distribution = root / "distribution"
     defaults = root / "defaults" / "pref"
     files = {
-        distribution / name: data,
+        distribution / "extensions" / f"{ADDON}.xpi": data,
         distribution / "start.html": (BRANDING / "start.html").read_bytes(),
         distribution / "marder.svg": (BRANDING / "marder.svg").read_bytes(),
         defaults / "marder.js": (SETTINGS / "marder.js").read_bytes(),
