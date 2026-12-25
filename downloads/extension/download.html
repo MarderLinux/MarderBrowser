@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Marder Browser</title>
+<style>
+body { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui; }
+label { display: block; margin: 1rem 0; }
+input { display: block; width: 100%; padding: .5rem; box-sizing: border-box; }
+button { padding: .5rem; margin: .2rem; }
+progress { width: 100%; }
+</style>
+<h1 data-text="fast">Fast download</h1>
+<p data-text="intro">Optional download with up to four connections. Cookies are not transferred.</p>
+<label><span data-text="url">Address</span><input id="url" readonly></label>
+<label><span data-text="name">File name</span><input id="name" maxlength="180"></label>
+<label><span data-text="directory">Destination folder (absolute path)</span><input id="directory"></label>
+<button id="start" data-text="fast">Fast download</button>
+<button id="normal" data-text="normal">Download normally</button>
+<progress id="progress" max="100" value="0"></progress>
+<p id="status" role="status"></p>
+<button id="pause" data-text="pause" disabled>Pause</button>
+<button id="resume" data-text="resume" disabled>Resume</button>
+<button id="cancel" data-text="cancel" disabled>Cancel</button>
+<script src="strings.js"></script>
+<script src="download.js"></script>
+</html>

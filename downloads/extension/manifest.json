@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Marder Fast Downloads",
+  "version": "0.1.0",
+  "description": "Offer an optional local aria2 download for links.",
+  "permissions": ["menus", "nativeMessaging", "downloads"],
+  "incognito": "not_allowed",
+  "background": { "scripts": ["strings.js", "background.js"], "persistent": true },
+  "browser_specific_settings": {
+    "gecko": { "id": "downloads@marderbrowser.org", "strict_min_version": "128.0" }
+  }
+}

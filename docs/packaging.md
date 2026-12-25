@@ -69,6 +69,18 @@ integration and its opt-in UI still need verification. Do not disable add-on
 signature checks to install it. Do not enable AI or configure a provider in
 the package. The MCP service must also remain off until explicitly started.
 
+## Optional fast downloads
+
+Build a dedicated aria2 1.37.0 executable with
+`patches/aria2-http-only.patch` applied. Keep it separate from the system
+aria2 package. Retain the GPL notices and provide the matching source,
+patch and build information. Follow [downloads](downloads.md) for the guarded
+tests, executable hash manifest and native host registration.
+
+Do not install the extension or enable its menu until the patched binary
+passes the Linux tests. The browser uses normal downloads by default.
+The extension still needs production signing or built-in integration.
+
 Include desktop entry and icon resources under the Marder name. Verify the
 executable name and installed paths against the actual artifact. Retain
 third-party notices and provide matching source, including uBlock Origin
@@ -103,3 +115,6 @@ integration on MarderLinux.
 5. Have the distribution maintainer sign the package and repository metadata
    after the user resolves the signing question. Publish matching source and
    notices with the binary.
+6. Verify optional fast downloads and the HTTP-only engine on MarderLinux.
+   Check pause/resume, cancellation, redirects, file collisions, normal
+   fallback and absence in Bau. See [downloads](downloads.md).

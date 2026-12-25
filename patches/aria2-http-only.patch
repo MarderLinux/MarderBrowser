@@ -1,0 +1,33 @@
+--- a/src/HttpResponse.cc
++++ b/src/HttpResponse.cc
+@@ -131,17 +131,7 @@
+   return contentDisposition;
+ }
+ 
+-void HttpResponse::retrieveCookie()
+-{
+-  Time now;
+-  auto r = httpHeader_->equalRange(HttpHeader::SET_COOKIE);
+-  for (; r.first != r.second; ++r.first) {
+-    httpRequest_->getCookieStorage()->parseAndStore(
+-        (*r.first).second, httpRequest_->getHost(), httpRequest_->getDir(),
+-        now.getTimeFromEpoch());
+-  }
+-}
+-
++void HttpResponse::retrieveCookie() {}
+ bool HttpResponse::isRedirect() const
+ {
+   switch (getStatusCode()) {
+@@ -163,6 +153,11 @@
+     throw DL_RETRY_EX(fmt(
+         "CUID#%" PRId64 " - Redirect to %s failed. It may not be a valid URI.",
+         cuid_, req->getCurrentUri().c_str()));
++  }
++
++  if (req->getProtocol() != "http" && req->getProtocol() != "https") {
++    throw DL_ABORT_EX2("Only HTTP and HTTPS redirects are allowed",
++                       error_code::HTTP_PROTOCOL_ERROR);
+   }
+ 
+   A2_LOG_NOTICE(fmt(MSG_REDIRECT, cuid_,

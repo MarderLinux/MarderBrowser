@@ -1,6 +1,6 @@
 # Marder Browser design
 
-First target: MarderLinux. Review date: 2026-12-24. Windows currently
+First target: MarderLinux. Review date: 2026-12-25. Windows currently
 runs upstream smoke tests. See the [platform roadmap](platforms.md)
 for later ports. This document describes the intended product and release checks.
 
@@ -13,6 +13,10 @@ lists 153.10 for 2027-01-12, 175.0 ESR for 2027-06-29 and 153.27
 for 2027-09-07, the last 153 update shown at review time. Plan to switch
 during the overlap. Recheck the [ESR cycle](https://support.mozilla.org/en-US/kb/firefox-esr-release-cycle)
 as dates can move. Track point releases between scheduled updates.
+
+On 2026-12-25 the [Mozilla version feed](https://product-details.mozilla.org/1.0/firefox_versions.json)
+still listed 153.9.0esr. The [Mozilla Add-ons API](https://addons.mozilla.org/api/v5/addons/addon/ublock-origin/)
+still listed uBlock Origin 1.78.2 with the pinned SHA-256. Recheck before release.
 
 Keep the exact source revision, checksums, configuration, patches and
 extension version for each build. Reapply small patches, run the checks below
