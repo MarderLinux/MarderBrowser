@@ -40,6 +40,8 @@ or tested with a patched binary. Do not enable the extension in a release
 until the guarded tests pass on MarderLinux.
 
 Install the dedicated executable at `/usr/lib/marder-browser/aria2c`.
+On Linux the helper uses `/etc/ssl/cert.pem` for TLS verification and hides
+the menu if the bundle is missing. The helper requires Python 3.11 or newer.
 After building and testing it, generate
 `/usr/lib/marder-browser/aria2-http-only.json` with
 `{"profile":"marder-http-only-v2","sha256":"<binary SHA-256>"}`.

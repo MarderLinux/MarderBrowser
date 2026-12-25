@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 LIMIT = 32768
 ARIA2 = Path("/usr/lib/marder-browser/aria2c")
+CA_BUNDLE = Path("/etc/ssl/cert.pem")
 RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.I)
 
 
@@ -86,6 +87,22 @@ def verified_engine(path):
                 and manifest["sha256"] == digest and os.access(path, os.X_OK))
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def certificate_options(platform):
+    if platform.startswith("linux"):
+        if not CA_BUNDLE.is_file() or not os.access(CA_BUNDLE, os.R_OK):
+            raise ValueError("The system certificate bundle is unavailable")
+        return ["--ca-certificate=" + str(CA_BUNDLE)]
+    return []
+
+
+def ready_engine(path):
+    try:
+        certificate_options(sys.platform)
+    except ValueError:
+        return False
+    return verified_engine(path)
 
 
 def cookie_header(cookies):
@@ -205,6 +222,7 @@ class Job:
                 "--dir=" + str(self.work),
                 "--input-file=-",
             ]
+            command.extend(certificate_options(sys.platform))
             try:
                 process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.DEVNULL, shell=False,
@@ -339,10 +357,10 @@ class Host:
         action = message.get("action")
         if action == "probe":
             folder = Path.home() / "Downloads"
-            return {"available": verified_engine(self.aria2),
+            return {"available": ready_engine(self.aria2),
                     "directory": str(folder) if folder.is_dir() else ""}
         if action == "start":
-            if not verified_engine(self.aria2):
+            if not ready_engine(self.aria2):
                 raise ValueError("aria2 is unavailable")
             if self.job and self.job.state not in ("complete", "cancelled"):
                 raise ValueError("Finish or cancel the current download first")

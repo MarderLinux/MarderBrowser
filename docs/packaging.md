@@ -73,7 +73,19 @@ the package. The MCP service must also remain off until explicitly started.
 
 Build a dedicated aria2 1.37.0 executable with
 `patches/aria2-http-only.patch` applied. Keep it separate from the system
-aria2 package. Retain the GPL notices and provide the matching source,
+aria2 package. The existing `/usr/bin/aria2c` is useful for a baseline test,
+but its OpenSSL build alone does not restrict redirects or cookie headers.
+The upstream Windows test followed an FTP redirect and forwarded a synthetic
+cookie across ports. Apply the patch to the matching source and build the
+dedicated executable with OpenSSL. Install it as
+`/usr/lib/marder-browser/aria2c`. The helper requires the readable system
+certificate bundle `/etc/ssl/cert.pem` and Python 3.11 or newer.
+
+Run `python3 -B tests/downloads.py "$aria2" "$work" --guarded` against the
+patched executable on MarderLinux. Check TLS with a trusted and an untrusted
+certificate, and check that the native host refuses a missing or changed
+binary and a missing CA bundle. Create the v2 hash manifest only after these
+checks pass. Retain the GPL notices and provide the matching source,
 patch and build information. Follow [downloads](downloads.md) for the guarded
 tests, executable hash manifest and native host registration.
 

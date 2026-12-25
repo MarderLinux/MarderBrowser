@@ -125,6 +125,17 @@ def main():
         assert host.verified_engine(engine)
         engine.write_bytes(b"changed")
         assert not host.verified_engine(engine)
+        bundle = root / "cert.pem"
+        with patch.object(host, "CA_BUNDLE", bundle):
+            assert host.certificate_options("win32") == []
+            try:
+                host.certificate_options("linux")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Missing certificate bundle accepted")
+            bundle.write_text("fixture", encoding="utf-8")
+            assert host.certificate_options("linux") == ["--ca-certificate=" + str(bundle)]
     for value in ("file:///tmp/a", "ftp://example.org/a", "https://user@example.org/a", "http://a/\nx"):
         try:
             host.validate_url(value)
