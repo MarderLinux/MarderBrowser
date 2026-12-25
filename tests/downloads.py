@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Event, Lock, Thread
 import time
+from unittest.mock import patch
 from urllib.request import urlopen
 
 SOURCE = Path(__file__).resolve().parents[1] / "downloads" / "host.py"
@@ -95,6 +96,23 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--guarded", action="store_true", help="Require the patched engine")
     args = parser.parse_args()
+    class FailedJob:
+        state = "failed"
+
+        def status(self):
+            return {"state": self.state}
+
+        def stop(self, cancel=False):
+            if cancel:
+                self.state = "cancelled"
+
+    native = host.Host()
+    native.job = FailedJob()
+    with patch.object(native, "release") as release:
+        assert native.handle({"action": "status"})["state"] == "failed"
+        release.assert_not_called()
+        assert native.handle({"action": "cancel"})["state"] == "cancelled"
+        release.assert_called_once()
     with tempfile.TemporaryDirectory(dir=args.work.resolve(strict=True)) as temp:
         root = Path(temp)
         engine = root / "aria2c"
