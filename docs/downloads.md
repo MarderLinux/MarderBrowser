@@ -55,6 +55,7 @@ From the repository root, with an existing scratch directory:
 ```sh
 node --test tests/download-extension.mjs
 python3 -B tests/downloads.py "$aria2" "$work" --guarded
+python3 -B tests/download-browser.py "$firefox" "$geckodriver" "$work"
 ```
 
 The second command checks invalid addresses and names, file contents,
@@ -64,6 +65,9 @@ The Windows portable upstream build can run the test without `--guarded`
 for comparison. Its SHA-256 was checked against the
 [Microsoft WinGet manifest](https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/a/aria2/aria2/1.37.0/aria2.aria2.installer.yaml);
 the archive came from the [official release](https://github.com/aria2/aria2/releases/tag/release-1.37.0).
+The browser check loads the extension temporarily and verifies the expired
+request screen and default consent settings. Native messaging and permission
+prompts still need testing on MarderLinux.
 
 ## Windows measurements, 2026-12-25
 
