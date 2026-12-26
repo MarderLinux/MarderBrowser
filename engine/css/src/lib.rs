@@ -3,7 +3,7 @@ mod select;
 mod sheet;
 mod value;
 
-use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, HashMap}, hash::{Hash, Hasher}, rc::Rc};
+use std::{borrow::Cow, cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, HashMap}, hash::{Hash, Hasher}, rc::Rc};
 use sheet::{declarations, Declaration, Rule};
 use value::{color, over, pixels, plain, split, Units};
 pub use value::Media;
@@ -154,14 +154,27 @@ fn number_of(name: &str) -> u32 {
     (hasher.finish() as u32).max(1)
 }
 
-type Variables = Rc<HashMap<String, String>>;
+type Variables = Rc<Scope>;
+/// The variables that begin at one element, and the ones from above.
+#[derive(Default)]
+struct Scope { own: HashMap<String, String>, above: Option<Variables> }
+impl Scope {
+    fn get(&self, name: &str) -> Option<&String> {
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            if let Some(value) = s.own.get(name) { return Some(value); }
+            scope = s.above.as_deref();
+        }
+        None
+    }
+}
 
 /// The rules of one page. It remembers the styles of the elements it has seen by
 /// their place in memory, so it must not live longer than the document.
 #[derive(Default)]
 pub struct Stylesheet {
     rules: Vec<Rule>, media: Media,
-    by_id: HashMap<String, Vec<u32>>, by_class: HashMap<String, Vec<u32>>, by_tag: HashMap<String, Vec<u32>>, others: Vec<u32>,
+    by_id: HashMap<String, Vec<u32>>, by_class: HashMap<String, Vec<u32>>, by_tag: HashMap<String, Vec<u32>>, by_attribute: HashMap<String, Vec<u32>>, others: Vec<u32>,
     root: Cell<Option<f32>>,
     variables: RefCell<Vec<(u64, Variables)>>,
     seen: RefCell<HashMap<u64, (Style, Style)>>,
@@ -187,6 +200,7 @@ impl Stylesheet {
             let list = if let Some(id) = &last.id { out.by_id.entry(id.clone()).or_default() }
                 else if let Some(class) = last.classes.first() { out.by_class.entry(class.clone()).or_default() }
                 else if let Some(tag) = &last.tag { out.by_tag.entry(tag.clone()).or_default() }
+                else if let Some(key) = last.attribute() { out.by_attribute.entry(key.to_owned()).or_default() }
                 else { &mut out.others };
             list.push(i as u32);
         }
@@ -194,14 +208,17 @@ impl Stylesheet {
     }
 
     /// Calls `use_rule` with every rule that fits the element.
-    fn fitting(&self, path: &[Place<'_>], mut use_rule: impl FnMut(usize, &Rule)) {
+    fn fitting<'a>(&'a self, path: &[Place<'_>], mut use_rule: impl FnMut(usize, &'a Rule)) {
         let Some(e) = path.last().map(Place::element) else { return; };
-        let mut look = |list: Option<&Vec<u32>>| for &i in list.into_iter().flatten() {
+        let mut look = |list: Option<&'a Vec<u32>>| for &i in list.into_iter().flatten() {
             let rule = &self.rules[i as usize];
             if rule.selector.matches(path) { use_rule(i as usize, rule); }
         };
         look(Some(&self.others));
         look(self.by_tag.get(e.tag));
+        if !self.by_attribute.is_empty() {
+            for (i, (key, _)) in e.attrs.iter().enumerate() { if !e.attrs[..i].iter().any(|(k, _)| k == key) { look(self.by_attribute.get(key)); } }
+        }
         if let Some(id) = e.id { look(self.by_id.get(id)); }
         let mut done: Vec<&str> = Vec::new();
         for class in e.class.unwrap_or("").split_ascii_whitespace().take(64) {
@@ -222,18 +239,18 @@ impl Stylesheet {
             let mut found = Vec::new();
             self.fitting(&path[..=depth], |order, rule| if rule.variables {
                 for d in rule.declarations.iter().filter(|d| d.name.starts_with("--")) {
-                    found.push(((d.important, false, rule.selector.weight, order), d.clone()));
+                    found.push(((d.important, false, rule.selector.weight, order), d));
                 }
             });
-            for d in inline.iter().filter(|d| d.name.starts_with("--")) { found.push(((d.important, true, (0, 0, 0), 0), d.clone())); }
+            for d in inline.iter().filter(|d| d.name.starts_with("--")) { found.push(((d.important, true, (0, 0, 0), 0), d)); }
             let above = stack.last().map(|(_, v)| v.clone()).unwrap_or_default();
             let all = if found.is_empty() { above } else {
                 found.sort_by_key(|(key, _)| *key);
-                let mut all = (*above).clone();
+                let mut all = Scope { own: HashMap::new(), above: Some(above) };
                 for (_, d) in found {
                     // A variable that uses its own name means the one from above
-                    let value = if d.value.contains("var(") { substitute(&d.value, &all, 0).unwrap_or(d.value) } else { d.value };
-                    if all.len() < 8192 { all.insert(d.name, value); }
+                    let value = if d.value.contains("var(") { substitute(&d.value, &all, 0) } else { None }.unwrap_or_else(|| d.value.clone());
+                    if all.own.len() < 8192 { all.own.insert(d.name.clone(), value); }
                 }
                 Rc::new(all)
             };
@@ -285,19 +302,19 @@ impl Stylesheet {
         let mut matching = Vec::new();
         self.fitting(path, |order, rule| for (index, d) in rule.declarations.iter().enumerate() {
             if !d.name.starts_with("--") && matching.len() < 8192 {
-                matching.push(((d.important, false, rule.selector.weight, order, index), d.clone()));
+                matching.push(((d.important, false, rule.selector.weight, order, index), d.name.as_str(), Cow::Borrowed(d.value.as_str())));
             }
         });
         let own_variables = inline.iter().any(|d| d.name.starts_with("--"));
         for (index, d) in inline.iter().enumerate().filter(|(_, d)| !d.name.starts_with("--")) {
-            matching.push(((d.important, true, (0, 0, 0), 0, index), d.clone()));
+            matching.push(((d.important, true, (0, 0, 0), 0, index), d.name.as_str(), Cow::Borrowed(d.value.as_str())));
         }
-        matching.sort_by_key(|(key, _)| *key);
-        if own_variables || matching.iter().any(|(_, d)| d.value.contains("var(")) {
+        matching.sort_by_key(|m| m.0);
+        if own_variables || matching.iter().any(|m| m.2.contains("var(")) {
             let variables = self.variables(path, &inline);
-            matching.retain_mut(|(_, d)| {
-                if !d.value.contains("var(") { return true; }
-                match substitute(&d.value, &variables, 0) { Some(v) => { d.value = v; true } None => false }
+            matching.retain_mut(|(_, _, value)| {
+                if !value.contains("var(") { return true; }
+                match substitute(value, &variables, 0) { Some(v) => { *value = Cow::Owned(v); true } None => false }
             });
         }
         let mut style = defaults(element.tag, parent);
@@ -306,9 +323,9 @@ impl Stylesheet {
         let root = self.root.get().unwrap_or(parent.size);
         // Relative box lengths use the final font size regardless of declaration order.
         let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures, texts: &self.texts };
-        for (_, d) in matching.iter().filter(|(_, d)| matches!(d.name.as_str(), "font-size" | "font" | "color")) { set.apply(&mut style, &d.name, &d.value); }
+        for (_, name, value) in matching.iter().filter(|m| matches!(m.1, "font-size" | "font" | "color")) { set.apply(&mut style, name, value); }
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
-        for (_, d) in matching.iter().filter(|(_, d)| !matches!(d.name.as_str(), "font-size" | "color")) { set.apply(&mut style, &d.name, &d.value); }
+        for (_, name, value) in matching.iter().filter(|m| !matches!(m.1, "font-size" | "color")) { set.apply(&mut style, name, value); }
         style.cut = hidden.cut;
         if hidden.is(&style) { style.display = Display::None; }
         style
@@ -316,7 +333,7 @@ impl Stylesheet {
 }
 
 /// Puts the values of variables into a text.
-fn substitute(text: &str, variables: &HashMap<String, String>, depth: usize) -> Option<String> {
+fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
     if depth > 16 { return None; }
     let mut out = String::new();
     let mut rest = text;

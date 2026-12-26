@@ -210,12 +210,17 @@ impl Browser {
         std::thread::spawn(move || {
             let result = match body {
                 Some(body) => crate::post_page(&address, &body),
-                None => crate::load_page(&address, crate::PICTURE_WAIT),
+                None => crate::load_page(&address, crate::PICTURE_WAIT, crate::SCRIPT_PATIENCE),
             };
-            let (page, html) = result.unwrap_or_else(|_| (Page::error(&address), None));
-            let (of, address, had) = (page.id, page.address.clone(), page.images.clone());
+            let (page, mut later) = result.unwrap_or_else(|_| (Page::error(&address), None));
+            let (mut of, mut had) = (page.id, page.images.clone());
             let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
-            if let Some(page) = html.and_then(|html| crate::late_pictures(&html, address, had)) { let _ = late.send(Late { of, page }); }
+            while let Some((page, next)) = later.take().and_then(|work| work.0(std::mem::take(&mut had))) {
+                let old = std::mem::replace(&mut of, page.id);
+                had = page.images.clone();
+                if late.send(Late { of: old, page }).is_err() { break; }
+                later = next;
+            }
         });
     }
     /// Gives a click to the scripts of the page.
@@ -256,7 +261,7 @@ impl Browser {
         let session = match entry.page.session.lock() { Ok(mut s) => s.take(), Err(_) => None };
         let had = page.doc.forms().iter().any(|f| !f.fields.is_empty());
         if had { for (id, value) in &self.form_values { page.doc.set_field_value(*id, value); } }
-        page.session = std::sync::Mutex::new(session);
+        if page.session.lock().is_ok_and(|s| s.is_none()) { page.session = std::sync::Mutex::new(session); }
         entry.page = Arc::new(page);
         true
     }
