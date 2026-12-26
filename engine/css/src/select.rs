@@ -1,12 +1,20 @@
-//! Selectors. What depends on the mouse, on siblings or on attributes never matches.
-use crate::Element;
+//! Selectors. What depends on the mouse or on input never matches.
+use crate::Place;
 
 pub(crate) type Weight = (u16, u16, u16);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Join { Inside, Child }
+enum Join { Inside, Child, Next, After }
 
-enum Test { Never, Root, Link, Not(Vec<Compound>), Any(Vec<Compound>) }
+enum Test {
+    Never, Root, Link, Not(Vec<Compound>), Any(Vec<Compound>),
+    /// `an+b`, counted from the end, only the same tag
+    Nth(i32, i32, bool, bool),
+    Attribute(String, Compare, String),
+}
+
+#[derive(Clone, Copy)]
+enum Compare { There, Same, Word, Language, Begin, End, Part }
 
 #[derive(Default)]
 pub(crate) struct Compound { pub tag: Option<String>, pub id: Option<String>, pub classes: Vec<String>, tests: Vec<Test> }
@@ -48,6 +56,40 @@ fn brackets(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Reads `2n+1`, `odd`, `-n+3` or a number.
+fn steps(text: &str) -> Option<(i32, i32)> {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    match t.as_str() { "odd" => return Some((2, 1)), "even" => return Some((2, 0)), _ => {} }
+    let Some((a, b)) = t.split_once('n') else { return t.parse().ok().map(|b| (0, b)); };
+    let a = match a { "" | "+" => 1, "-" => -1, _ => a.parse().ok()? };
+    Some((a, if b.is_empty() { 0 } else { b.parse().ok()? }))
+}
+
+fn attribute(text: &str) -> Option<Test> {
+    let (key, rest) = name(text)?;
+    let key = key.to_ascii_lowercase();
+    let rest = rest.trim_start();
+    if rest.is_empty() { return Some(if key == "href" { Test::Link } else { Test::Attribute(key, Compare::There, String::new()) }); }
+    let (compare, value) = match rest.split_once('=')? {
+        ("", v) => (Compare::Same, v), ("~", v) => (Compare::Word, v), ("|", v) => (Compare::Language, v),
+        ("^", v) => (Compare::Begin, v), ("$", v) => (Compare::End, v), ("*", v) => (Compare::Part, v), _ => return None,
+    };
+    let value = value.trim();
+    let value = match value.chars().next()? { q @ ('"' | '\'') => value[1..].split(q).next()?, _ => value.split_whitespace().next()? };
+    // Addresses are not kept here
+    Some(if matches!(key.as_str(), "href" | "src" | "style") { Test::Never } else { Test::Attribute(key, compare, value.to_owned()) })
+}
+
+fn compare(kind: Compare, have: &str, want: &str) -> bool {
+    match kind {
+        Compare::There => true, Compare::Same => have == want,
+        Compare::Word => have.split_ascii_whitespace().any(|w| w == want),
+        Compare::Language => have == want || have.strip_prefix(want).is_some_and(|r| r.starts_with('-')),
+        Compare::Begin => !want.is_empty() && have.starts_with(want), Compare::End => !want.is_empty() && have.ends_with(want),
+        Compare::Part => !want.is_empty() && have.contains(want),
+    }
+}
+
 impl Compound {
     /// Reads one compound selector and its weight, returns the rest of the text.
     fn parse(text: &str, depth: usize) -> Option<(Self, Weight, &str)> {
@@ -69,8 +111,7 @@ impl Compound {
                 out.id = Some(id); weight.0 += 1; rest = after;
             } else if rest.starts_with('[') {
                 let (inside, after) = brackets(rest)?;
-                // Links nearly always have an address
-                out.tests.push(if inside.trim() == "href" { Test::Link } else { Test::Never });
+                out.tests.push(attribute(inside.trim())?);
                 weight.1 += 1; rest = after;
             } else if rest.starts_with("::") { return None; }
             else if let Some(after) = rest.strip_prefix(':') {
@@ -93,6 +134,16 @@ impl Compound {
                         if pseudo != "where" { weight = add(weight, most); }
                         out.tests.push(if pseudo == "not" { Test::Not(list) } else { Test::Any(list) });
                     }
+                    ("first-child" | "last-child" | "first-of-type" | "last-of-type" | "only-child" | "only-of-type", None) => {
+                        let kind = pseudo.ends_with("type");
+                        if !pseudo.starts_with("last") { out.tests.push(Test::Nth(0, 1, false, kind)); }
+                        if !pseudo.starts_with("first") { out.tests.push(Test::Nth(0, 1, true, kind)); }
+                        weight.1 += 1;
+                    }
+                    ("nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type", Some(args)) => {
+                        let (a, b) = steps(args)?;
+                        out.tests.push(Test::Nth(a, b, pseudo.contains("last"), pseudo.ends_with("type"))); weight.1 += 1;
+                    }
                     ("enabled" | "read-write" | "defined", None) => weight.1 += 1,
                     _ => { out.tests.push(Test::Never); weight.1 += 1; }
                 }
@@ -101,7 +152,8 @@ impl Compound {
         (rest.len() < text.len()).then_some((out, weight, rest))
     }
 
-    pub fn matches(&self, e: &Element<'_>) -> bool {
+    pub fn matches(&self, place: &Place<'_>) -> bool {
+        let e = place.element();
         self.tag.as_ref().map_or(true, |s| s == e.tag)
             && self.id.as_ref().map_or(true, |s| Some(s.as_str()) == e.id)
             && self.classes.iter().all(|s| e.class.is_some_and(|c| c.split_ascii_whitespace().any(|v| v == s)))
@@ -109,8 +161,18 @@ impl Compound {
                 Test::Never => false,
                 Test::Root => e.tag == "html",
                 Test::Link => e.tag == "a",
-                Test::Not(list) => !list.iter().any(|c| c.matches(e)),
-                Test::Any(list) => list.iter().any(|c| c.matches(e)),
+                Test::Not(list) => !list.iter().any(|c| c.matches(place)),
+                Test::Any(list) => list.iter().any(|c| c.matches(place)),
+                Test::Nth(a, b, last, kind) => {
+                    let side = if *last { &place.siblings[place.index + 1..] } else { &place.siblings[..place.index] };
+                    let n = 1 + if *kind { side.iter().filter(|s| s.tag == e.tag).count() } else { side.len() } as i32;
+                    if *a == 0 { n == *b } else { (n - b) % a == 0 && (n - b) / a >= 0 }
+                }
+                Test::Attribute(key, kind, want) => match key.as_str() {
+                    "id" => e.id.is_some_and(|v| compare(*kind, v, want)),
+                    "class" => e.class.is_some_and(|v| compare(*kind, v, want)),
+                    _ => e.attrs.iter().any(|(k, v)| k == key && compare(*kind, v, want)),
+                },
             })
     }
 
@@ -130,29 +192,45 @@ impl Selector {
             out.weight = add(out.weight, weight);
             let next = after.trim_start();
             if next.is_empty() { return Some(out); }
-            join = if next.starts_with('>') { Join::Child }
-                else if next.starts_with(['+', '~', '|', ',']) || next.len() == after.len() { return None; } else { Join::Inside };
-            rest = next.strip_prefix('>').unwrap_or(next).trim_start();
+            join = match next.as_bytes()[0] {
+                b'>' => Join::Child, b'+' => Join::Next, b'~' => Join::After, b'|' | b',' => return None,
+                _ if next.len() == after.len() => return None, _ => Join::Inside,
+            };
+            rest = if join == Join::Inside { next } else { next[1..].trim_start() };
         }
     }
 
     pub fn last(&self) -> &Compound { &self.parts.last().unwrap().1 }
 
-    pub fn matches(&self, e: &Element<'_>, ancestors: &[Element<'_>]) -> bool {
+    /// The path leads from the root of the page to the element.
+    pub fn matches(&self, path: &[Place<'_>]) -> bool {
         // Bounds the search of hostile selectors in deep pages
         let mut steps = 4096;
-        self.last().matches(e) && self.above(self.parts.len() - 1, ancestors, &mut steps)
+        path.last().is_some_and(|p| self.last().matches(p)) && self.before(self.parts.len() - 1, path, &mut steps)
     }
 
-    fn above(&self, part: usize, ancestors: &[Element<'_>], steps: &mut usize) -> bool {
+    fn before(&self, part: usize, path: &[Place<'_>], steps: &mut usize) -> bool {
         if part == 0 { return true; }
         let wanted = &self.parts[part - 1].1;
-        let child = self.parts[part].0 == Join::Child;
-        for (i, e) in ancestors.iter().enumerate().rev() {
+        let join = self.parts[part].0;
+        let Some((here, above)) = path.split_last() else { return false; };
+        if matches!(join, Join::Next | Join::After) {
+            let mut way = path.to_vec();
+            let last = way.len() - 1;
+            for index in (0..here.index).rev() {
+                if *steps == 0 { return false; }
+                *steps -= 1;
+                way[last].index = index;
+                if wanted.matches(&way[last]) && self.before(part - 1, &way, steps) { return true; }
+                if join == Join::Next { return false; }
+            }
+            return false;
+        }
+        for (i, place) in above.iter().enumerate().rev() {
             if *steps == 0 { return false; }
             *steps -= 1;
-            if wanted.matches(e) && self.above(part - 1, &ancestors[..i], steps) { return true; }
-            if child { return false; }
+            if wanted.matches(place) && self.before(part - 1, &above[..=i], steps) { return true; }
+            if join == Join::Child { return false; }
         }
         false
     }
@@ -161,17 +239,31 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn e<'a>(tag: &'a str, id: Option<&'a str>, class: Option<&'a str>) -> Element<'a> { Element { tag, id, class } }
+    use crate::Element;
+    fn e<'a>(tag: &'a str, id: Option<&'a str>, class: Option<&'a str>) -> Element<'a> { Element { tag, id, class, attrs: &[] } }
+    fn path<'a>(chain: &'a [Element<'a>], last: &'a Element<'a>) -> Vec<Place<'a>> { chain.iter().chain([last]).map(Place::alone).collect() }
     #[test] fn combinators_and_functions() {
         let chain = [e("html", None, None), e("body", None, None), e("nav", Some("top"), Some("bar wide")), e("ul", None, None)];
         let li = e("li", None, Some("md:flex item"));
         for (text, want) in [("li", true), ("nav li", true), ("nav > li", false), ("nav > ul > li", true), ("body ul>li.item", true), (":root li", true),
-            ("#top .item", true), (".bar.narrow li", false), ("li:not(.item)", false), ("li:not(.other, :first-child)", true), (":is(ol, ul) li", true),
+            ("#top .item", true), (".bar.narrow li", false), ("li:not(.item)", false), ("li:not(.other, :hover)", true), (":is(ol, ul) li", true),
             (".md\\:flex", true), ("*", true), ("html > li", false)] {
-            assert_eq!(Selector::parse(text).unwrap().matches(&li, &chain), want, "{text}");
+            assert_eq!(Selector::parse(text).unwrap().matches(&path(&chain, &li)), want, "{text}");
         }
-        for text in ["", "li:hover", "li + li", "li::before", "li:before", "a[target]", "li:nth-child(2)", ">", "li >", "a||b", "li:not(", "\\"] {
+        for text in ["", "li:hover", "li::before", "li:before", "a[target", "li:nth-child(x)", "li + + li", ">", "li >", "a||b", "li:not(", "\\"] {
             assert!(Selector::parse(text).is_none(), "{text}");
+        }
+    }
+    #[test] fn siblings_and_attributes() {
+        let attrs = [("type".to_owned(), "text".to_owned()), ("lang".to_owned(), "de-AT".to_owned())];
+        let mut row = vec![e("h2", None, None), e("p", None, Some("a")), e("p", None, None), e("input", None, None)];
+        row[3].attrs = &attrs;
+        let hit = |text: &str, index: usize| Selector::parse(text).unwrap().matches(&[Place { siblings: &row, index }]);
+        for (text, index, want) in [("h2 + p", 1, true), ("h2 + p", 2, false), ("h2 ~ p", 2, true), ("p.a + p", 2, true), (":first-child", 0, true), ("p:first-child", 1, false),
+            ("p:first-of-type", 1, true), ("p:last-of-type", 2, true), (":last-child", 3, true), (":nth-child(odd)", 2, true), (":nth-child(2n+1)", 1, false), (":nth-child(-n+2)", 1, true),
+            (":nth-child(-n+2)", 2, false), (":nth-last-child(2)", 2, true), ("p:not(:last-of-type)", 1, true), ("p:not(:last-of-type)", 2, false), ("[type=text]", 3, true),
+            ("input[type='checkbox']", 3, false), ("[lang|=de]", 3, true), ("[lang$=AT]", 3, true), ("[type]", 1, false), ("p[class~=a]", 1, true), ("h2 + p ~ input", 3, true)] {
+            assert_eq!(hit(text, index), want, "{text} {index}");
         }
     }
     #[test] fn weights() {
@@ -182,7 +274,7 @@ mod tests {
     #[test] fn hostile_selectors_end() {
         let chain: Vec<_> = (0..128).map(|_| e("div", None, None)).collect();
         let text = format!("p {}div", "div ".repeat(20));
-        assert!(!Selector::parse(&text).unwrap().matches(&e("div", None, None), &chain));
+        assert!(!Selector::parse(&text).unwrap().matches(&path(&chain, &e("div", None, None))));
         assert!(Selector::parse(&":not(".repeat(300)).is_none());
     }
 }

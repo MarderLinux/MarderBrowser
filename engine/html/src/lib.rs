@@ -11,7 +11,9 @@ const MAX_DEPTH: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Element { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
-        style: Option<String>, image: Option<ImageInfo>, control: Option<FormData>, children: Vec<Node> },
+        style: Option<String>, image: Option<ImageInfo>, control: Option<FormData>,
+        /// All attributes that have no field of their own
+        attrs: Vec<(String, String)>, children: Vec<Node> },
     Text(String),
 }
 
@@ -128,17 +130,36 @@ impl Document {
 pub enum Error { TooLarge, TooDeep, TooManyNodes }
 
 struct Frame { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
-    style: Option<String>, control: Option<FormData>, children: Vec<Node> }
+    style: Option<String>, control: Option<FormData>, attrs: Vec<(String, String)>, children: Vec<Node> }
 
 fn close(stack: &mut Vec<Frame>) {
     if stack.len() <= 1 { return; }
     let f = stack.pop().unwrap();
     stack.last_mut().unwrap().children.push(Node::Element {
-        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, image: None, control: f.control, children: f.children,
+        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, image: None, control: f.control, attrs: f.attrs, children: f.children,
     });
 }
 
-fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
+/// The attributes without the ones that are read separately.
+fn others(attrs: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    each_attribute(attrs, |name, value| {
+        let name = name.to_ascii_lowercase();
+        if !matches!(name.as_str(), "id" | "class" | "style" | "href" | "src" | "srcset" | "data-src" | "data-srcset") && !name.starts_with("on")
+            && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value).chars().take(256).collect())); }
+        out.len() >= 32
+    });
+    out
+}
+
+fn attribute(attrs: &str, wanted: &str) -> Option<String> {
+    let mut found = None;
+    each_attribute(attrs, |name, value| { let hit = name.eq_ignore_ascii_case(wanted); if hit { found = Some(entities(value)); } hit });
+    found
+}
+
+/// Calls `stop` with every attribute until it returns true.
+fn each_attribute<'a>(mut attrs: &'a str, mut stop: impl FnMut(&'a str, &'a str) -> bool) {
     while !attrs.trim_start().is_empty() {
         attrs = attrs.trim_start();
         let n = attrs.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(attrs.len());
@@ -160,9 +181,8 @@ fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
                 attrs = &attrs[end..];
             }
         }
-        if name.eq_ignore_ascii_case(wanted) { return Some(entities(value)); }
+        if stop(name, value) { return; }
     }
-    None
 }
 
 /// Ends every open element down to the one with this tag. An element in `limits` stops the search.
@@ -254,7 +274,7 @@ fn only_chosen(children: Vec<Node>, chosen: Option<usize>) -> Vec<Node> {
 
 pub fn parse(input: &str) -> Result<Document, Error> {
     if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
-    let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, control: None, children: vec![] }];
+    let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, control: None, attrs: vec![], children: vec![] }];
     let mut styles = Vec::new();
     let mut style_bytes = 0;
     let mut rest = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -327,7 +347,13 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             }
             "select" => options = (0, None),
             "a" => end_implied(&mut stack, &["a"], CELLS),
-            "td" | "th" => end_implied(&mut stack, &["td", "th"], &["table", "tr"]),
+            "td" | "th" => {
+                end_implied(&mut stack, &["td", "th"], &["table", "tr"]);
+                // A cell without a row begins one
+                if stack.len() < MAX_DEPTH && matches!(stack.last().unwrap().tag.as_str(), "table" | "tbody" | "thead" | "tfoot") {
+                    stack.push(Frame { tag: "tr".into(), href: None, id: None, class: None, style: None, control: None, attrs: vec![], children: vec![] });
+                }
+            }
             "tr" => end_implied(&mut stack, &["tr"], &["table", "tbody", "thead", "tfoot"]),
             "tbody" | "thead" | "tfoot" => end_implied(&mut stack, &["tbody", "thead", "tfoot", "caption", "colgroup"], &["table"]),
             // A second beginning only repeats the first one
@@ -366,7 +392,8 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         }
         let id = attribute(attrs, "id").or_else(|| if tag == "a" { attribute(attrs, "name") } else { None });
         let class = attribute(attrs, "class");
-        let old = old_style(&tag, attrs);
+        let mut old = old_style(&tag, attrs);
+        if tag == "table" && old.find("margin").is_none() && stack.last().is_some_and(|f| f.tag == "center") { old.push_str("margin:0 auto;"); }
         let style = match (attribute(attrs, "style"), old.is_empty()) { (own, true) => own, (own, false) => Some(old + &own.unwrap_or_default()) };
         let image = if tag == "img" {
             let size = |name| attribute(attrs, name).and_then(|v: String| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n as u32);
@@ -390,15 +417,15 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             let end = find_end(rest, &tag);
             let text = entities(&rest[..end.unwrap_or(rest.len())]);
             rest = end.and_then(|i| rest[i..].find('>').map(|n| &rest[i + n + 1..])).unwrap_or("");
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, children: vec![Node::Text(text)] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: others(attrs), children: vec![Node::Text(text)] });
             continue;
         }
         let void = matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
         // At the deepest level the content continues in the element around it
         if void || stack.len() >= MAX_DEPTH {
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, children: vec![] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: others(attrs), children: vec![] });
         } else {
-            stack.push(Frame { tag, href, id, class, style, control, children: vec![] });
+            stack.push(Frame { tag, href, id, class, style, control, attrs: others(attrs), children: vec![] });
         }
     }
     while stack.len() > 1 { close(&mut stack); }
@@ -408,7 +435,7 @@ pub fn parse(input: &str) -> Result<Document, Error> {
 fn heading(tag: &str) -> bool { matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") }
 
 fn element(tag: &str) -> Node {
-    Node::Element { tag: tag.into(), href: None, id: None, class: None, style: None, image: None, control: None, children: vec![] }
+    Node::Element { tag: tag.into(), href: None, id: None, class: None, style: None, image: None, control: None, attrs: vec![], children: vec![] }
 }
 
 fn finish_list(stack: &mut [Frame], chosen: Option<usize>) {
@@ -474,6 +501,7 @@ mod tests {
             ("<p>a<p>b<div>c</div>", "p(a)p(b)div(c)"), ("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>", "ul(li(a)li(bul(li(c)))li(d))"),
             ("<dl><dt>a<dd>b<dt>c</dl>", "dl(dt(a)dd(b)dt(c))"), ("<table><tr><td>a<td>b<tr><td>c</table>d", "table(tr(td(a)td(b))tr(td(c)))d"),
             ("<table><thead><tr><th>a<tbody><tr><td>b</table>", "table(thead(tr(th(a)))tbody(tr(td(b))))"),
+            ("<table><td>a<td>b<tr><td>c</table>", "table(tr(td(a)td(b))tr(td(c)))"),
             ("<table><tr><td><table><tr><td>a</table>b<td>c</table>", "table(tr(td(table(tr(td(a)))b)td(c)))"),
             ("<div><table><tr><td>a</div>b</table>c</div>d", "div(table(tr(td(ab)))c)d"), ("<h1>a</h2>b", "h1(a)b"), ("<a href=x>a<a href=y>b", "a(a)a(b)"),
             ("<html><head><title>a<b></title><body>b</body></html>c", "html(head(title(a<b>))body(bc))"), ("a</br>b</p>c", "abr()bc"),

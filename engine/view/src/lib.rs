@@ -1,17 +1,23 @@
 //! Text layout and a software rasterizer. All coordinates are in pixels.
 use font8x8::UnicodeFonts;
-use fontdue::{Font, FontSettings};
-pub use marder_css::Family;
+use fontdue::{Font, FontSettings, Metrics};
+pub use marder_css::{Family, Media};
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 mod flow;
-pub use flow::{layout, layout_with_images, BoxPaint, ImageRun, Layout, Run};
+pub use flow::{layout, layout_page, layout_with_images, BoxPaint, ImageRun, Layout, Run};
 
-pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>);
+type Letter = (char, usize, Family, bool);
+#[derive(Default)]
+struct Memory { widths: HashMap<Letter, f32>, letters: HashMap<Letter, (Metrics, Arc<[u8]>)> }
+
+/// The fonts, and the letters that were already drawn.
+pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>, Mutex<Memory>);
 impl Typeface {
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Font::from_bytes(bytes, FontSettings::default()).ok(), Vec::new())
+        Self(Font::from_bytes(bytes, FontSettings::default()).ok(), Vec::new(), Mutex::default())
     }
-    pub fn fallback() -> Self { Self(None, Vec::new()) }
+    pub fn fallback() -> Self { Self(None, Vec::new(), Mutex::default()) }
     pub fn add_variant(&mut self, family: Family, bold: bool, bytes: &[u8]) {
         if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
             self.1.push((family, bold, font));
@@ -22,8 +28,16 @@ impl Typeface {
             .or(self.0.as_ref())
     }
     fn advance(&self, c: char, size: usize, family: Family, bold: bool) -> f32 {
-        self.select(family, bold).map(|f| f.metrics(c, size as f32).advance_width)
-            .unwrap_or(size as f32 * 0.75)
+        let Some(font) = self.select(family, bold) else { return size as f32 * 0.75; };
+        let mut memory = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        if memory.widths.len() > 50_000 { memory.widths.clear(); }
+        *memory.widths.entry((c, size, family, bold)).or_insert_with(|| font.metrics(c, size as f32).advance_width)
+    }
+    fn letter(&self, c: char, size: usize, family: Family, bold: bool) -> Option<(Metrics, Arc<[u8]>)> {
+        let font = self.select(family, bold)?;
+        let mut memory = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        if memory.letters.len() > 8_000 { memory.letters.clear(); }
+        Some(memory.letters.entry((c, size, family, bold)).or_insert_with(|| { let (m, b) = font.rasterize(c, size as f32); (m, b.into()) }).clone())
     }
     pub fn measure(&self, s: &str, size: usize) -> f32 {
         self.measure_with(s, size, Family::Sans, false)
@@ -69,15 +83,23 @@ impl Canvas<'_> {
     }
     pub fn text_with(&mut self, font: &Typeface, x: f32, y: f32, size: usize, text: &str,
         color: u32, family: Family, bold: bool) {
+        self.text_styled(font, x, y, size, text, color, family, bold, false);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_styled(&mut self, font: &Typeface, x: f32, y: f32, size: usize, text: &str,
+        color: u32, family: Family, bold: bool, italic: bool) {
         let mut pen = x;
         for c in text.chars() {
-            if let Some(f) = font.select(family, bold) {
-                let (m, bitmap) = f.rasterize(c, size as f32);
+            if let Some((m, bitmap)) = font.letter(c, size, family, bold) {
                 let left = pen.round() as i32 + m.xmin;
                 let top = y as i32 + size as i32 - m.ymin - m.height as i32;
-                for row in 0..m.height { for col in 0..m.width {
-                    self.pixel(left + col as i32, top + row as i32, color, bitmap[row * m.width + col]);
-                }}
+                for row in 0..m.height {
+                    // Italic letters lean to the right
+                    let lean = if italic { ((m.height as i32 - row as i32 + m.ymin) as f32 * 0.2) as i32 } else { 0 };
+                    for col in 0..m.width {
+                    self.pixel(left + lean + col as i32, top + row as i32, color, bitmap[row * m.width + col]);
+                    }
+                }
             } else if let Some(rows) = font8x8::BASIC_FONTS.get(c) {
                 let scale = (size / 8).max(1) as i32;
                 for (row, bits) in rows.iter().enumerate() { for col in 0..8 {
@@ -89,6 +111,37 @@ impl Canvas<'_> {
                 }}
             }
             pen += font.advance(c, size, family, bold);
+        }
+    }
+}
+
+impl Layout {
+    /// Draws the part of the page that is to be seen. The zero point of the page is at x and y.
+    /// `picture` draws an image with its place on the canvas.
+    pub fn paint(&self, c: &mut Canvas<'_>, font: &Typeface, x: i32, y: i32, mut picture: impl FnMut(&ImageRun, &mut Canvas<'_>, i32, i32)) {
+        let seen = |top: f32, height: f32, c: &Canvas<'_>| { let top = y as f32 + top; top < c.clip_bottom as f32 && top + height > c.clip_top as f32 };
+        for b in &self.boxes {
+            if !seen(b.y, b.height, c) { continue; }
+            let (left, top) = (x + b.x.round() as i32, y + b.y.round() as i32);
+            let (w, h) = ((b.x + b.width).round() as i32 - b.x.round() as i32, (b.y + b.height).round() as i32 - b.y.round() as i32);
+            let radius = b.radius.min(b.width / 2.0).min(b.height / 2.0).round() as i32;
+            let border = b.border.ceil() as i32;
+            if border > 0 && radius > 0 && b.background.is_some() {
+                c.round_rect(left, top, w, h, radius, b.border_color, 255);
+                c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
+                continue;
+            }
+            if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
+            let sides = if border > 0 { [border; 4] } else { b.borders.map(|n| n.ceil() as i32) };
+            for (n, (dx, dy, w, h)) in sides.into_iter().zip([(0, 0, w, sides[0]), (w - sides[1], 0, sides[1], h), (0, h - sides[2], w, sides[2]), (0, 0, sides[3], h)]) {
+                if n > 0 && w > 0 && h > 0 { c.round_rect(left + dx, top + dy, w, h, 0, b.border_color, 255); }
+            }
+        }
+        for i in &self.images { if seen(i.y, i.height, c) { picture(i, c, x + i.x.round() as i32, y + i.y.round() as i32); } }
+        for r in &self.runs {
+            if !seen(r.y - r.size as f32 * 0.5, r.size as f32 * 2.0, c) { continue; }
+            c.text_styled(font, x as f32 + r.x, y as f32 + r.y, r.size, &r.text, r.color, r.family, r.bold, r.italic);
+            if r.underline { c.round_rect((x as f32 + r.x).round() as i32, (y as f32 + r.y).round() as i32 + r.size as i32 + 2, (r.width.ceil() as i32).max(1), (r.size as i32 / 16).max(1), 0, r.color, 255); }
         }
     }
 }

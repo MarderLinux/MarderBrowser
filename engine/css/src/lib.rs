@@ -9,7 +9,7 @@ use value::{color, over, pixels, plain, split, Units};
 pub use value::Media;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Block, Inline, Flex, Grid, Table, None }
+pub enum Display { Block, Inline, InlineBlock, Flex, Grid, Table, None }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { Row, Column }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,10 +17,10 @@ pub enum Align { Start, Center, End, SpaceBetween }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Width { Pixels(f32), Percent(f32) }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Track { Pixels(f32), Percent(f32), Fraction(f32) }
+pub enum Track { Pixels(f32), Percent(f32), Fraction(f32), Auto }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Position { Static, Relative, Absolute }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family { Sans, Serif, Mono }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign { Left, Center, Right }
@@ -53,6 +53,16 @@ pub struct Style {
     /// Widths of the borders when they are not the same on all sides: top, right, bottom, left
     pub borders: [f32; 4],
     pub flex_grow: f32, pub flex_wrap: bool, pub list_marker: bool,
+    /// The width of a flex item begins with 0 and not with its content
+    pub flex_from_zero: bool,
+    /// Widths contain padding and border
+    pub border_box: bool,
+    /// The first column and how many of them, 0 for not given. 255 columns are all of them.
+    pub grid_column: (u8, u8),
+    /// The name of the area this element goes to, as a number
+    pub grid_area: u32,
+    /// The number for `Stylesheet::areas`
+    pub grid_areas: u16,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -64,7 +74,8 @@ impl Default for Style {
             position: Position::Static, offsets: [None; 4], max_width: None, min_width: None, height: None,
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
-            flex_grow: 0.0, flex_wrap: false, list_marker: true }
+            flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0 }
     }
 }
 impl Style {
@@ -72,7 +83,7 @@ impl Style {
     pub fn page() -> Self { Self { color: 0x1a1a1a, border_color: 0x1a1a1a, size: 16.0, ..Self::default() } }
 
     /// What a child takes over from its parent.
-    fn inherited(self) -> Self {
+    pub fn inherited(self) -> Self {
         Self { color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
             line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
             uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list_marker: self.list_marker,
@@ -80,7 +91,25 @@ impl Style {
     }
 }
 
-pub struct Element<'a> { pub tag: &'a str, pub id: Option<&'a str>, pub class: Option<&'a str> }
+#[derive(Clone, Copy)]
+pub struct Element<'a> { pub tag: &'a str, pub id: Option<&'a str>, pub class: Option<&'a str>, pub attrs: &'a [(String, String)] }
+
+/// An element among the elements next to it.
+#[derive(Clone, Copy)]
+pub struct Place<'a> { pub siblings: &'a [Element<'a>], pub index: usize }
+impl<'a> Place<'a> {
+    pub fn alone(e: &'a Element<'a>) -> Self { Self { siblings: std::slice::from_ref(e), index: 0 } }
+    pub fn element(&self) -> &'a Element<'a> { &self.siblings[self.index] }
+}
+
+/// The rows of `grid-template-areas`, every name as a number.
+pub type Areas = Rc<Vec<Vec<u32>>>;
+
+fn number_of(name: &str) -> u32 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    (hasher.finish() as u32).max(1)
+}
 
 type Variables = Rc<HashMap<String, String>>;
 
@@ -93,11 +122,13 @@ pub struct Stylesheet {
     root: Cell<Option<f32>>,
     variables: RefCell<Vec<(u64, Variables)>>,
     seen: RefCell<HashMap<u64, (Style, Style)>>,
+    areas: RefCell<Vec<Areas>>,
 }
 
-fn place(e: &Element<'_>, hasher: &mut impl Hasher) {
+fn place(p: &Place<'_>, hasher: &mut impl Hasher) {
+    let e = p.element();
     let of = |s: Option<&str>| s.map_or((0, 0), |s| (s.as_ptr() as usize, s.len()));
-    (of(Some(e.tag)), of(e.id), of(e.class)).hash(hasher);
+    (of(Some(e.tag)), of(e.id), of(e.class), p.index).hash(hasher);
 }
 
 impl Stylesheet {
@@ -118,10 +149,11 @@ impl Stylesheet {
     }
 
     /// Calls `use_rule` with every rule that fits the element.
-    fn fitting(&self, e: &Element<'_>, ancestors: &[Element<'_>], mut use_rule: impl FnMut(usize, &Rule)) {
+    fn fitting(&self, path: &[Place<'_>], mut use_rule: impl FnMut(usize, &Rule)) {
+        let Some(e) = path.last().map(Place::element) else { return; };
         let mut look = |list: Option<&Vec<u32>>| for &i in list.into_iter().flatten() {
             let rule = &self.rules[i as usize];
-            if rule.selector.matches(e, ancestors) { use_rule(i as usize, rule); }
+            if rule.selector.matches(path) { use_rule(i as usize, rule); }
         };
         look(Some(&self.others));
         look(self.by_tag.get(e.tag));
@@ -133,18 +165,17 @@ impl Stylesheet {
     }
 
     /// The variables of an element and of everything above it.
-    fn variables(&self, e: &Element<'_>, ancestors: &[Element<'_>], inline: &[Declaration]) -> Variables {
+    fn variables(&self, path: &[Place<'_>], inline: &[Declaration]) -> Variables {
         let mut stack = self.variables.borrow_mut();
         let mut hasher = DefaultHasher::new();
-        for depth in 0..=ancestors.len() {
-            let element = ancestors.get(depth).unwrap_or(e);
-            place(element, &mut hasher);
+        for depth in 0..path.len() {
+            place(&path[depth], &mut hasher);
             let key = hasher.finish();
-            let inline = if depth == ancestors.len() { inline } else { &[] };
+            let inline = if depth + 1 == path.len() { inline } else { &[] };
             if stack.get(depth).is_some_and(|(k, _)| *k == key) { continue; }
             stack.truncate(depth);
             let mut found = Vec::new();
-            self.fitting(element, &ancestors[..depth], |order, rule| if rule.variables {
+            self.fitting(&path[..=depth], |order, rule| if rule.variables {
                 for d in rule.declarations.iter().filter(|d| d.name.starts_with("--")) {
                     found.push(((d.important, false, rule.selector.weight, order), d.clone()));
                 }
@@ -166,22 +197,31 @@ impl Stylesheet {
         stack.last().map(|(_, v)| v.clone()).unwrap_or_default()
     }
 
+    /// The style of an element without looking at the elements next to it.
     pub fn compute(&self, element: &Element<'_>, ancestors: &[Element<'_>], inline: Option<&str>, parent: Style) -> Style {
+        let path: Vec<Place<'_>> = ancestors.iter().chain([element]).map(Place::alone).collect();
+        self.compute_at(&path, inline, parent)
+    }
+
+    pub fn areas(&self, style: &Style) -> Option<Areas> { self.areas.borrow().get((style.grid_areas as usize).checked_sub(1)?).cloned() }
+
+    /// The style of the last element of the path that begins at the root of the page.
+    pub fn compute_at(&self, path: &[Place<'_>], inline: Option<&str>, parent: Style) -> Style {
         let mut hasher = DefaultHasher::new();
-        for e in ancestors { place(e, &mut hasher); }
-        place(element, &mut hasher);
+        for p in path { place(p, &mut hasher); }
         inline.map(|s| (s.as_ptr() as usize, s.len())).hash(&mut hasher);
         let key = hasher.finish();
         if let Some((from, style)) = self.seen.borrow().get(&key) { if *from == parent { return *style; } }
-        let style = self.fresh(element, ancestors, inline, parent);
+        let style = self.fresh(path, inline, parent);
         self.seen.borrow_mut().insert(key, (parent, style));
         style
     }
 
-    fn fresh(&self, element: &Element<'_>, ancestors: &[Element<'_>], inline: Option<&str>, parent: Style) -> Style {
+    fn fresh(&self, path: &[Place<'_>], inline: Option<&str>, parent: Style) -> Style {
+        let Some(element) = path.last().map(Place::element) else { return parent; };
         let inline = inline.filter(|s| s.len() <= 16_384).map(declarations).unwrap_or_default();
         let mut matching = Vec::new();
-        self.fitting(element, ancestors, |order, rule| for (index, d) in rule.declarations.iter().enumerate() {
+        self.fitting(path, |order, rule| for (index, d) in rule.declarations.iter().enumerate() {
             if !d.name.starts_with("--") && matching.len() < 8192 {
                 matching.push(((d.important, false, rule.selector.weight, order, index), d.clone()));
             }
@@ -192,7 +232,7 @@ impl Stylesheet {
         }
         matching.sort_by_key(|(key, _)| *key);
         if own_variables || matching.iter().any(|(_, d)| d.value.contains("var(")) {
-            let variables = self.variables(element, ancestors, &inline);
+            let variables = self.variables(path, &inline);
             matching.retain_mut(|(_, d)| {
                 if !d.value.contains("var(") { return true; }
                 match substitute(&d.value, &variables, 0) { Some(v) => { d.value = v; true } None => false }
@@ -203,10 +243,12 @@ impl Stylesheet {
         let mut hidden = Hidden::default();
         let root = self.root.get().unwrap_or(parent.size);
         // Relative box lengths use the final font size regardless of declaration order.
-        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden };
+        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas };
         for (_, d) in matching.iter().filter(|(_, d)| matches!(d.name.as_str(), "font-size" | "font" | "color")) { set.apply(&mut style, &d.name, &d.value); }
-        if ancestors.is_empty() && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
+        if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, d) in matching.iter().filter(|(_, d)| !matches!(d.name.as_str(), "font-size" | "color")) { set.apply(&mut style, &d.name, &d.value); }
+        // The background is only the color of a symbol that is cut out of it
+        if hidden.masked { style.background = None; }
         if hidden.is(&style) { style.display = Display::None; }
         style
     }
@@ -237,7 +279,7 @@ fn substitute(text: &str, variables: &HashMap<String, String>, depth: usize) -> 
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool }
+struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, masked: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
         self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
@@ -312,7 +354,20 @@ fn family(value: &str) -> Family {
     Family::Sans
 }
 
-struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden }
+/// The columns of `grid-column: 2 / span 3` and its relatives.
+fn lines(from: &str, to: &str) -> (u8, u8) {
+    let span = |v: &str| v.strip_prefix("span").and_then(|n| n.trim().parse::<u8>().ok()).map(|n| n.clamp(1, 12));
+    let line = |v: &str| v.parse::<i32>().ok();
+    let start = line(from).filter(|n| (1..=12).contains(n)).map_or(0, |n| n as u8);
+    if let Some(n) = span(from).or_else(|| span(to)) { return (start, n); }
+    match line(to) {
+        Some(n) if n < 0 => (start, 255),
+        Some(n) if start > 0 && n > start as i32 => (start, (n - start as i32).min(12) as u8),
+        _ => (start, u8::from(start > 0)),
+    }
+}
+
+struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>> }
 
 impl Setter<'_> {
     fn units(&self, em: f32, percent: Option<f32>) -> Units { Units { em, root: self.root, media: self.media, percent } }
@@ -384,7 +439,7 @@ impl Setter<'_> {
             let (least, most) = inside.split_once(',')?;
             return match self.track(most.trim(), s)? { Track::Fraction(n) => Some(Track::Fraction(n)), other => self.track(least.trim(), s).filter(|t| !matches!(t, Track::Fraction(_))).or(Some(other)) };
         }
-        if matches!(v, "auto" | "min-content" | "max-content") || v.starts_with("fit-content") { return Some(Track::Fraction(1.0)); }
+        if matches!(v, "auto" | "min-content" | "max-content") || v.starts_with("fit-content") { return Some(Track::Auto); }
         Some(match self.extent(v, s.size)?? { Width::Pixels(n) if n > 0.0 => Track::Pixels(n.min(4096.0)), Width::Percent(n) if n > 0.0 => Track::Percent(n), _ => return None })
     }
 
@@ -447,9 +502,10 @@ impl Setter<'_> {
             }
             "display" => match v {
                 "block" | "flow-root" | "list-item" | "contents" | "table-row" | "table-cell" | "table-caption" | "table-row-group" | "-webkit-box" => s.display = Display::Block,
-                "inline" | "inline-block" | "inline-table" => s.display = Display::Inline,
-                "flex" | "inline-flex" | "-webkit-flex" => s.display = Display::Flex,
-                "grid" | "inline-grid" => s.display = Display::Grid,
+                "inline" => s.display = Display::Inline,
+                "inline-block" | "inline-table" | "inline-flex" | "inline-grid" => s.display = Display::InlineBlock,
+                "flex" | "-webkit-flex" => s.display = Display::Flex,
+                "grid" => s.display = Display::Grid,
                 "table" => s.display = Display::Table,
                 "none" => s.display = Display::None, _ => {}
             },
@@ -460,6 +516,7 @@ impl Setter<'_> {
                 self.hidden.clipped = matches!(v.as_str(), "rect(0,0,0,0)" | "rect(0000)" | "rect(1px,1px,1px,1px)" | "rect(1px1px1px1px)" | "rect(0px,0px,0px,0px)" | "inset(50%)" | "inset(100%)" | "circle(0)");
             }
             "overflow" | "overflow-x" | "overflow-y" => self.hidden.cut = matches!(v, "hidden" | "clip" | "hidden hidden"),
+            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => self.hidden.masked = v.contains("url("),
             "text-indent" => self.hidden.indented = self.length(v, em).is_some_and(|n| n.abs() > 900.0),
             "width" | "inline-size" => if let Some(n) = self.extent(v, em) { s.width = n; self.hidden.small[0] = matches!(n, Some(Width::Pixels(n)) if n <= 1.0); },
             "max-width" | "max-inline-size" => if let Some(n) = self.extent(v, em) { s.max_width = n; },
@@ -493,13 +550,36 @@ impl Setter<'_> {
             "flex-grow" => if let Ok(n) = v.parse::<f32>() { if n.is_finite() { s.flex_grow = n.clamp(0.0, 1000.0); } },
             "flex" => {
                 let parts = split(v, None);
+                s.flex_from_zero = !matches!(v, "none" | "auto" | "initial") && parts.last().is_some_and(|p| p.trim_end_matches(['p', 'x', '%']).parse::<f32>().is_ok_and(|n| n == 0.0 || parts.len() < 3));
                 s.flex_grow = match v { "none" => 0.0, "auto" => 1.0, _ => parts[0].parse::<f32>().ok().filter(|n| n.is_finite()).map_or(1.0, |n| n.clamp(0.0, 1000.0)) };
                 if parts.len() > 1 { if let Some(Some(Some(w))) = parts.last().map(|p| self.extent(p, em)) { if !matches!(w, Width::Percent(n) | Width::Pixels(n) if n == 0.0) && parts.last().is_some_and(|p| p.parse::<f32>().is_err()) { s.width = Some(w); } } }
             }
-            "flex-basis" => if let Some(n) = self.extent(v, em) { s.width = n; },
+            "flex-basis" => if let Some(n) = self.extent(v, em) {
+                s.flex_from_zero = matches!(n, Some(Width::Pixels(n) | Width::Percent(n)) if n == 0.0);
+                if !s.flex_from_zero && n.is_some() { s.width = n; }
+            },
             "justify-content" => if let Some(a) = alignment(v) { s.justify = a; },
             "align-items" => if let Some(a) = alignment(v).filter(|a| *a != Align::SpaceBetween) { s.align = a; },
             "place-items" => if let Some(a) = alignment(split(v, None).first().unwrap_or(&"")) { s.align = a; },
+            "box-sizing" => s.border_box = v == "border-box",
+            "grid-template-areas" | "grid-template" | "grid" => {
+                let whole = value.replace('\'', "\"");
+                let rows: Vec<Vec<u32>> = whole.split('"').skip(1).step_by(2).take(64)
+                    .map(|row| row.split_whitespace().take(12).map(|n| if n.starts_with('.') { 0 } else { number_of(n) }).collect()).collect();
+                if !rows.is_empty() {
+                    let mut all = self.areas.borrow_mut();
+                    let i = all.iter().position(|a| **a == rows).unwrap_or_else(|| { all.push(Rc::new(rows)); all.len() - 1 });
+                    if i < 60_000 { s.grid_areas = i as u16 + 1; }
+                } else if v == "none" { s.grid_areas = 0; }
+                if name != "grid-template-areas" { if let Some(c) = split(v, Some('/')).get(1) { self.apply(s, "grid-template-columns", c); } }
+            }
+            "grid-area" if !v.contains('/') => s.grid_area = if v == "auto" || v.parse::<i32>().is_ok() { 0 } else { number_of(value.trim()) },
+            "grid-column" | "grid-area" => {
+                let parts = split(v, Some('/'));
+                let pick = if name == "grid-area" { [parts.get(1), parts.get(3)] } else { [parts.first(), parts.get(1)] };
+                s.grid_column = lines(pick[0].copied().unwrap_or("auto"), pick[1].copied().unwrap_or("auto"));
+            }
+            "grid-column-start" => s.grid_column = lines(v, "auto"),
             "float" => s.float = match v { "left" | "inline-start" => Float::Left, "right" | "inline-end" => Float::Right, _ => Float::None },
             "clear" => s.clear = v != "none",
             "font-size" => if let Some(n) = self.size(v) { s.size = n; },
@@ -570,7 +650,7 @@ impl Setter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn e<'a>(tag: &'a str, id: Option<&'a str>, class: Option<&'a str>) -> Element<'a> { Element { tag, id, class } }
+    fn e<'a>(tag: &'a str, id: Option<&'a str>, class: Option<&'a str>) -> Element<'a> { Element { tag, id, class, attrs: &[] } }
     #[test] fn cascade_and_inheritance() {
         let sheet = Stylesheet::parse(&["p { color: red } .note { color: blue } #a { color: green !important }".into()]);
         let p = sheet.compute(&e("p", Some("a"), Some("note")), &[], Some("color: white"), Style::default());
@@ -632,15 +712,28 @@ mod tests {
     #[test] fn grids() {
         let s = style("p{gap:10px 20px;grid-template-columns:[a] 100px minmax(0,2fr) auto}", "p", "");
         assert_eq!((s.column_count, s.row_gap, s.column_gap), (3, Some(10.0), Some(20.0)));
-        assert_eq!(s.columns[..3], [Track::Pixels(100.0), Track::Fraction(2.0), Track::Fraction(1.0)]);
+        assert_eq!(s.columns[..3], [Track::Pixels(100.0), Track::Fraction(2.0), Track::Auto]);
         assert_eq!(style("p{grid-template-columns:repeat(auto-fill,minmax(250px,1fr))}", "p", "").column_count, 4);
         assert_eq!(style("p{grid-template-columns:repeat(13,1fr)}", "p", "").column_count, 0);
+    }
+    #[test] fn grid_places() {
+        assert_eq!([lines("1", "3"), lines("span 2", "auto"), lines("1", "-1"), lines("2", "auto"), lines("auto", "auto"), lines("2", "span 3")], [(1, 2), (0, 2), (1, 255), (2, 1), (0, 0), (2, 3)]);
+        let sheet = Stylesheet::parse(&["p{grid-template:'top top' auto 'Side main' 1fr / 100px 1fr} b{grid-area:Side}".into()]);
+        let p = sheet.compute(&e("p", None, None), &[], None, Style::page());
+        let b = sheet.compute(&e("b", None, None), &[e("p", None, None)], None, p);
+        let areas = sheet.areas(&p).unwrap();
+        assert_eq!((p.column_count, areas.len(), areas[1][0]), (2, 2, b.grid_area));
+        assert!(style("p{flex:1}", "p", "").flex_from_zero && !style("p{flex:1 1 auto}", "p", "").flex_from_zero && style("p{flex:1 0 0%}", "p", "").flex_from_zero);
     }
     #[test] fn invisible_things_are_left_out() {
         for css in ["position:absolute;width:1px;height:1px;overflow:hidden", "visibility:hidden", "opacity:0", "clip:rect(0 0 0 0)", "position:absolute;left:-9999px", "max-height:0;overflow:hidden", "display:none"] {
             assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::None, "{css}");
         }
         for css in ["width:1px;height:1px", "opacity:.5", "max-height:0", "position:fixed;top:0"] { assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::Block, "{css}"); }
+    }
+    #[test] fn symbols_are_not_boxes() {
+        assert_eq!(style("p{background:red;mask-image:url(a.svg)}", "p", "").background, None);
+        assert_eq!(style("p{background:red;mask-image:none}", "p", "").background, Some(0xff0000));
     }
     #[test] fn wide_keywords() {
         let s = style("p{color:red;margin:9px} p.a{color:inherit;margin:revert} h1{all:unset;font-weight:initial}", "p", "a");
