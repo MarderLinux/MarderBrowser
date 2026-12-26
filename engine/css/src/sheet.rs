@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(names("a{content:'}';color:red}b{background:url(data:x;y)}"), ["a=content+color", "b=background"]);
         assert_eq!(names("@import 'x.css';@font-face{src:x}@keyframes k{from{top:0}to{top:1px}}a{top:0}"), ["a=top"]);
         assert_eq!(names("@media print{a{top:0}}@media screen{b{top:0}@media (min-width:1px){i{top:0}}}@layer x{u{top:0}}"), ["b=top", "i=top", "u=top"]);
-        assert_eq!(names("a{color:red;&:hover{color:blue}top:0}/* b{top:0} */p,q::before,h1{left:0}"), ["a=color+top", "p=left", "h1=left"]);
+        assert_eq!(names("a{color:red;&:hover{color:blue}top:0}/* b{top:0} */p,q::before,h1{left:0}"), ["a=color+top", "p=left", "::before=left", "h1=left"]);
         assert_eq!(names("@charset \"utf-8\";@layer a,b;a{--X:{a:b};--y:;top:0}"), ["a=--X+--y+top"]);
     }
     #[test] fn never_panics_on_broken_text() {

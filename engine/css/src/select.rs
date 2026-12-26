@@ -90,6 +90,11 @@ fn compare(kind: Compare, have: &str, want: &str) -> bool {
     }
 }
 
+/// The rest of a selector when it names a box before or after the content.
+fn own_box(rest: &str) -> Option<&'static str> {
+    match rest.trim_end().to_ascii_lowercase().as_str() { "::before" | ":before" => Some("::before"), "::after" | ":after" => Some("::after"), _ => None }
+}
+
 impl Compound {
     /// Reads one compound selector and its weight, returns the rest of the text.
     fn parse(text: &str, depth: usize) -> Option<(Self, Weight, &str)> {
@@ -113,14 +118,15 @@ impl Compound {
                 let (inside, after) = brackets(rest)?;
                 out.tests.push(attribute(inside.trim())?);
                 weight.1 += 1; rest = after;
-            } else if rest.starts_with("::") { return None; }
+            } else if rest.starts_with("::") { break; }
             else if let Some(after) = rest.strip_prefix(':') {
+                if own_box(rest).is_some() { break; }
                 let (pseudo, after) = name(after)?;
                 let (args, after) = if after.starts_with('(') { let (a, b) = brackets(after)?; (Some(a), b) } else { (None, after) };
                 let pseudo = pseudo.to_ascii_lowercase();
                 rest = after;
                 match (pseudo.as_str(), args) {
-                    ("before" | "after" | "first-line" | "first-letter", _) => return None,
+                    ("first-line" | "first-letter", _) => return None,
                     ("root" | "scope", None) => { out.tests.push(Test::Root); weight.1 += 1; }
                     ("link" | "any-link", None) => { out.tests.push(Test::Link); weight.1 += 1; }
                     ("not" | "is" | "where" | "matches" | "-webkit-any" | "-moz-any", Some(args)) => {
@@ -149,12 +155,12 @@ impl Compound {
                 }
             } else { break; }
         }
-        (rest.len() < text.len()).then_some((out, weight, rest))
+        (rest.len() < text.len() || (depth == 0 && own_box(rest).is_some())).then_some((out, weight, rest))
     }
 
     pub fn matches(&self, place: &Place<'_>) -> bool {
         let e = place.element();
-        self.tag.as_ref().map_or(true, |s| s == e.tag)
+        self.tag.as_ref().map_or(!e.tag.starts_with("::"), |s| s == e.tag)
             && self.id.as_ref().map_or(true, |s| Some(s.as_str()) == e.id)
             && self.classes.iter().all(|s| e.class.is_some_and(|c| c.split_ascii_whitespace().any(|v| v == s)))
             && self.tests.iter().all(|t| match t {
@@ -190,6 +196,11 @@ impl Selector {
             if !compound.possible() || out.parts.len() >= 24 { return None; }
             out.parts.push((join, compound));
             out.weight = add(out.weight, weight);
+            if let Some(tag) = own_box(after) {
+                out.parts.push((Join::Child, Compound { tag: Some(tag.into()), ..Compound::default() }));
+                out.weight.2 = out.weight.2.saturating_add(1);
+                return Some(out);
+            }
             let next = after.trim_start();
             if next.is_empty() { return Some(out); }
             join = match next.as_bytes()[0] {
@@ -250,7 +261,7 @@ mod tests {
             (".md\\:flex", true), ("*", true), ("html > li", false)] {
             assert_eq!(Selector::parse(text).unwrap().matches(&path(&chain, &li)), want, "{text}");
         }
-        for text in ["", "li:hover", "li::before", "li:before", "a[target", "li:nth-child(x)", "li + + li", ">", "li >", "a||b", "li:not(", "\\"] {
+        for text in ["", "li:hover", "li:hover::before", "li::before a", "li::marker", "a[target", "li:nth-child(x)", "li + + li", ">", "li >", "a||b", "li:not(", "\\"] {
             assert!(Selector::parse(text).is_none(), "{text}");
         }
     }

@@ -74,6 +74,8 @@ pub struct Style {
     pub grid_areas: u16,
     /// What does not fit into the box is not to be seen
     pub cut: bool,
+    /// The number of the text for `Stylesheet::text`, 0 when there is no `content`
+    pub content: u16,
     /// `z-index`
     pub level: i16,
     pub min_height: Option<f32>,
@@ -96,7 +98,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
     }
 }
 impl Style {
@@ -145,6 +147,7 @@ pub struct Stylesheet {
     seen: RefCell<HashMap<u64, (Style, Style)>>,
     areas: RefCell<Vec<Areas>>,
     pictures: RefCell<Vec<Rc<str>>>,
+    texts: RefCell<Vec<Rc<str>>>,
 }
 
 fn place(p: &Place<'_>, hasher: &mut impl Hasher) {
@@ -225,6 +228,21 @@ impl Stylesheet {
         self.compute_at(&path, inline, parent)
     }
 
+    /// The box before or after the content of the element at the end of the path, with its text.
+    pub fn own_box(&self, tag: &str, path: &[Place<'_>], parent: Style) -> Option<(Style, String)> {
+        if !self.by_tag.contains_key(tag) { return None; }
+        let attrs = path.last()?.element().attrs;
+        let element = Element { tag, id: None, class: None, attrs: &[] };
+        let mut path = path.to_vec();
+        path.push(Place::alone(&element));
+        let style = self.compute_at(&path, None, parent);
+        let text = self.texts.borrow().get((style.content as usize).checked_sub(1)?).cloned()?;
+        if style.display == Display::None { return None; }
+        // A name between two marks stands for an attribute of the element
+        let text = text.split('\u{1}').enumerate().map(|(i, part)| if i % 2 == 0 { part } else { attrs.iter().find(|(n, _)| n == part).map_or("", |(_, v)| v) }).collect();
+        Some((style, text))
+    }
+
     /// The address of a background picture or a shape.
     pub fn picture(&self, number: u16) -> Option<Rc<str>> { self.pictures.borrow().get((number as usize).checked_sub(1)?).cloned() }
     pub fn areas(&self, style: &Style) -> Option<Areas> { self.areas.borrow().get((style.grid_areas as usize).checked_sub(1)?).cloned() }
@@ -267,7 +285,7 @@ impl Stylesheet {
         let mut hidden = Hidden::default();
         let root = self.root.get().unwrap_or(parent.size);
         // Relative box lengths use the final font size regardless of declaration order.
-        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures };
+        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures, texts: &self.texts };
         for (_, d) in matching.iter().filter(|(_, d)| matches!(d.name.as_str(), "font-size" | "font" | "color")) { set.apply(&mut style, &d.name, &d.value); }
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, d) in matching.iter().filter(|(_, d)| !matches!(d.name.as_str(), "font-size" | "color")) { set.apply(&mut style, &d.name, &d.value); }
@@ -374,6 +392,30 @@ fn defaults(tag: &str, parent: Style) -> Style {
     s
 }
 
+/// The text of `content`. The name of an attribute stands between two marks.
+fn content(value: &str) -> String {
+    let mut out = String::new();
+    // What follows a slash is only read aloud
+    for part in split(split(value.trim(), Some('/')).first().copied().unwrap_or(""), None) {
+        if let Some(inside) = part.strip_prefix(['"', '\'']) {
+            let mut chars = inside.strip_suffix(['"', '\'']).unwrap_or(inside).chars().peekable();
+            while let Some(c) = chars.next() {
+                if c != '\\' { if c != '\u{1}' { out.push(c); } continue; }
+                let Some(next) = chars.next() else { break; };
+                let Some(mut n) = next.to_digit(16) else { if next != '\n' { out.push(next); } continue; };
+                for _ in 0..5 { let Some(d) = chars.peek().and_then(|c| c.to_digit(16)) else { break; }; n = n * 16 + d; chars.next(); }
+                if chars.peek().is_some_and(|c| c.is_whitespace()) { chars.next(); }
+                // Private letters are symbols of a font that is not there
+                if let Some(c) = char::from_u32(n).filter(|c| *c > '\u{1}' && !('\u{e000}'..='\u{f8ff}').contains(c)) { out.push(c); }
+            }
+        } else if let Some(name) = part.strip_prefix("attr(").and_then(|p| p.strip_suffix(')')) {
+            out.push('\u{1}'); out.push_str(&name.split([',', ' ']).next().unwrap_or("").to_ascii_lowercase()); out.push('\u{1}');
+        } else { match part { "open-quote" => out.push('\u{201c}'), "close-quote" => out.push('\u{201d}'), _ => {} } }
+        if out.len() > 4096 { break; }
+    }
+    out
+}
+
 fn alignment(value: &str) -> Option<Align> {
     Some(match value.strip_prefix("safe ").unwrap_or(value) {
         "start" | "flex-start" | "self-start" | "left" | "normal" | "stretch" | "baseline" | "first baseline" => Align::Start,
@@ -407,7 +449,7 @@ fn lines(from: &str, to: &str) -> (u8, u8) {
     }
 }
 
-struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>>, pictures: &'a RefCell<Vec<Rc<str>>> }
+struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>>, pictures: &'a RefCell<Vec<Rc<str>>>, texts: &'a RefCell<Vec<Rc<str>>> }
 
 impl Setter<'_> {
     fn units(&self, em: f32, percent: Option<f32>) -> Units { Units { em, root: self.root, media: self.media, percent } }
@@ -629,6 +671,15 @@ impl Setter<'_> {
             "align-self" => s.own_align = if v == "auto" { None } else { alignment(v).filter(|a| *a != Align::SpaceBetween) },
             "max-height" => self.hidden.flat = !v.contains('%') && self.length(v, em) == Some(0.0),
             // Fixed elements would cover the page, so they stay at their place in it
+            "content" => {
+                s.content = 0;
+                if !matches!(v, "none" | "normal") {
+                    let text = content(value);
+                    let mut all = self.texts.borrow_mut();
+                    let i = all.iter().position(|a| **a == *text).unwrap_or_else(|| { all.push(text.into()); all.len() - 1 });
+                    if i < 60_000 { s.content = i as u16 + 1; }
+                }
+            }
             "z-index" => s.level = v.parse::<f32>().map_or(0, |n| n.clamp(-30_000.0, 30_000.0) as i16),
             "transform" | "translate" => {
                 let inner = if name == "translate" { Some(v) } else { v.split_once("translate").and_then(|(_, r)| r.split_once('(')).and_then(|(_, r)| r.split_once(')')).map(|(r, _)| r) };
@@ -863,5 +914,16 @@ mod tests {
         let q = get("q");
         assert_eq!((sheet.picture(q.picture).as_deref(), q.fit, q.tile, q.spot), (Some("B.svg"), Fit::Size(Some(Width::Pixels(20.0)), None), [true, false], [Width::Percent(100.0), Width::Pixels(5.0)]));
         assert_eq!((get("i").picture, get("b").picture), (0, 0));
+    }
+    #[test] fn boxes_before_and_after_the_content() {
+        let sheet = Stylesheet::parse(&["p::before{content:'a\\201C b' attr(data-x);color:red}p:after{content:none}* {margin:9px}.c>i:first-child::after{content:\"\\f101\"}*,::before{padding:3px}q::before{color:red}".into()]);
+        let attrs = [("data-x".to_owned(), "!".to_owned())];
+        let p = Element { tag: "p", id: None, class: None, attrs: &attrs };
+        let (s, text) = sheet.own_box("::before", &[Place::alone(&p)], Style::page()).unwrap();
+        assert_eq!((text.as_str(), s.color, s.margin.left, s.padding.left), ("a\u{201c}b!", 0xff0000, 0.0, 3.0));
+        assert!(sheet.own_box("::after", &[Place::alone(&p)], Style::page()).is_none());
+        let (div, i, q) = (e("div", None, Some("c")), e("i", None, None), e("q", None, None));
+        assert_eq!(sheet.own_box("::after", &[Place::alone(&div), Place::alone(&i)], Style::page()).unwrap().1, "");
+        assert!(sheet.own_box("::before", &[Place::alone(&q)], Style::page()).is_none());
     }
 }

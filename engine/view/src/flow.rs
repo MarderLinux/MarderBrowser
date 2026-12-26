@@ -3,7 +3,7 @@
 use crate::Typeface;
 use marder_css::{Align, Areas, Direction, Display, Element, Family, Fit, Float, Media, Place, Position, Style, Stylesheet, TextAlign, Track, Width};
 use marder_html::{Document, FormData, ImageInfo, Node, StyleSource};
-use std::{cell::Cell, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, collections::HashMap};
 
 const MAX_RUNS: usize = 200_000;
 
@@ -98,7 +98,7 @@ pub struct ImageRun {
 
 type Mark = (usize, usize, usize, usize, usize);
 
-enum Kind<'a> { Element, Text(&'a str), Break, Image(&'a ImageInfo), Field(String, Option<String>) }
+enum Kind<'a> { Element, Text(Cow<'a, str>), Break, Image(&'a ImageInfo), Field(String, Option<String>) }
 
 struct Item<'a> {
     kind: Kind<'a>, style: Style, tag: &'a str, id: Option<&'a str>, href: Option<&'a str>,
@@ -113,7 +113,7 @@ impl Item<'_> {
         !matches!(self.kind, Kind::Element) || (matches!(self.style.display, Display::Inline | Display::InlineBlock) && self.style.float == Float::None)
     }
     fn is_loose(&self) -> bool { self.style.position == Position::Absolute }
-    fn is_blank(&self) -> bool { matches!(self.kind, Kind::Text(t) if t.chars().all(is_space)) && !self.style.preformatted }
+    fn is_blank(&self) -> bool { matches!(&self.kind, Kind::Text(t) if t.chars().all(is_space)) && !self.style.preformatted }
     /// The margins of a box and of its first and last part are one when nothing is between them.
     fn join_margins(&mut self) {
         let s = &self.style;
@@ -171,7 +171,7 @@ impl<'a> Builder<'_, 'a> {
             let order = u32::MAX - self.budget as u32;
             let new = |kind, style, tag, id, href| Item { order, kind, style, tag, id, href, span: 1, rows: 1, marker: None, areas: None, children: Vec::new(), sizes: Cell::new(None) };
             match node {
-                Node::Text(text) => out.push(new(Kind::Text(text), parent.inherited(), "", None, href)),
+                Node::Text(text) => out.push(new(Kind::Text(Cow::Borrowed(text)), parent.inherited(), "", None, href)),
                 Node::Element { tag, id, style, href: link, image, control, attrs, children, .. } => {
                     path.push(Place { siblings: &elements, index });
                     index += 1;
@@ -196,13 +196,7 @@ impl<'a> Builder<'_, 'a> {
                             _ => Some(Kind::Element),
                         };
                         if let Some(kind) = kind {
-                            // An element out of the flow or in the air is always a box
-                            if s.position == Position::Absolute || s.float != Float::None {
-                                if s.position == Position::Absolute { s.float = Float::None; }
-                                if matches!(s.display, Display::Inline | Display::InlineBlock) { s.display = Display::Block; }
-                            }
-                            // Parts of rows and grids are always boxes
-                            if matches!(parent.display, Display::Flex | Display::Grid) && !path[..path.len() - 1].is_empty() && matches!(s.display, Display::Inline | Display::InlineBlock) { s.display = Display::Block; }
+                            as_box(&mut s, matches!(parent.display, Display::Flex | Display::Grid) && path.len() > 1);
                             let field = matches!(kind, Kind::Field(..));
                             if field { style_field(&mut s, tag, control.as_ref()); }
                             let mut item = new(kind, s, tag.as_str(), id.as_deref(), href);
@@ -236,6 +230,13 @@ impl<'a> Builder<'_, 'a> {
                                     }
                                 }
                                 item.children = self.nodes(children, &path, s, href);
+                                for (tag, last) in [("::before", false), ("::after", true)] {
+                                    let Some((mut own, text)) = self.sheet.own_box(tag, &path, s) else { continue; };
+                                    as_box(&mut own, matches!(s.display, Display::Flex | Display::Grid));
+                                    let mut part = new(Kind::Element, own, tag, None, href);
+                                    if !text.is_empty() { part.children.push(new(Kind::Text(Cow::Owned(text)), own.inherited(), "", None, href)); }
+                                    if last { item.children.push(part); } else { item.children.insert(0, part); }
+                                }
                                 if !matches!(parent.display, Display::Flex | Display::Grid) || path.len() == 1 { item.join_margins(); }
                             }
                             out.push(item);
@@ -247,6 +248,13 @@ impl<'a> Builder<'_, 'a> {
         }
         out
     }
+}
+
+/// Elements out of the flow, in the air or in rows and grids are always boxes.
+fn as_box(s: &mut Style, in_row: bool) {
+    let free = s.position == Position::Absolute || s.float != Float::None;
+    if s.position == Position::Absolute { s.float = Float::None; }
+    if (free || in_row) && matches!(s.display, Display::Inline | Display::InlineBlock) { s.display = Display::Block; }
 }
 
 /// The text on a control. None is for the ones that are not to be seen.
@@ -1441,5 +1449,11 @@ mod tests {
     #[test] fn contents_belong_to_the_element_around() {
         let l = page("<div style='display:flex'><section style='display:contents'><p style='margin:0'>A</p><p style='margin:0'>B</p></section></div>", 300.0);
         assert!(at(&l, "B").x > at(&l, "A").x && at(&l, "A").y == at(&l, "B").y);
+    }
+    #[test] fn own_boxes_have_text_and_end_floating() {
+        let l = page("<style>li::before{content:'> '}.f{float:left;height:50px}.c{background:red}.c::after{content:'';display:table;clear:both}ul{list-style:none}</style><ul><li>One</li></ul><div class=c><p class=f>A</p><p style='margin:0'>B</p></div><p>C</p>", 300.0);
+        assert!(at(&l, ">").x < at(&l, "One").x && at(&l, ">").y == at(&l, "One").y);
+        assert!(l.boxes[0].height >= 50.0, "{:?}", l.boxes[0]);
+        assert!(at(&l, "C").y > at(&l, "B").y + 50.0);
     }
 }
