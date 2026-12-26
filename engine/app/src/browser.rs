@@ -1,6 +1,7 @@
 use crate::{https, read_file, Page, LOAD_TIMEOUT};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
 const MAX_TABS: usize = 8;
@@ -60,7 +61,25 @@ enum Mode { Push, Replace, Keep }
 struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page> }
 /// The page with the number `of` once more, now with all of its pictures
 struct Late { of: u64, page: Page }
-struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant, timed_out: bool }
+struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant }
+
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct WorkerSlot;
+impl WorkerSlot {
+    fn acquire() -> Option<Self> {
+        let mut n = WORKERS.load(Ordering::Acquire);
+        loop {
+            if n >= 2 { return None; }
+            match WORKERS.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self),
+                Err(current) => n = current,
+            }
+        }
+    }
+}
+impl Drop for WorkerSlot {
+    fn drop(&mut self) { WORKERS.fetch_sub(1, Ordering::AcqRel); }
+}
 
 #[derive(Default)]
 pub struct Editor { pub focused: bool, chars: Vec<char>, caret: usize, anchor: usize }
@@ -206,17 +225,19 @@ impl Browser {
             self.notice = "Enter an HTTPS address".into(); return;
         }
         if self.inflight.is_some() { self.notice = "A previous request is still stopping".into(); return; }
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
         let id = self.tab().id;
         let token = self.next_token; self.next_token += 1;
         self.tab_mut().pending = Some(token);
         let mode = if reload { Mode::Replace } else { Mode::Push };
         let address = url.to_string();
         self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
-            deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
+            deadline: Instant::now() + LOAD_TIMEOUT });
         self.form_edit = None; self.form_values.clear();
         self.editor.focused = false; self.notice.clear();
         let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
+            let _slot = slot;
             let result = match body {
                 Some(body) => crate::post_page(&address, &body),
                 None => crate::load_page(&address, crate::PICTURE_WAIT, crate::SCRIPT_PATIENCE),
@@ -235,6 +256,7 @@ impl Browser {
     /// Gives a click to the scripts of the page.
     fn click(&mut self, node: usize) {
         if self.inflight.is_some() { return; }
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
         let page = self.tab().entry().page.clone();
         // A page from the history has to be loaded again before it can do something
         let Some(session) = page.session.lock().ok().and_then(|mut s| s.take()) else { self.reload(); return; };
@@ -242,10 +264,11 @@ impl Browser {
         let (tab, token) = (self.tab().id, self.next_token);
         self.next_token += 1;
         self.tab_mut().pending = Some(token);
-        self.inflight = Some(Inflight { tab, token, address: page.address.clone(), mode: Mode::Keep, deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
+        self.inflight = Some(Inflight { tab, token, address: page.address.clone(), mode: Mode::Keep, deadline: Instant::now() + LOAD_TIMEOUT });
         self.editor.focused = false; self.form_edit = None;
         let sender = self.sender.clone();
         std::thread::spawn(move || {
+            let _slot = slot;
             let (page, mode) = match crate::click_page(&page, session, node, fields) { Some((page, true)) => (Some(page), Mode::Push), Some((page, false)) => (Some(page), Mode::Keep), None => (None, Mode::Keep) };
             let _ = sender.send(ResultMessage { tab, token, mode, page });
         });
@@ -282,11 +305,14 @@ impl Browser {
         }
         if self.inflight.is_none() && self.take_late() { return true; }
         let message = match self.receiver.try_recv() {
-            Ok(message) => { self.inflight = None; message }
+            Ok(message) => {
+                if !self.inflight.as_ref().is_some_and(|job| job.token == message.token && job.tab == message.tab) { return false; }
+                self.inflight = None; message
+            }
             Err(_) => {
-                let Some(job) = self.inflight.as_mut() else { return false; };
-                if job.timed_out || Instant::now() < job.deadline { return false; }
-                job.timed_out = true;
+                let Some(job) = self.inflight.as_ref() else { return false; };
+                if Instant::now() < job.deadline { return false; }
+                let job = self.inflight.take().unwrap();
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
                 tab.pending = None;
                 if matches!(job.mode, Mode::Keep) { return true; }
@@ -473,12 +499,22 @@ mod tests {
         let mut b = Browser::new(Page::home());
         b.tab_mut().pending = Some(42);
         b.inflight = Some(Inflight { tab: 0, token: 42, address: "https://example.org/".into(),
-            mode: Mode::Push, deadline: Instant::now() - std::time::Duration::from_secs(1), timed_out: false });
+            mode: Mode::Push, deadline: Instant::now() - std::time::Duration::from_secs(1) });
         assert!(b.poll());
         assert!(b.tab().pending.is_none());
         assert_eq!(b.tab().entry().page.address, "https://example.org/");
-        assert!(b.inflight.as_ref().unwrap().timed_out);
+        assert!(b.inflight.is_none());
         assert!(!b.poll());
+    }
+    #[test] fn late_result_does_not_cancel_a_new_request() {
+        let mut b = Browser::new(Page::home());
+        b.tab_mut().pending = Some(2);
+        b.inflight = Some(Inflight { tab: 0, token: 2, address: "https://example.org/".into(),
+            mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
+        b.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()) }).unwrap();
+        assert!(!b.poll());
+        assert_eq!(b.inflight.as_ref().unwrap().token, 2);
+        assert_eq!(b.tab().pending, Some(2));
     }
     #[test] fn links_lead_to_their_page() {
         for (link, want) in [("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1&rut=x", "https://example.org/a?b=1"), ("http://example.org/a", "https://example.org/a"),
