@@ -125,6 +125,24 @@ impl<'a> Place<'a> {
     pub fn element(&self) -> &'a Element<'a> { &self.siblings[self.index] }
 }
 
+/// A list of selectors to look for elements.
+pub struct Query(Vec<select::Selector>);
+impl Query {
+    /// None is for a list with a mistake.
+    pub fn parse(text: &str) -> Option<Self> {
+        let list = split(text, Some(','));
+        let all: Vec<_> = list.iter().filter_map(|s| select::Selector::parse(s)).collect();
+        (!list.is_empty() && (!all.is_empty() || list.iter().any(|s| s.contains(':')))).then_some(Self(all))
+    }
+    /// The path leads from the root of the page to the element.
+    pub fn matches(&self, path: &[Place<'_>]) -> bool { self.0.iter().any(|s| s.matches(path)) }
+}
+
+/// The declarations of a style attribute: name, value and whether it is important.
+pub fn style_parts(text: &str) -> Vec<(String, String, bool)> { declarations(text).into_iter().map(|d| (d.name, d.value, d.important)).collect() }
+/// Whether a media query fits the window.
+pub fn media_fits(query: &str, media: Media) -> bool { sheet::applies(query, media) }
+
 /// The rows of `grid-template-areas`, every name as a number.
 pub type Areas = Rc<Vec<Vec<u32>>>;
 

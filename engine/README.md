@@ -1,6 +1,6 @@
 # Marder Browser Engine
 
-An experimental browser with a Rust HTML reader, document layout and software painting. It does not use a system web view or another browser engine. It is not suitable for sensitive browsing. Password storage and JavaScript are unavailable.
+An experimental browser with an engine of its own in Rust: HTML reader, styles, layout and software painting. It does not use a system web view or another browser engine. Scripts run in the finished JavaScript engine Boa, everything they see of the page is written here. It is not suitable for sensitive browsing, and passwords are not stored.
 
 ## Run
 
@@ -28,7 +28,7 @@ The script supplies the Rust distribution's GCC runtime libraries to LLVM-MinGW.
 
 ## Current limits
 
-The reader supports a small subset of HTML. Headings, paragraphs, lists, links and JPEG/PNG images are displayed. Images are limited to the page's HTTPS origin, eight sources and 8 MiB of decoded pixels per page. Missing images show alternative text when supplied. Scripts, forms and cookies are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
+The reader supports a large part of HTML, but is no implementation of the complete standard. Styles, scripts, pictures (JPEG, PNG, WebP, GIF, SVG) and data are only loaded over HTTPS, with limits for their size, number and time. UTF-8 is assumed. Pages are limited in size, tokens and depth.
 
 Tabs are limited to eight and each tab retains up to sixteen history entries. Navigation runs in a background worker, with one network navigation at a time. Failed HTTPS requests show a Marder error page. Use `--snapshot-browser PATH.ppm` to render the browser example with two tabs.
 
@@ -83,3 +83,5 @@ Text and search fields can be edited over the page. Enter saves the field and su
 ## Session cookies
 
 HTTPS responses can set host-only cookies in memory. Cookies are scoped to the exact origin and path and are discarded when the process exits. Domain cookies are rejected. Expires and Max-Age are supported, with Max-Age taking precedence and a 30-day limit. SameSite and persistent storage are not implemented. Cookie values are never written to disk or logs.
+
+Scripts run in a thread of their own while the page loads. They have four seconds, limits for loops and memory, and reach nothing but the page and data from the server of the page. Set `MARDER_LOG=1` to see what they write, and use `--no-scripts` to turn them off.

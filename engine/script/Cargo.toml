@@ -1,0 +1,11 @@
+[package]
+name = "marder-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+marder-html = { path = "../html" }
+marder-css = { path = "../css" }
+url = "2"
+boa_engine = { version = "0.22", default-features = false }

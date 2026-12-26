@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 marder-html = { path = "../html" }
 marder-view = { path = "../view" }
+marder-script = { path = "../script" }
 minifb = { version = "0.28", default-features = false, features = ["x11"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2"

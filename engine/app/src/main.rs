@@ -124,10 +124,46 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
 
 fn load_url(address: &str) -> Result<Page, String> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
-    let (html, address) = fetch_scoped(address, None, marder_html::MAX_BYTES, deadline)?;
-    let page = Page::new_until(&html, address, false, deadline)?;
-    remaining(deadline)?;
-    Ok(page)
+    let mut address = address.to_owned();
+    for hop in 0..4 {
+        let (mut html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
+        address = at;
+        if let Some(done) = https(&address).ok().and_then(|url| run_scripts(&html, &url, deadline)) {
+            // Some pages only send the visitor on
+            if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
+            if !done.html.is_empty() { html = done.html; address = done.address.into(); }
+        }
+        let page = Page::new_until(&html, address, false, deadline)?;
+        remaining(deadline)?;
+        return Ok(page);
+    }
+    Err("Too many redirects".into())
+}
+
+/// Whether pages may run scripts. `--no-scripts` turns them off.
+static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// How long the scripts of a page may take
+const SCRIPT_TIME: Duration = Duration::from_secs(4);
+
+/// Scripts only get other scripts and data from the server of their own page.
+fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<marder_script::Outcome> {
+    if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    let time = SCRIPT_TIME.min(remaining(deadline).ok()?);
+    let end = Instant::now() + time;
+    let (one, two) = (address.clone(), address.clone());
+    let loader = marder_script::Loader {
+        scripts: std::sync::Arc::new(move |all| parallel(all, |u| fetch_part(u.as_str(), &one, 4 * 1024 * 1024, end).map(|b| String::from_utf8_lossy(&b).into_owned()))),
+        data: std::sync::Arc::new(move |u| {
+            if u.origin() != two.origin() { return None; }
+            let text = String::from_utf8_lossy(&fetch_part(u.as_str(), &two, 4 * 1024 * 1024, end)?).into_owned();
+            let kind = if text.trim_start().starts_with(['{', '[']) { "application/json" } else { "text/html" };
+            Some((200, kind.into(), text))
+        }),
+    };
+    let agent = if cfg!(windows) { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarderBrowser/0.1" } else { "Mozilla/5.0 (X11; Linux x86_64) MarderBrowser/0.1" };
+    let done = marder_script::run(html, address, agent, Media { width: 1280.0, height: 800.0, dark: false }, loader, time);
+    if let (Some(done), true) = (&done, env::var_os("MARDER_LOG").is_some()) { for line in &done.log { eprintln!("{line}"); } }
+    done
 }
 
 // DNS resolution may outlive socket timeouts. The caller never waits for the worker after the deadline.
@@ -574,7 +610,8 @@ fn snapshot(page: Page, path: &str, tabs: bool) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    args.retain(|a| { let off = a == "--no-scripts"; if off { SCRIPTS.store(false, std::sync::atomic::Ordering::Relaxed); } !off });
     if let [flag, url] = args.as_slice() {
         if flag == "--check-url" || flag == "--check-file" {
             let page = if flag == "--check-url" {
@@ -829,7 +866,7 @@ mod tests {
     #[test] fn parts_keep_their_order() {
         let items: Vec<u64> = (0..50).collect();
         assert_eq!(parallel(&items, |n| { std::thread::sleep(Duration::from_millis(50 - n)); n * 2 }), items.iter().map(|n| n * 2).collect::<Vec<_>>());
-        assert_eq!(parallel(&[] as &[u8], |n| *n), []);
+        assert!(parallel(&[] as &[u8], |n| *n).is_empty());
         assert_eq!((decode("a%20b%C3%BC%"), decode("%zz%4")), ("a bü%".into(), "%zz%4".into()));
     }
     #[test] fn sheets_name_other_sheets_and_pictures() {

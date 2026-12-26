@@ -321,7 +321,32 @@ fn only_chosen(children: Vec<Node>, chosen: Option<usize>) -> Vec<Node> {
     if i < all.len() { all.swap_remove(i) } else { Vec::new() }
 }
 
-pub fn parse(input: &str) -> Result<Document, Error> {
+pub fn parse(input: &str) -> Result<Document, Error> { read(input, false) }
+
+/// Reads a page for scripts. Every attribute stays in `attrs` and nothing is left out,
+/// what is no HTML, for example a script or a style, is one text in its element.
+pub fn parse_whole(input: &str) -> Result<Document, Error> { read(input, true) }
+
+/// Elements whose content is not read as HTML.
+pub fn is_opaque(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "svg" | "iframe" | "template" | "noembed" | "noframes" | "canvas" | "audio" | "video" | "math")
+}
+/// Elements that have no content.
+pub fn is_void(tag: &str) -> bool {
+    matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+}
+
+fn all_attributes(attrs: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    each_attribute(attrs, |name, value| {
+        let name = name.to_ascii_lowercase();
+        if !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value))); }
+        out.len() >= 256
+    });
+    out
+}
+
+fn read(input: &str, whole: bool) -> Result<Document, Error> {
     if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
     let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, control: None, attrs: vec![], children: vec![] }];
     let mut styles = Vec::new();
@@ -378,7 +403,7 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             if matches!(tag.as_str(), "body" | "html") { continue; }
             if let Some(i) = stack.iter().rposition(|f| f.tag == tag || (tag.len() == 2 && heading(&tag) && heading(&f.tag))).filter(|&i| i >= limit) {
                 while stack.len() > i { close(&mut stack); }
-                if tag == "select" { finish_list(&mut stack, options.1); }
+                if tag == "select" && !whole { finish_list(&mut stack, options.1); }
             }
             continue;
         }
@@ -413,7 +438,19 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             _ => {}
         }
         // What the page cannot show without scripts and other formats
-        if matches!(tag.as_str(), "script" | "style" | "svg" | "iframe" | "template" | "noembed" | "noframes" | "canvas" | "audio" | "video" | "math") && !raw.ends_with('/') {
+        if whole && is_opaque(&tag) {
+            let end = if raw.ends_with('/') { Some(0) } else { find_end(rest, &tag) };
+            let text = &rest[..end.unwrap_or(if matches!(tag.as_str(), "script" | "style") { rest.len() } else { 0 })];
+            stack.last_mut().unwrap().children.push(Node::Element { tag: tag.clone(), href: None, id: None, class: None, style: None, image: None, control: None,
+                attrs: all_attributes(attrs), children: if text.is_empty() { vec![] } else { vec![Node::Text(text.to_owned())] } });
+            if !raw.ends_with('/') { match end {
+                Some(i) => rest = rest[i..].find('>').map_or("", |n| &rest[i + n + 1..]),
+                None if matches!(tag.as_str(), "script" | "style") => rest = "",
+                None => {}
+            } }
+            continue;
+        }
+        if is_opaque(&tag) && !raw.ends_with('/') {
             // Without an end there is none for the next one either
             let end = if endless.contains(&tag) { None } else { find_end(rest, &tag) };
             if end.is_none() && !endless.contains(&tag) { endless.push(tag.clone()); }
@@ -481,18 +518,18 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             let end = find_end(rest, &tag);
             let text = entities(&rest[..end.unwrap_or(rest.len())]);
             rest = end.and_then(|i| rest[i..].find('>').map(|n| &rest[i + n + 1..])).unwrap_or("");
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: others(attrs), children: vec![Node::Text(text)] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: if whole { all_attributes(attrs) } else { others(attrs) }, children: vec![Node::Text(text)] });
             continue;
         }
         if tag == "source" && around.is_none() && stack.last().is_some_and(|f| f.tag == "picture")
             && attribute(attrs, "type").is_none_or(|t| matches!(t.trim(), "image/webp" | "image/jpeg" | "image/png" | "image/gif" | "image/svg+xml")) {
             around = picture(attrs).filter(|v| !v.starts_with("data:")).map(|v| (stack.len(), v));
         }
-        let mut attrs_kept = others(attrs);
+        let mut attrs_kept = if whole { all_attributes(attrs) } else { others(attrs) };
         attrs_kept.retain(|(n, _)| n != "marder-details" && n != "marder-field");
-        if let ("button", Some(c)) = (tag.as_str(), &control) { if c.kind == "submit" { attrs_kept.push(("marder-field".into(), format!("marder:field/{}", c.id))); } }
-        if tag == "details" { attrs_kept.push(("marder-details".into(), format!("marder:details/{count}"))); }
-        let void = matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
+        if let ("button", Some(c), false) = (tag.as_str(), &control, whole) { if c.kind == "submit" { attrs_kept.push(("marder-field".into(), format!("marder:field/{}", c.id))); } }
+        if tag == "details" && !whole { attrs_kept.push(("marder-details".into(), format!("marder:details/{count}"))); }
+        let void = is_void(&tag);
         // At the deepest level the content continues in the element around it
         if void || stack.len() >= MAX_DEPTH {
             stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: attrs_kept, children: vec![] });
@@ -622,5 +659,13 @@ mod tests {
     #[test] fn templates_end_with_the_outer_one() {
         let d = parse("a<template><template><i>x</i></template><b>y</b></template>c<template>").unwrap();
         assert_eq!(d.children.iter().map(|n| match n { Node::Text(t) => t.as_str(), _ => "?" }).collect::<String>(), "ac");
+    }
+    #[test] fn whole_pages_keep_everything() {
+        let d = parse_whole("<p id=a href='x' onclick='go()'>T</p><script src=a.js>if (a < b) {}</script><svg><path d='M0'/></svg><select><option>1<option selected>2</select>").unwrap();
+        let Node::Element { attrs, .. } = &d.children[0] else { panic!() };
+        assert_eq!(attrs.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["id", "href", "onclick"]);
+        assert!(matches!(&d.children[1], Node::Element { children, .. } if children[..] == [Node::Text("if (a < b) {}".into())]));
+        assert!(matches!(&d.children[2], Node::Element { children, .. } if children[..] == [Node::Text("<path d='M0'/>".into())]));
+        assert!(matches!(&d.children[3], Node::Element { children, .. } if children.len() == 2));
     }
 }
