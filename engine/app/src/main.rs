@@ -21,6 +21,8 @@ const MAX_SHEETS: usize = 64;
 const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Larger pictures are made smaller when they are loaded
+const LARGE: u32 = 1920;
 /// The width of the bar for scrolling
 const BAR: i32 = 12;
 const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><p>Gib oben eine HTTPS-Adresse ein.</p>";
@@ -310,6 +312,7 @@ fn inside(data: &str) -> Option<Vec<u8>> {
 fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i32) {
     let Some(picture) = page.images.get(&image.src) else { return; };
     let (width, height) = ((image.width.round() as i32).max(1), (image.height.round() as i32).max(1));
+    let seen = 255 - image.veil as u32;
     for dy in 0.max(c.clip_top - y)..height.min(c.clip_bottom - y) {
         for dx in 0.max(c.clip_left - x)..width.min(c.clip_right - x) {
             // The middle of the pixels that become one, so that small images stay readable
@@ -323,8 +326,8 @@ fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i3
                 sum[3] += p[3] as u32; count += 1;
             }}
             if count == 0 || sum[3] == 0 { continue; }
-            if let Some(color) = image.tint { c.pixel(x + dx, y + dy, color, (sum[3] / count) as u8); continue; }
-            c.pixel(x + dx, y + dy, (sum[0] / sum[3]) << 16 | (sum[1] / sum[3]) << 8 | sum[2] / sum[3], (sum[3] / count) as u8);
+            if let Some(color) = image.tint { c.pixel(x + dx, y + dy, color, (sum[3] / count * seen / 255) as u8); continue; }
+            c.pixel(x + dx, y + dy, (sum[0] / sum[3]) << 16 | (sum[1] / sum[3]) << 8 | sum[2] / sum[3], (sum[3] / count * seen / 255) as u8);
         }
     }
 }
@@ -355,10 +358,17 @@ impl Picture {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(8192);
         limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
+        limits.max_alloc = Some(3 * MAX_IMAGE_BYTES as u64);
         reader.limits(limits);
-        let image = reader.decode().ok()?.to_rgba8();
-        Some(Self { width: image.width(), height: image.height(), size: image.dimensions(), rgba: image.into_raw() })
+        // They need much memory for a moment, so only one of them at a time
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let (w, h) = ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+        let large = w.max(h) > LARGE;
+        let _turn = large.then(|| ONE.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut image = reader.decode().ok()?;
+        if large { image = image.thumbnail(LARGE, LARGE); }
+        let image = image.to_rgba8();
+        Some(Self { width: image.width(), height: image.height(), size: (w, h), rgba: image.into_raw() })
     }
 }
 
@@ -662,7 +672,8 @@ impl Scene {
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let (bar_top, bar_length) = self.bar();
         let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
-        c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
+        c.round_rect(0, CHROME, w, h - CHROME, 0, 0xffffff, 255);
+        if let Some(color) = self.layout.background { c.round_rect(0, CHROME, w, h - CHROME, 0, color, 255); }
         self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
         if self.find_page == page.id {
             if let Some((a, b)) = self.selection {

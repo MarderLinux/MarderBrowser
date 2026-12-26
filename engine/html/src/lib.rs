@@ -467,7 +467,7 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
                 if i <= 65_536 {
                     let space = if raw.contains("xmlns=") { "" } else { " xmlns=\"http://www.w3.org/2000/svg\"" };
                     let size = |name| attribute(attrs, name).and_then(|v: String| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n as u32);
-                    let image = ImageInfo { src: format!("data:image/svg+xml,<svg{space}{attrs}>{}</svg>", &rest[..i]), alt: String::new(), width: size("width"), height: size("height") };
+                    let image = ImageInfo { src: drawing(&format!("data:image/svg+xml,<svg{space}{attrs}>{}</svg>", &rest[..i])), alt: String::new(), width: size("width"), height: size("height") };
                     stack.last_mut().unwrap().children.push(Node::Element { tag: tag.clone(), href: None, id: attribute(attrs, "id"), class: attribute(attrs, "class"),
                         style: attribute(attrs, "style"), image: Some(image), control: None, attrs: others(attrs), children: vec![] });
                 }
@@ -555,8 +555,24 @@ fn finish_list(stack: &mut [Frame], chosen: Option<usize>) {
     }
 }
 
+/// Names in drawings have large letters that a page may leave out.
+fn drawing(text: &str) -> String {
+    const NAMES: [&str; 22] = ["viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "spreadMethod", "patternUnits", "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits",
+        "markerWidth", "markerHeight", "markerUnits", "refX", "refY", "stdDeviation", "linearGradient", "radialGradient", "clipPath", "textPath", "startOffset"];
+    let mut out = text.to_owned();
+    for name in NAMES {
+        let small = name.to_ascii_lowercase();
+        if !out.contains(&small) { continue; }
+        for (before, after) in [(" ", "="), ("<", " "), ("</", ">"), ("<", ">")] { out = out.replace(&format!("{before}{small}{after}"), &format!("{before}{name}{after}")); }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test] fn drawings_get_their_names_back() {
+        assert_eq!(super::drawing("<svg viewbox='0 0 1 1'><lineargradient id=a></lineargradient><path clip-path='x'/></svg>"), "<svg viewBox='0 0 1 1'><linearGradient id=a></linearGradient><path clip-path='x'/></svg>");
+    }
     use super::*;
     #[test] fn get_forms_encode_edits_and_selected_submit() {
         let d = parse("<form><input name='q' value='old'><input type='hidden' name='lang' value='de'><button name='go' value='yes'>Go</button><button name='other' value='no'>Other</button></form>").unwrap();

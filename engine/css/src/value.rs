@@ -209,15 +209,6 @@ pub(crate) fn color(value: &str, current: u32) -> Option<(u32, f32)> {
     NAMES.binary_search_by_key(&v.as_str(), |(n, _)| n).ok().map(|i| (NAMES[i].1, 1.0))
 }
 
-/// Puts a color with transparency on the color below it.
-pub(crate) fn over(color: u32, alpha: f32, below: u32) -> u32 {
-    let mix = |shift: u32| {
-        let (a, b) = ((color >> shift & 255) as f32, (below >> shift & 255) as f32);
-        ((a * alpha + b * (1.0 - alpha)).round() as u32) << shift
-    };
-    mix(16) | mix(8) | mix(0)
-}
-
 const NAMES: [(&str, u32); 148] = [
     ("aliceblue", 0xf0f8ff), ("antiquewhite", 0xfaebd7), ("aqua", 0x00ffff), ("aquamarine", 0x7fffd4), ("azure", 0xf0ffff),
     ("beige", 0xf5f5dc), ("bisque", 0xffe4c4), ("black", 0x000000), ("blanchedalmond", 0xffebcd), ("blue", 0x0000ff),
@@ -273,7 +264,6 @@ mod tests {
         assert_eq!(color("rgba(0,0,0,.5)", 0), Some((0, 0.5)));
         assert_eq!(color("transparent", 0), Some((0, 0.0)));
         for text in ["#ab", "#zzzzzz", "rgb(1,2)", "rgb(a,b,c)", "nocolor", "#ä1"] { assert_eq!(color(text, 0), None, "{text}"); }
-        assert_eq!(over(0x000000, 0.5, 0xffffff), 0x808080);
     }
     #[test] fn splitting() {
         assert_eq!(split("1px solid rgb(1, 2, 3)", None), ["1px", "solid", "rgb(1, 2, 3)"]);
