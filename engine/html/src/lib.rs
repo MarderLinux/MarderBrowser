@@ -678,7 +678,7 @@ mod tests {
             ("<table><tr><td><table><tr><td>a</table>b<td>c</table>", "table(tr(td(table(tr(td(a)))b)td(c)))"),
             ("<div><table><tr><td>a</div>b</table>c</div>d", "div(table(tr(td(ab)))c)d"), ("<h1>a</h2>b", "h1(a)b"), ("<a href=x>a<a href=y>b", "a(a)a(b)"),
             ("<html><head><title>a<b></title><body>b</body></html>c", "html(head(title(a<b>))body(bc))"), ("a</br>b</p>c", "abr()bc"),
-            ("<select><option>a<option selected>b<option>c</select>d", "select(b)d"), ("<select><optgroup><option>a</select>", "select(a)"),
+            ("<select><option>a<option selected>b<option>c</select>d", "select(option(b))d"), ("<select><optgroup><option>a</select>", "select(a)"),
         ] { assert_eq!(short(html), want, "{html}"); }
     }
     #[test] fn text_and_hidden_parts() {

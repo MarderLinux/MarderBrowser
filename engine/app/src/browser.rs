@@ -528,7 +528,7 @@ mod tests {
             "https://example.org/".into(), false).unwrap();
         let submit = page.doc.forms()[0].fields[1].id;
         let mut b = Browser::new(page); b.form_control(submit);
-        assert!(b.inflight.is_none()); assert!(b.notice.contains("POST"));
+        assert!(b.inflight.is_none()); assert!(b.notice.contains("Passwort"));
     }
     #[test] fn posts_keep_fields_out_of_addresses_and_reject_other_origins() {
         let (url, body) = form_target("https://example.org/a", "/submit", "post", "q=a+b".into()).unwrap();
