@@ -1046,7 +1046,7 @@ mod tests {
         let names: Vec<char> = ('a'..='n').collect();
         let mut chain: String = names.windows(2).map(|n| format!("--{}:{};", n[0], format!("var(--{})", n[1]).repeat(10))).collect();
         chain.push_str("--n:;color:var(--a)");
-        parse(&[format!("a{{{nested}top:0{}", "}".repeat(7)), format!("p{{{chain}}}")]);
+        Stylesheet::parse(&[format!("a{{{nested}top:0{}", "}".repeat(7)), format!("p{{{chain}}}")]);
         let variables = Scope { own: names.windows(2).map(|n| (format!("--{}", n[0]), format!("var(--{})", n[1]).repeat(10))).chain([("--n".to_owned(), String::new())]).collect(), above: None };
         assert_eq!(substitute("var(--a)", &variables), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
