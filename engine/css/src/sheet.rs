@@ -2,8 +2,8 @@
 use crate::{select::Selector, value::{pixels, split, Media, Units}};
 use std::rc::Rc;
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_RULES: usize = 60_000;
+const MAX_BYTES: usize = 12 * 1024 * 1024;
+const MAX_RULES: usize = 150_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Declaration { pub name: String, pub value: String, pub important: bool }

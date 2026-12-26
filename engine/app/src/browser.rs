@@ -140,6 +140,16 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn shield(&self) -> Option<(bool, usize)> {
+        let url = https(&self.tab().entry().page.address).ok()?;
+        Some(crate::blocked::status(&url))
+    }
+    pub fn toggle_shield(&mut self) {
+        if self.inflight.is_some() { self.notice = "Bitte warten, bis die Seite geladen ist".into(); return; }
+        let Ok(url) = https(&self.tab().entry().page.address) else { return; };
+        crate::blocked::toggle(&url);
+        self.reload();
+    }
     pub fn request_download(&mut self, href: &str) {
         if self.download.is_some() { self.notice = "A download is already running".into(); return; }
         let target = Url::parse(&self.tab().entry().page.address).ok().and_then(|u| u.join(href).ok());

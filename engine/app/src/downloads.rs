@@ -22,7 +22,7 @@ pub fn save(address: &str, name: &str) -> Result<String, String> {
     let url = crate::https(address)?;
     if filename(&url) != name { return Err("Invalid file name".into()); }
     let folder = folder().filter(|p| p.is_dir()).ok_or("Downloads folder is unavailable")?;
-    let (bytes, _, _) = crate::fetch_for(url.as_str(), None, None, 64 * 1024 * 1024, std::time::Instant::now() + crate::LOAD_TIMEOUT)?;
+    let (bytes, _, _) = crate::fetch_for(url.as_str(), None, None, false, 64 * 1024 * 1024, std::time::Instant::now() + crate::LOAD_TIMEOUT)?;
     let path = folder.join(name);
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)
         .map_err(|_| "Could not create file. It may already exist.")?;

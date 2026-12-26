@@ -6,6 +6,7 @@ use minifb::{CursorStyle, InputCallback, Key, KeyRepeat, MouseButton, MouseMode,
 use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write}, path::Path, rc::Rc, time::{Duration, Instant}};
 use url::Url;
 
+mod blocked;
 mod browser;
 mod bookmarks;
 mod downloads;
@@ -20,7 +21,7 @@ const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
 const PICTURE_WAIT: Duration = Duration::from_millis(700);
 type Pictures = HashMap<String, std::sync::Arc<Picture>>;
 const MAX_SHEETS: usize = 64;
-const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHEET_BYTES: usize = 6 * 1024 * 1024;
 const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Larger pictures are made smaller when they are loaded
@@ -75,7 +76,7 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(String, String), String> {
-    let (bytes, address, charset) = fetch_for(input, origin, None, limit, deadline)?;
+    let (bytes, address, charset) = fetch_for(input, origin, None, false, limit, deadline)?;
     Ok((document_text(&bytes, charset.as_deref()), address))
 }
 
@@ -108,7 +109,16 @@ fn document_text(bytes: &[u8], header: Option<&str>) -> String {
 
 /// Loads a part of a page. Other servers get no cookies and cannot set any.
 fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _, _)| bytes)
+    fetch_for(input, None, Some(page), false, limit, deadline).ok().map(|(bytes, _, _)| bytes)
+}
+
+fn fetch_data(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
+    fetch_for(input, None, Some(page), true, limit, deadline).ok().map(|(bytes, _, _)| bytes)
+}
+
+fn agrees(header: Option<&str>, page: &Url) -> bool {
+    header.map(str::trim).is_some_and(|h| h == "*" || h == page.origin().ascii_serialization())
 }
 
 /// Styles, scripts and pictures of the last minutes. Every server has its own, so no page
@@ -118,7 +128,8 @@ static PARTS: std::sync::Mutex<Parts> = std::sync::Mutex::new(Parts::new());
 const PARTS_AGE: Duration = Duration::from_secs(600);
 const PARTS_BYTES: usize = 64 * 1024 * 1024;
 fn fetch_kept(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    let key = format!("{} {input}", page.origin().ascii_serialization());
+    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
+    let key = format!("{} {} {input}", page, blocked::status(page).0);
     if let Ok(parts) = PARTS.lock() {
         if let Some((_, _, bytes)) = parts.iter().find(|(k, at, b)| *k == key && at.elapsed() < PARTS_AGE && b.len() <= limit) { return Some(bytes.to_vec()); }
     }
@@ -150,10 +161,11 @@ fn http_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build())
 }
 
-fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String, Option<String>), String> {
+fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String, Option<String>), String> {
     let jar = cookie_jar();
     let mut url = https(input)?;
     for _ in 0..6 {
+        if page.is_some_and(|p| blocked::denies(&url, p)) { return Err("Resource blocked".into()); }
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
         let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let own = page.is_none_or(|p| p.origin() == url.origin());
@@ -162,6 +174,7 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = agent.get(url.as_str()).timeout(timeout);
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
+        if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
         let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
         if let (true, Ok(mut jar)) = (own, jar.lock()) {
             for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
@@ -172,6 +185,7 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
             url = https(url.join(location).map_err(|_| "Invalid redirect")?.as_str())?;
             continue;
         }
+        if page.is_some_and(|p| data && !own && !agrees(response.header("Access-Control-Allow-Origin"), p)) { return Err("The server does not agree".into()); }
         let charset = response.header("Content-Type").map(str::to_owned);
         let mut bytes = Vec::new();
         response.into_reader().take((limit + 1) as u64)
@@ -219,6 +233,7 @@ fn post_page(address: &str, body: &str) -> Result<Done, String> {
     remaining(deadline)?;
     if bytes.len() > marder_html::MAX_BYTES { return Err("Response is too large".into()); }
     let html = document_text(&bytes, charset.as_deref());
+    blocked::start(&url);
     finish(html, url.into(), None, PICTURE_WAIT, None)
 }
 
@@ -228,15 +243,16 @@ type Done = (Page, Option<Later>);
 
 /// The page as soon as it can be shown. `wait` is for its pictures, `patience` for its scripts.
 fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
-    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let deadline = Instant::now() + LOAD_TIMEOUT + patience;
     let mut address = address.to_owned();
     for hop in 0..4 {
         let (html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
         address = at;
+        if let Ok(url) = https(&address) { blocked::start(&url); }
         let Ok(url) = https(&address) else { return finish(html, address, None, wait, None); };
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
-        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url, deadline)); });
+        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url)); });
         // The page as it came, while its scripts are at work
         let start = Instant::now();
         let first = finish(html.clone(), address.clone(), None, wait, None)?;
@@ -249,7 +265,7 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
             }
             Ok(None) => return Ok(first),
             Err(_) => {
-                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(LOAD_TIMEOUT).ok().flatten() {
+                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(SCRIPT_TIME * 2).ok().flatten() {
                     Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_page(done.go?.as_str(), wait, patience).ok(),
                     Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
                     _ => late_pictures(&html, address, had),
@@ -295,22 +311,21 @@ fn show_log(done: &marder_script::Outcome) {
 /// Whether pages may run scripts. `--no-scripts` turns them off.
 static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// How long the scripts of a page may take
-const SCRIPT_TIME: Duration = Duration::from_secs(6);
+const SCRIPT_TIME: Duration = Duration::from_secs(12);
 /// How long the window waits for them before it shows the page without
 const SCRIPT_PATIENCE: Duration = Duration::from_millis(900);
 
-/// Scripts only get other scripts and data from the server of their own page.
-fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<(marder_script::Outcome, marder_script::Session)> {
+/// Scripts get data from the server of their page, and from others that agree to it.
+fn run_scripts(html: &str, address: &Url) -> Option<(marder_script::Outcome, marder_script::Session)> {
     if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-    let time = SCRIPT_TIME.min(remaining(deadline).ok()?);
+    let time = SCRIPT_TIME;
     marder_script::LOUD.store(env::var_os("MARDER_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
     let end = || Instant::now() + SCRIPT_TIME;
     let (one, two) = (address.clone(), address.clone());
     let loader = marder_script::Loader {
         scripts: std::sync::Arc::new(move |all| parallel(all, |u| fetch_kept(u.as_str(), &one, 4 * 1024 * 1024, end()).map(|b| String::from_utf8_lossy(&b).into_owned()))),
         data: std::sync::Arc::new(move |u| {
-            if u.origin() != two.origin() { return None; }
-            let text = String::from_utf8_lossy(&fetch_part(u.as_str(), &two, 4 * 1024 * 1024, end())?).into_owned();
+            let text = String::from_utf8_lossy(&fetch_data(u.as_str(), &two, 4 * 1024 * 1024, end())?).into_owned();
             let kind = if text.trim_start().starts_with(['{', '[']) { "application/json" } else { "text/html" };
             Some((200, kind.into(), text))
         }),
@@ -329,7 +344,7 @@ fn bounded<T: Send + 'static>(timeout: Duration, work: impl FnOnce() -> Result<T
 }
 
 fn bounded_load(address: String) -> Result<Page, String> {
-    bounded(LOAD_TIMEOUT, move || load_url(&address))
+    bounded(LOAD_TIMEOUT * 2, move || load_url(&address))
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
@@ -911,6 +926,11 @@ fn run() -> Result<(), String> {
         [flag, file, path] if flag == "--snapshot-file" => {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             return snapshot(page, path, false);
+        }        [flag, file, path, width] if flag == "--snapshot-file" => {
+            let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
+            let mut scene = Scene::new(width.parse::<usize>().unwrap_or(1000).clamp(200, 4000), 900);
+            scene.draw(&mut Browser::new(page), &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
         [flag, url, path] if flag == "--snapshot-url" => { return snapshot(bounded_load(url.clone())?, path, false); }
         [flag, url, path, width] if flag == "--snapshot-url" => {
@@ -995,6 +1015,7 @@ fn run() -> Result<(), String> {
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
     let mut dirty = true;
+    let mut shield = browser.shield();
     let started = Instant::now();
     let mut last_minute = Local::now().timestamp() / 60;
     let mut last_hour = Local::now().hour();
@@ -1015,6 +1036,8 @@ fn run() -> Result<(), String> {
         }
         let changed = browser.poll();
         dirty |= changed;
+        let current_shield = browser.shield();
+        if current_shield != shield { shield = current_shield; dirty = true; }
         let pressed_key = |key| window.is_key_pressed(key, KeyRepeat::No);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
@@ -1219,6 +1242,11 @@ mod tests {
         assert_eq!(scene.zoom, 0.75);
     }
     use super::*;
+    #[test] fn other_servers_have_to_agree() {
+        let page = Url::parse("https://example.org/a").unwrap();
+        assert!(agrees(Some("*"), &page) && agrees(Some("https://example.org"), &page));
+        assert!(!agrees(None, &page) && !agrees(Some("https://example.org.evil.test"), &page) && !agrees(Some("null"), &page));
+    }
     #[test] fn page_search_cycles_and_selection_copies() {
         let page = Page::new("<p>Red marder</p><p>Blue marder</p>", "https://example.org/".into(), false).unwrap();
         let mut browser = Browser::new(page);

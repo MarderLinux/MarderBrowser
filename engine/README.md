@@ -86,6 +86,8 @@ Use Ctrl+mouse wheel or Ctrl+plus/minus to zoom web pages. Ctrl+0 restores 100%.
 
 Right-click a link to request a download. Confirm with Enter or cancel with Escape. Files are saved to Downloads without overwriting existing files or opening them. Downloads are limited to 64 MiB.
 
+The shield beside the address field counts distinct blocked advertising and tracking hosts for the current page. Click it to switch protection for that page and reload. The setting lasts for the browser session. The list covers known hosts and cannot block every tracker.
+
 Ctrl+D adds or removes the current HTTPS address from bookmarks. Saved links appear on the home page. Bookmarks are stored in the user's application data directory. HTML documents support UTF-8, UTF-16 with a byte order mark and Windows-1252, including common Latin-1 labels.
 
 ## Session cookies

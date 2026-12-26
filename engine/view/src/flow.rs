@@ -318,6 +318,12 @@ impl Floats {
     fn bottom(&self) -> f32 { self.left.iter().chain(&self.right).map(|f| f.1).fold(0.0, f32::max) }
 }
 
+/// The color for a drawing that is made for the color of the letters around it.
+fn tint(src: &str, s: &Style) -> Option<u32> {
+    let inside = src.strip_prefix("data:image/svg+xml,").filter(|d| d.starts_with("<svg") && !d.contains('#') && !d.contains("rgb"))?;
+    s.fill.or_else(|| (inside.contains("currentColor") || inside.contains("currentcolor")).then_some(s.color)).map(|c| c & 0xffffff)
+}
+
 #[derive(Clone, Copy)]
 struct Holder { x: f32, y: f32, width: f32 }
 /// The offsets of an element in points: top, right, bottom, left.
@@ -510,11 +516,11 @@ impl Flow<'_> {
                 if let Some(id) = item.id { add(Bit::Anchor(id)); }
                 let frame = item.frame();
                 let own = if s.background.is_some() || s.shade > 0 || frame != [0.0; 4] { decorations.push(*s); decorations.len() } else { decoration };
-                if s.margin.left > 0.0 { add(Bit::Room(s.margin.left)); }
+                if s.margin.left != 0.0 { add(Bit::Room(s.margin.left)); }
                 if frame[3] > 0.0 { out.push(Piece { bit: Bit::Room(frame[3]), decoration: own }); }
                 for c in &item.children { self.collect(c, own, decorations, out, room); }
                 if frame[1] > 0.0 { out.push(Piece { bit: Bit::Room(frame[1]), decoration: own }); }
-                if s.margin.right > 0.0 { out.push(Piece { bit: Bit::Room(s.margin.right), decoration }); }
+                if s.margin.right != 0.0 { out.push(Piece { bit: Bit::Room(s.margin.right), decoration }); }
             }
             Kind::Element => {
                 let (least, most) = self.sizes(item);
@@ -719,7 +725,7 @@ impl Flow<'_> {
                     self.result.clips.push(Clip { x: 0.0, y: s.margin.top, width, height, around: self.clip, radius: s.radius });
                     clip = self.result.clips.len() as u32;
                 }
-                self.result.images.push(ImageRun { src: info.src.clone(), x: place.0, y: place.1, width: place.2, height: place.3, href: item.href.map(str::to_owned), layer: self.layer, clip, tint: None, veil: s.veil });
+                self.result.images.push(ImageRun { src: info.src.clone(), x: place.0, y: place.1, width: place.2, height: place.3, href: item.href.map(str::to_owned), layer: self.layer, clip, tint: tint(&info.src, s), veil: s.veil });
                 let all = height + s.margin.top + s.margin.bottom;
                 (all, all)
             }
@@ -878,6 +884,10 @@ impl Flow<'_> {
                 None if left.is_some() && right.is_some() => room,
                 None => most.min(room.max(least)),
             };
+            let around = s.margin.left + s.margin.right;
+            let limit = |w: Width| match w { Width::Pixels(n) => n + if s.border_box { 0.0 } else { sides }, Width::Percent(n) => holder.width * n / 100.0 } + around;
+            let width = s.max_width.map_or(width, |w| width.min(limit(w)));
+            let width = s.min_width.map_or(width, |w| width.max(limit(w)));
             let at = match (left, right) { (Some(l), _) => holder.x + l, (None, Some(r)) => holder.x + holder.width - r - width, _ => x };
             let start = self.mark();
             let mut inside = Vec::new();
@@ -916,14 +926,16 @@ impl Flow<'_> {
             if item.style.float != Float::None { self.float(item, 0.0, x, y, width, floats, waiting); continue; }
             if item.style.clear { y = y.max(floats.bottom()); margin = 0.0; }
             // Margins between blocks are not added but the larger one counts
-            let at = y - margin.min(item.style.margin.top);
+            let next = item.style.margin.top;
+            let both = if margin >= 0.0 && next >= 0.0 { margin.max(next) } else if margin < 0.0 && next < 0.0 { margin.min(next) } else { margin + next };
+            let at = y - margin - next + both;
             // Tables, columns and boxes with a background stand beside floating boxes
             let narrow = matches!(item.style.display, Display::Table | Display::Flex | Display::Grid);
             let (left, right) = if narrow { floats.room(at + item.style.margin.top, 1.0, x, x + width) } else { (x, x + width) };
             let (at, left, right) = if narrow && right - left < (self.sizes(item).0).min(width) { let at = at.max(floats.bottom()); (at, x, x + width) } else { (at, left, right) };
             let height = self.block(item, left, at, right - left, false, floats, waiting);
             let space = item.style.margin.top + item.style.margin.bottom;
-            if height > space || item.style.height.is_some() { y = at + height; margin = item.style.margin.bottom; content = true; } else { y = y.max(at + space); margin = margin.max(space); }
+            if height > space || item.style.height.is_some() { y = at + height; margin = item.style.margin.bottom; content = true; } else if space < 0.0 { y = at + space; margin = 0.0; } else { y = y.max(at + space); margin = margin.max(space); }
         }
         // A box with nothing but floating parts holds them
         if !content { y = floats.left[own.0..].iter().chain(&floats.right[own.1..]).map(|f| f.1).fold(y, f32::max); }
@@ -943,9 +955,14 @@ impl Flow<'_> {
             let start = self.mark();
             for (i, c) in items.iter().enumerate() {
                 if i > 0 { y += row_gap; }
-                let (left, wide, exact) = if s.align == Align::Start || c.style.width.is_some() || c.style.auto_margins != [false; 2] { (x, width, false) } else {
+                let align = c.style.own_align.unwrap_or(s.align);
+                let (left, wide, exact) = if align == Align::Start || c.style.auto_margins != [false; 2] { (x, width, false) } else if let Some(w) = c.style.width {
+                    let sides = c.style.margin.left + c.style.margin.right + if c.style.border_box { 0.0 } else { let f = c.frame(); f[1] + f[3] };
+                    let w = match w { Width::Pixels(n) => n + sides, Width::Percent(n) => width * n / 100.0 };
+                    (x + ((width - w) / if align == Align::Center { 2.0 } else { 1.0 }).max(0.0), width, false)
+                } else {
                     let w = self.sizes(c).1.min(width);
-                    (x + if s.align == Align::Center { (width - w) / 2.0 } else { width - w }, w, true)
+                    (x + if align == Align::Center { (width - w) / 2.0 } else { width - w }, w, true)
                 };
                 y += self.block(c, left, y, wide, exact, &mut Floats::default(), waiting);
             }
@@ -1269,6 +1286,36 @@ mod tests {
         assert!(l.height > 60.0);
         assert!(l.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org")));
         assert!(l.runs.iter().all(|r| r.x >= 0.0 && r.y >= 0.0));
+    }
+    #[test] fn columns_have_places_of_their_own() {
+        let doc = marder_html::parse("<style>body{margin:0}.c{display:flex;flex-direction:column}i{display:block;height:9px;background:#010101;width:100px;align-self:center}b{display:block;height:9px;background:#020202;width:100px;align-self:flex-end}</style><div class=c><i></i><b></b></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 400.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let a = |color| { let b = l.boxes.iter().find(|b| b.background == Some(color)).unwrap(); (b.x, b.width) };
+        assert_eq!((a(0x010101), a(0x020202)), ((150.0, 100.0), (300.0, 100.0)));
+    }
+    #[test] fn free_boxes_have_limits() {
+        let doc = marder_html::parse("<style>.h{position:relative;width:400px;height:90px}.a{position:absolute;right:0;top:0;width:100%;max-width:100px;height:9px;background:#010101}</style><div class=h><div class=a></div></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 800.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let b = l.boxes.iter().find(|b| b.background == Some(0x010101)).unwrap();
+        assert_eq!((b.x - b.x.floor(), b.width), (0.0, 100.0));
+        assert!(b.x >= 300.0);
+    }
+    #[test] fn margins_below_nothing() {
+        let doc = marder_html::parse("<style>body{margin:0}div{height:40px}.a{background:#010101}.b{margin-top:-10px;background:#020202}.c{margin:0 -5px 0 -20px;background:#030303}</style><div class=a></div><div class=b></div><div class=c></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 400.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let a = |color| { let b = l.boxes.iter().find(|b| b.background == Some(color)).unwrap(); (b.x, b.y, b.width) };
+        assert_eq!((a(0x010101), a(0x020202), a(0x030303)), ((0.0, 0.0, 400.0), (0.0, 30.0, 400.0), (-20.0, 70.0, 425.0)));
+    }
+    #[test] fn drawings_have_the_color_of_the_letters() {
+        let page = |css: &str, svg: &str| {
+            let doc = marder_html::parse(&format!("<style>{css}</style><p>{svg}")).unwrap();
+            let Some(Node::Element { image: Some(i), .. }) = find(&doc.children) else { panic!() };
+            layout_page(&doc, Media::default(), &Typeface::fallback(), &HashMap::from([(i.src.clone(), (16, 16))])).images[0].tint
+        };
+        fn find(nodes: &[Node]) -> Option<&Node> { nodes.iter().find_map(|n| match n { Node::Element { image: Some(_), .. } => Some(n), Node::Element { children, .. } => find(children), _ => None }) }
+        assert_eq!(page("p{color:red}", "<svg fill=currentColor><path/></svg>"), Some(0xff0000));
+        assert_eq!(page("svg{fill:blue}", "<svg><path/></svg>"), Some(0x0000ff));
+        assert_eq!(page("p{color:red}", "<svg fill='#123'><path/></svg>"), None);
     }
     #[test] fn heights_and_places_in_percent() {
         let doc = marder_html::parse("<style>.a{position:relative;height:200px} .b{position:absolute;top:50%;left:25%;width:50%;height:25%;background:#010203} .c{position:absolute;inset:10px;background:#040506} .d{height:50%;background:#070809} .e{aspect-ratio:2/1;width:100px;background:#0a0b0c}</style><div class=a><div class=b></div><div class=c></div><div class=d></div></div><div class=e></div>").unwrap();

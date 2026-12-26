@@ -110,6 +110,8 @@ pub struct Style {
     pub shade: u16,
     /// `line-height` in points, it stays the same for letters of another size
     pub line_points: Option<f32>,
+    /// The color of drawings that have none of their own
+    pub fill: Option<u32>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -122,7 +124,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0, shade: 0, line_points: None }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0, shade: 0, line_points: None, fill: None }
     }
 }
 impl Style {
@@ -134,7 +136,7 @@ impl Style {
     /// What a child takes over from its parent.
     pub fn inherited(self) -> Self {
         Self { veil: self.veil, color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
-            line_points: self.line_points, line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
+            fill: self.fill, line_points: self.line_points, line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
             uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list: self.list, list_marker: self.list_marker,
             ..Self::default() }
     }
@@ -533,6 +535,11 @@ impl Setter<'_> {
     /// Percentages of the box above are not known here, the window is close enough for small distances.
     fn length(&self, v: &str, em: f32) -> Option<f32> { pixels(v, self.units(em, Some(self.media.width.min(1100.0)))) }
 
+    /// Margins can be less than nothing. In percent of the page that would only work for a few old tricks.
+    fn margin(&self, v: &str, em: f32) -> Option<f32> {
+        if v == "auto" { return Some(0.0); }
+        self.length(v, em).map(|n| n.clamp(if v.contains('%') { 0.0 } else { -10_000.0 }, MAX_SPACE))
+    }
     fn space(&self, v: &str, em: f32) -> Option<f32> { if v == "auto" { Some(0.0) } else { self.length(v, em).map(|n| n.clamp(0.0, MAX_SPACE)) } }
 
     fn extent(&self, v: &str, em: f32) -> Option<Option<Width>> {
@@ -610,7 +617,7 @@ impl Setter<'_> {
 
     fn sides(&self, v: &str, em: f32) -> Option<([f32; 4], [bool; 4])> {
         let parts = split(v, None);
-        let n: Vec<f32> = parts.iter().map(|p| self.space(p, em)).collect::<Option<_>>()?;
+        let n: Vec<f32> = parts.iter().map(|p| self.margin(p, em)).collect::<Option<_>>()?;
         let i = match n.len() { 1 => [0, 0, 0, 0], 2 => [0, 1, 0, 1], 3 => [0, 1, 2, 1], 4 => [0, 1, 2, 3], _ => return None };
         Some((i.map(|i| n[i]), i.map(|i| parts[i] == "auto")))
     }
@@ -731,6 +738,7 @@ impl Setter<'_> {
         }
         match name {
             "color" => if let Some((c, alpha)) = color(v, self.parent.color) { s.color = clear(c, alpha.max(0.2)); s.border_color = s.color; },
+            "fill" => s.fill = color(v, s.color).filter(|c| c.1 > 0.03).map(|(c, alpha)| clear(c, alpha)),
             "background-color" => if let Some(c) = self.paint(v, s) { s.background = c; },
             "background" | "background-image" => {
                 s.picture = self.address(value);
@@ -885,7 +893,7 @@ impl Setter<'_> {
             "white-space" => { s.preformatted = matches!(v, "pre" | "pre-wrap" | "break-spaces" | "pre-line"); s.nowrap = matches!(v, "nowrap" | "pre"); }
             "list-style" | "list-style-type" => s.list_marker = !split(v, None).contains(&"none"),
             "margin" => if let Some((n, auto)) = self.sides(v, em) { s.margin = Edges { top: n[0], right: n[1], bottom: n[2], left: n[3] }; s.auto_margins = [auto[3], auto[1]]; },
-            "padding" => if let Some((n, _)) = self.sides(v, em) { s.padding = Edges { top: n[0], right: n[1], bottom: n[2], left: n[3] }; },
+            "padding" => if let Some(n) = self.sides(v, em).map(|n| n.0.map(|n| n.max(0.0))) { s.padding = Edges { top: n[0], right: n[1], bottom: n[2], left: n[3] }; },
             "margin-inline" | "margin-block" | "padding-inline" | "padding-block" => {
                 let parts = split(v, None);
                 let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return; };
@@ -894,8 +902,8 @@ impl Setter<'_> {
                 self.apply(s, &format!("{kind}-{}", if across { "right" } else { "bottom" }), last);
             }
             _ if name.starts_with("margin-") || name.starts_with("padding-") => {
-                let Some(n) = self.space(v, em) else { return; };
                 let margin = name.starts_with("margin");
+                let Some(n) = (if margin { self.margin(v, em) } else { self.space(v, em) }) else { return; };
                 let e = if margin { &mut s.margin } else { &mut s.padding };
                 match name.split_once('-').map_or("", |n| n.1) {
                     "top" | "block-start" => e.top = n, "bottom" | "block-end" => e.bottom = n,
@@ -905,7 +913,7 @@ impl Setter<'_> {
                 }
             }
             "border-radius" => if let Some(n) = split(v, None).first().and_then(|p| if p.ends_with('%') { Some(999.0) } else { self.length(p, em) }) { s.radius = n.clamp(0.0, 999.0); },
-            "border-width" => if let Some((n, _)) = self.sides(v, em) { Self::borders(s, n.map(|n| n.min(16.0))); },
+            "border-width" => if let Some((n, _)) = self.sides(v, em) { Self::borders(s, n.map(|n| n.clamp(0.0, 16.0))); },
             "border-color" => if let Some(Some(c)) = split(v, None).iter().find_map(|p| self.paint(p, s)) { s.border_color = c; } else if v == "transparent" { Self::borders(s, [0.0; 4]); },
             "border-style" => if matches!(v, "none" | "hidden") { Self::borders(s, [0.0; 4]); },
             "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
