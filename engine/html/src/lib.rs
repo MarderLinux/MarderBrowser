@@ -1,7 +1,11 @@
-//! A bounded, deliberately small HTML reader for the first Marder pages.
+//! A bounded HTML reader. It follows the rules for tags that may be left out and never fails on a broken page.
 
-pub const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_NODES: usize = 50_000;
+mod entity;
+use entity::entities;
+
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_NODES: usize = 300_000;
+const MAX_STYLE: usize = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,33 +138,6 @@ fn close(stack: &mut Vec<Frame>) {
     });
 }
 
-fn entities(text: &str) -> String {
-    let mut result = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find('&') {
-        result.push_str(&rest[..i]);
-        rest = &rest[i + 1..];
-        let decoded = rest.char_indices().take(13).find(|(_, c)| *c == ';').map(|(n, _)| n).and_then(|n| {
-            let key = &rest[..n];
-            let c = match key {
-                "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"',
-                "apos" => '\'', "nbsp" => '\u{a0}',
-                _ => {
-                    let value = if let Some(hex) = key.strip_prefix("#x").or_else(|| key.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else { key.strip_prefix('#').and_then(|v| v.parse().ok()) };
-                    char::from_u32(value?).filter(|c| *c != '\0').unwrap_or('\u{fffd}')
-                }
-            };
-            Some((n, c))
-        });
-        if let Some((n, c)) = decoded { result.push(c); rest = &rest[n + 1..]; }
-        else { result.push('&'); }
-    }
-    result.push_str(rest);
-    result
-}
-
 fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
     while !attrs.trim_start().is_empty() {
         attrs = attrs.trim_start();
@@ -188,94 +165,213 @@ fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
     None
 }
 
+/// Ends every open element down to the one with this tag. An element in `limits` stops the search.
+fn end_implied(stack: &mut Vec<Frame>, tags: &[&str], limits: &[&str]) {
+    for i in (1..stack.len()).rev() {
+        let tag = stack[i].tag.as_str();
+        if tags.contains(&tag) { while stack.len() > i { close(stack); } return; }
+        if limits.contains(&tag) { return; }
+    }
+}
+
+/// Tags that end an open paragraph.
+fn ends_paragraph(tag: &str) -> bool {
+    matches!(tag, "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "div" | "dl" | "dd" | "dt" | "fieldset" |
+        "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "main" |
+        "menu" | "nav" | "ol" | "p" | "pre" | "section" | "summary" | "table" | "ul")
+}
+
+/// The place where a closing tag is, ignoring its case.
+fn find_end(text: &str, tag: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(i) = text[from..].find("</") {
+        let start = from + i;
+        let name = bytes.get(start + 2..start + 2 + tag.len());
+        let after = bytes.get(start + 2 + tag.len());
+        if name.is_some_and(|n| n.eq_ignore_ascii_case(tag.as_bytes())) && after.map_or(true, |c| !c.is_ascii_alphanumeric()) { return Some(start); }
+        from = start + 2;
+    }
+    None
+}
+
+/// Old attributes for the look of an element, written as CSS.
+fn old_style(tag: &str, attrs: &str) -> String {
+    let mut css = String::new();
+    let mut add = |name: &str, value: String| if value.len() <= 64 && !value.contains([';', '{', '}', ':', '(']) { css.push_str(&format!("{name}:{value};")); };
+    if matches!(tag, "body" | "table" | "tr" | "td" | "th" | "tbody" | "thead" | "font" | "hr") {
+        if let Some(v) = attribute(attrs, "bgcolor") { add("background-color", v); }
+        if let Some(v) = attribute(attrs, if tag == "body" { "text" } else { "color" }) { if matches!(tag, "body" | "font") { add("color", v); } }
+    }
+    if tag == "font" {
+        if let Some(v) = attribute(attrs, "face") { add("font-family", v); }
+        if let Some(v) = attribute(attrs, "size") {
+            let size = match v.trim() { "1" => "x-small", "2" | "-1" => "small", "4" | "+1" => "large", "5" | "+2" => "x-large", "6" | "7" | "+3" | "+4" => "xx-large", _ => "medium" };
+            add("font-size", size.into());
+        }
+    }
+    if matches!(tag, "div" | "p" | "td" | "th" | "tr" | "h1" | "h2" | "h3" | "h4") {
+        if let Some(v) = attribute(attrs, "align") { add("text-align", v); }
+    }
+    if matches!(tag, "table" | "td" | "th" | "hr") {
+        if let Some(v) = attribute(attrs, "width") {
+            let v = v.trim().to_owned();
+            if v.strip_suffix('%').unwrap_or(&v).parse::<f32>().is_ok() { add("width", if v.ends_with('%') { v } else { format!("{v}px") }); }
+        }
+    }
+    if tag == "table" && attribute(attrs, "align").is_some_and(|v| v.eq_ignore_ascii_case("center")) { css.push_str("margin:0 auto;"); }
+    if attribute(attrs, "hidden").is_some_and(|v| !v.eq_ignore_ascii_case("until-found")) { css.push_str("display:none;"); }
+    css
+}
+
+/// The address of a picture. Pages that load pictures later have it in other attributes.
+fn picture(attrs: &str) -> Option<String> {
+    let usable = |v: &String| !v.trim().is_empty() && !v.starts_with("data:") && v.len() <= 2048;
+    let from_set = |v: String| v.split(',').next().and_then(|v| v.split_whitespace().next().map(str::to_owned));
+    let main = attribute(attrs, "src");
+    main.clone().filter(usable)
+        .or_else(|| attribute(attrs, "data-src").filter(usable))
+        .or_else(|| attribute(attrs, "data-original").filter(usable))
+        .or_else(|| attribute(attrs, "srcset").and_then(from_set).filter(usable))
+        .or_else(|| attribute(attrs, "data-srcset").and_then(from_set).filter(usable))
+        .or(main.filter(|v| v.len() <= 2048))
+}
+
+/// Of a list to choose from only the chosen line is to be seen.
+fn only_chosen(children: Vec<Node>, chosen: Option<usize>) -> Vec<Node> {
+    fn lines(nodes: Vec<Node>, out: &mut Vec<Vec<Node>>) {
+        for node in nodes {
+            if let Node::Element { tag, children, .. } = node {
+                if tag == "option" { out.push(children); } else { lines(children, out); }
+            }
+        }
+    }
+    let mut all = Vec::new();
+    lines(children, &mut all);
+    let i = chosen.filter(|i| *i < all.len()).unwrap_or(0);
+    if i < all.len() { all.swap_remove(i) } else { Vec::new() }
+}
+
 pub fn parse(input: &str) -> Result<Document, Error> {
     if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
     let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, control: None, children: vec![] }];
     let mut styles = Vec::new();
     let mut style_bytes = 0;
-    let mut rest = input;
+    let mut rest = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut count = 0;
+    // The number of options and the chosen one of the open list
+    let mut options: (usize, Option<usize>) = (0, None);
+    let mut endless: Vec<String> = Vec::new();
     while !rest.is_empty() {
         count += 1;
-        if count > MAX_NODES { return Err(Error::TooManyNodes); }
+        // The beginning of a huge page is better than nothing
+        if count > MAX_NODES { break; }
         if rest.starts_with("<!--") {
-            rest = rest.find("-->").map(|n| &rest[n + 3..]).unwrap_or("");
+            rest = if rest.starts_with("<!-->") { &rest[5..] } else { rest[4..].find("-->").map(|n| &rest[4 + n + 3..]).unwrap_or("") };
             continue;
         }
-        if !rest.starts_with('<') {
-            let n = rest.find('<').unwrap_or(rest.len());
-            stack.last_mut().unwrap().children.push(Node::Text(entities(&rest[..n])));
+        let tag_follows = rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        if !tag_follows {
+            let skip = usize::from(rest.starts_with('<'));
+            let n = rest[skip..].find('<').map_or(rest.len(), |n| n + skip);
+            let parent = &mut stack.last_mut().unwrap().children;
+            let text = entities(&rest[..n]);
+            if let (true, Some(Node::Text(before))) = (skip == 1, parent.last_mut()) { before.push_str(&text); } else { parent.push(Node::Text(text)); }
             rest = &rest[n..];
             continue;
         }
         // A quoted > does not end a tag.
-        let mut quote = None;
+        let (mut quote, mut value) = (None, false);
         let end = rest.char_indices().skip(1).find_map(|(i, c)| {
-            if let Some(q) = quote { if c == q { quote = None; } }
-            else if c == '"' || c == '\'' { quote = Some(c); }
-            else if c == '>' { return Some(i); }
+            if let Some(q) = quote { if c == q { quote = None; } return None; }
+            match c {
+                '"' | '\'' if value => quote = Some(c),
+                '>' => return Some(i),
+                _ => {}
+            }
+            if !c.is_whitespace() { value = c == '='; }
             None
-        });
-        let Some(end) = end else {
-            stack.last_mut().unwrap().children.push(Node::Text(rest.to_owned()));
-            break;
-        };
+        }).or_else(|| rest.find('>'));
+        let Some(end) = end else { break; };
         let raw = rest[1..end].trim();
         rest = &rest[end + 1..];
         if raw.starts_with(['!', '?']) || raw.is_empty() { continue; }
         if let Some(closing) = raw.strip_prefix('/') {
-            let tag = closing.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            if let Some(i) = stack.iter().rposition(|f| f.tag == tag).filter(|&i| i > 0) {
+            let tag = closing.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
+            if tag == "br" { stack.last_mut().unwrap().children.push(element("br")); continue; }
+            // Closing tags inside of a cell do not end the table around it
+            let limit = if matches!(tag.as_str(), "table" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot" | "body" | "html") { 1 } else {
+                stack.iter().rposition(|f| matches!(f.tag.as_str(), "td" | "th" | "caption" | "table")).map_or(1, |i| i + 1)
+            };
+            // The end of the page is the end of the text, not this tag
+            if matches!(tag.as_str(), "body" | "html") { continue; }
+            if let Some(i) = stack.iter().rposition(|f| f.tag == tag || (tag.len() == 2 && heading(&tag) && heading(&f.tag))).filter(|&i| i >= limit) {
                 while stack.len() > i { close(&mut stack); }
+                if tag == "select" { finish_list(&mut stack, options.1); }
             }
             continue;
         }
         let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len());
         let tag = raw[..n].to_ascii_lowercase();
-        if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { continue; }
-        if tag == "p" || tag == "li" {
-            if stack.last().unwrap().tag == tag { close(&mut stack); }
-        }
-        if matches!(tag.as_str(), "td" | "th" | "tr") {
-            if let Some(table) = stack.iter().rposition(|f| f.tag == "table") {
-                let target = if tag == "tr" {
-                    stack.iter().enumerate().skip(table + 1).find(|(_, f)| f.tag == "tr").map(|(i, _)| i)
-                } else {
-                    stack.iter().enumerate().skip(table + 1).find(|(_, f)| matches!(f.tag.as_str(), "td" | "th")).map(|(i, _)| i)
-                };
-                if let Some(i) = target { while stack.len() > i { close(&mut stack); } }
+        if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_')) { continue; }
+        let attrs = &raw[n..];
+        const CELLS: &[&str] = &["table", "td", "th", "caption", "button"];
+        if ends_paragraph(&tag) { end_implied(&mut stack, &["p"], CELLS); }
+        match tag.as_str() {
+            "li" => end_implied(&mut stack, &["li"], &["ul", "ol", "menu", "table", "td", "th"]),
+            "dt" | "dd" => end_implied(&mut stack, &["dt", "dd"], &["dl", "table", "td", "th"]),
+            "option" | "optgroup" => {
+                end_implied(&mut stack, &["option"], &["select"]);
+                if tag == "optgroup" { end_implied(&mut stack, &["optgroup"], &["select"]); }
+                else { if attribute(attrs, "selected").is_some() { options.1 = Some(options.0); } options.0 += 1; }
             }
+            "select" => options = (0, None),
+            "a" => end_implied(&mut stack, &["a"], CELLS),
+            "td" | "th" => end_implied(&mut stack, &["td", "th"], &["table", "tr"]),
+            "tr" => end_implied(&mut stack, &["tr"], &["table", "tbody", "thead", "tfoot"]),
+            "tbody" | "thead" | "tfoot" => end_implied(&mut stack, &["tbody", "thead", "tfoot", "caption", "colgroup"], &["table"]),
+            // A second beginning only repeats the first one
+            "body" | "html" | "head" if stack.iter().any(|f| f.tag == tag) => continue,
+            "body" => end_implied(&mut stack, &["head"], &["html"]),
+            _ => {}
         }
-        // Raw text cannot introduce visible elements.
-        if tag == "script" || tag == "style" {
-            let closing = format!("</{tag}");
-            let end = rest.as_bytes().windows(closing.len()).position(|w| w.eq_ignore_ascii_case(closing.as_bytes()));
+        // What the page cannot show without scripts and other formats
+        if matches!(tag.as_str(), "script" | "style" | "svg" | "iframe" | "template" | "noembed" | "noframes" | "canvas" | "audio" | "video" | "math") && !raw.ends_with('/') {
+            // Without an end there is none for the next one either
+            let end = if endless.contains(&tag) { None } else { find_end(rest, &tag) };
+            if end.is_none() && !endless.contains(&tag) { endless.push(tag.clone()); }
             if tag == "style" {
                 let css = &rest[..end.unwrap_or(rest.len())];
-                if style_bytes + css.len() <= 65_536 && styles.len() < 64 {
+                let fits = attribute(attrs, "media").map_or(true, |m| !m.trim().eq_ignore_ascii_case("print"));
+                if fits && style_bytes + css.len() <= MAX_STYLE && styles.len() < 256 {
                     style_bytes += css.len();
                     styles.push(StyleSource::Inline(css.to_owned()));
                 }
             }
-            rest = end.map(|i| &rest[i..]).unwrap_or("");
+            // Without an end only the tag itself is lost, except for text that is never to be seen
+            match end {
+                Some(i) => rest = rest[i..].find('>').map_or("", |n| &rest[i + n + 1..]),
+                None if matches!(tag.as_str(), "script" | "style") => rest = "",
+                None => {}
+            }
             continue;
         }
-        let attrs = &raw[n..];
-        let href = if tag == "a" || tag == "link" { attribute(attrs, "href") } else { None };
-        if tag == "link" && attribute(attrs, "rel").is_some_and(|r|
-            r.split_whitespace().any(|v| v.eq_ignore_ascii_case("stylesheet"))) && styles.len() < 64 {
-            if let Some(url) = href.as_ref().filter(|v| v.len() <= 2048) {
-                styles.push(StyleSource::Link(url.clone()));
+        let href = if tag == "a" || tag == "link" { attribute(attrs, "href").map(|h| h.trim().to_owned()) } else { None };
+        if tag == "link" && styles.len() < 256 {
+            let rel = attribute(attrs, "rel").unwrap_or_default().to_ascii_lowercase();
+            let screen = attribute(attrs, "media").map_or(true, |m| !m.trim().eq_ignore_ascii_case("print") || attribute(attrs, "onload").is_some());
+            if screen && rel.split_whitespace().any(|v| v == "stylesheet") && !rel.contains("alternate") {
+                if let Some(url) = href.as_ref().filter(|v| !v.is_empty() && v.len() <= 2048) { styles.push(StyleSource::Link(url.clone())); }
             }
         }
-        let id = attribute(attrs, "id");
+        let id = attribute(attrs, "id").or_else(|| if tag == "a" { attribute(attrs, "name") } else { None });
         let class = attribute(attrs, "class");
-        let style = attribute(attrs, "style");
+        let old = old_style(&tag, attrs);
+        let style = match (attribute(attrs, "style"), old.is_empty()) { (own, true) => own, (own, false) => Some(old + &own.unwrap_or_default()) };
         let image = if tag == "img" {
-            attribute(attrs, "src").filter(|src| src.len() <= 2048).map(|src| ImageInfo {
-                src, alt: attribute(attrs, "alt").unwrap_or_default().chars().take(256).collect(),
-                width: attribute(attrs, "width").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0),
-                height: attribute(attrs, "height").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0),
+            let size = |name| attribute(attrs, name).and_then(|v: String| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n as u32);
+            picture(attrs).map(|src| ImageInfo {
+                src, alt: attribute(attrs, "alt").unwrap_or_default().chars().take(256).collect(), width: size("width"), height: size("height"),
             })
         } else { None };
         let control = if matches!(tag.as_str(), "form" | "input" | "button") {
@@ -290,16 +386,35 @@ pub fn parse(input: &str) -> Result<Document, Error> {
                 },
             })
         } else { None };
-        let void = matches!(tag.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr");
-        if void || raw.ends_with('/') {
+        if matches!(tag.as_str(), "title" | "textarea") {
+            let end = find_end(rest, &tag);
+            let text = entities(&rest[..end.unwrap_or(rest.len())]);
+            rest = end.and_then(|i| rest[i..].find('>').map(|n| &rest[i + n + 1..])).unwrap_or("");
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, children: vec![Node::Text(text)] });
+            continue;
+        }
+        let void = matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
+        // At the deepest level the content continues in the element around it
+        if void || stack.len() >= MAX_DEPTH {
             stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, children: vec![] });
         } else {
-            if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
             stack.push(Frame { tag, href, id, class, style, control, children: vec![] });
         }
     }
     while stack.len() > 1 { close(&mut stack); }
     Ok(Document { children: stack.pop().unwrap().children, styles })
+}
+
+fn heading(tag: &str) -> bool { matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") }
+
+fn element(tag: &str) -> Node {
+    Node::Element { tag: tag.into(), href: None, id: None, class: None, style: None, image: None, control: None, children: vec![] }
+}
+
+fn finish_list(stack: &mut [Frame], chosen: Option<usize>) {
+    if let Some(Node::Element { children, .. }) = stack.last_mut().and_then(|f| f.children.last_mut()) {
+        *children = only_chosen(std::mem::take(children), chosen);
+    }
 }
 
 #[cfg(test)]
@@ -331,7 +446,7 @@ mod tests {
     }
     #[test] fn bounds_and_malformed_input() {
         assert_eq!(parse(&"x".repeat(MAX_BYTES + 1)), Err(Error::TooLarge));
-        assert_eq!(parse(&"<div>".repeat(130)), Err(Error::TooDeep));
+        assert!(parse(&"<div>".repeat(130)).is_ok());
         assert!(parse("<p>unfinished <a href='").is_ok());
         assert!(parse("<!-- x --> <script>bad <p></script><p>ok").is_ok());
     }
@@ -339,5 +454,59 @@ mod tests {
         let d = parse("<style>p{color:red}</style><link rel='stylesheet' href='a.css'><style>b{color:blue}</style>").unwrap();
         assert_eq!(d.styles, vec![StyleSource::Inline("p{color:red}".into()),
             StyleSource::Link("a.css".into()), StyleSource::Inline("b{color:blue}".into())]);
+    }
+    /// The page in short: names of elements with their content in brackets, and text.
+    fn short(html: &str) -> String {
+        fn write(nodes: &[Node], out: &mut String) {
+            for node in nodes {
+                match node {
+                    Node::Text(t) => out.push_str(t),
+                    Node::Element { tag, children, .. } => { out.push_str(tag); out.push('('); write(children, out); out.push(')'); }
+                }
+            }
+        }
+        let mut out = String::new();
+        write(&parse(html).unwrap().children, &mut out);
+        out
+    }
+    #[test] fn tags_that_may_be_left_out() {
+        for (html, want) in [
+            ("<p>a<p>b<div>c</div>", "p(a)p(b)div(c)"), ("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>", "ul(li(a)li(bul(li(c)))li(d))"),
+            ("<dl><dt>a<dd>b<dt>c</dl>", "dl(dt(a)dd(b)dt(c))"), ("<table><tr><td>a<td>b<tr><td>c</table>d", "table(tr(td(a)td(b))tr(td(c)))d"),
+            ("<table><thead><tr><th>a<tbody><tr><td>b</table>", "table(thead(tr(th(a)))tbody(tr(td(b))))"),
+            ("<table><tr><td><table><tr><td>a</table>b<td>c</table>", "table(tr(td(table(tr(td(a)))b)td(c)))"),
+            ("<div><table><tr><td>a</div>b</table>c</div>d", "div(table(tr(td(ab)))c)d"), ("<h1>a</h2>b", "h1(a)b"), ("<a href=x>a<a href=y>b", "a(a)a(b)"),
+            ("<html><head><title>a<b></title><body>b</body></html>c", "html(head(title(a<b>))body(bc))"), ("a</br>b</p>c", "abr()bc"),
+            ("<select><option>a<option selected>b<option>c</select>d", "select(b)d"), ("<select><optgroup><option>a</select>", "select(a)"),
+        ] { assert_eq!(short(html), want, "{html}"); }
+    }
+    #[test] fn text_and_hidden_parts() {
+        for (html, want) in [
+            ("a < b && c <3", "a < b && c <3"), ("<script>if (a</b/.test(x)) '<p>'</script>x", "x"), ("a<svg><title>t</title><path/></svg>b", "ab"),
+            ("<noscript>a</noscript>", "noscript(a)"), ("<textarea><b>x</b></textarea>", "textarea(<b>x</b>)"), ("<div/>a", "div(a)"), ("a<!-->b<!-- c -- > -->d", "abd"),
+            ("<iframe>x", "x"), ("<p title=\"a > b\">c", "p(c)"), ("<p class=it's>a</p>b", "p(a)b"), ("&eacute;&nbsp;&hellip;&#8364;&#x41;&nix;&amp", "\u{e9}\u{a0}\u{2026}\u{20ac}A&nix;&"),
+        ] { assert_eq!(short(html), want, "{html}"); }
+    }
+    #[test] fn pictures_and_old_attributes() {
+        let d = parse("<img src='data:x' data-src='a.jpg' width='40px'><font color=red size=1>a</font><p hidden style='color:blue'>b</p><img srcset='b.png 2x, c.png'>").unwrap();
+        let Node::Element { image: Some(i), .. } = &d.children[0] else { panic!() };
+        assert_eq!((i.src.as_str(), i.width), ("a.jpg", Some(40)));
+        assert!(matches!(&d.children[1], Node::Element { style: Some(s), .. } if s == "color:red;font-size:x-small;"));
+        assert!(matches!(&d.children[2], Node::Element { style: Some(s), .. } if s == "display:none;color:blue"));
+        assert!(matches!(&d.children[3], Node::Element { image: Some(i), .. } if i.src == "b.png"));
+    }
+    #[test] fn sheets_for_paper_are_left_out() {
+        let d = parse("<link rel=stylesheet media=print href=a><link rel='alternate stylesheet' href=b><link rel=stylesheet href=c><style media=print>x</style>").unwrap();
+        assert_eq!(d.styles, vec![StyleSource::Link("c".into())]);
+    }
+    #[test] fn never_panics_on_broken_pages() {
+        let page = "<!DOCTYPE html><html><p a='x>ü' b=\"&#xFFFFFFFF;\"><table><td></ul></table><select><option selected></select></ü><img src=ä><!-- </p><style>a{</STYLE ><a name=&amp;>";
+        for i in 0..page.len() { for j in i..=page.len() { if let Some(part) = page.get(i..j) { parse(part).unwrap(); } } }
+    }
+    #[test] fn a_large_page_is_fast() {
+        let start = std::time::Instant::now();
+        let page = "<div class='a b'><p>Text <a href='/x'>Link</a><ul><li>1<li>2</ul></div>".repeat(20_000);
+        assert!(parse(&page).is_ok() && parse(&"</x".repeat(100_000)).is_ok() && parse(&"<svg>".repeat(50_000)).is_ok());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 }
