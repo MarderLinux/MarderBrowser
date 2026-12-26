@@ -49,6 +49,8 @@ pub struct Style {
     pub text_align: TextAlign, pub underline: bool, pub italic: bool, pub uppercase: bool,
     /// Spaces and line breaks stay as they are
     pub preformatted: bool, pub nowrap: bool,
+    /// Inside of a list
+    pub list: bool,
     pub radius: f32, pub float: Float, pub clear: bool,
     /// Widths of the borders when they are not the same on all sides: top, right, bottom, left
     pub borders: [f32; 4],
@@ -67,6 +69,9 @@ pub struct Style {
     pub cut: bool,
     /// `z-index`
     pub level: i16,
+    pub min_height: Option<f32>,
+    /// The place of this element in its row when it differs from the others
+    pub own_align: Option<Align>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -77,9 +82,9 @@ impl Default for Style {
             columns: [Track::Fraction(1.0); 12], column_count: 0, row_gap: None, column_gap: None,
             position: Position::Static, offsets: [None; 4], max_width: None, min_width: None, height: None,
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
-            preformatted: false, nowrap: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
+            preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0 }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0, min_height: None, own_align: None }
     }
 }
 impl Style {
@@ -90,7 +95,7 @@ impl Style {
     pub fn inherited(self) -> Self {
         Self { color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
             line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
-            uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list_marker: self.list_marker,
+            uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list: self.list, list_marker: self.list_marker,
             ..Self::default() }
     }
 }
@@ -312,14 +317,29 @@ fn defaults(tag: &str, parent: Style) -> Style {
     match tag {
         "table" => { s.display = Display::Table; s.text_align = TextAlign::Left; }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            s.size = em * match tag { "h1" => 1.9, "h2" => 1.5, "h3" => 1.2, "h4" => 1.05, _ => 0.9 };
+            let (size, room) = match tag { "h1" => (2.0, 0.67), "h2" => (1.5, 0.83), "h3" => (1.17, 1.0), "h4" => (1.0, 1.33), "h5" => (0.83, 1.67), _ => (0.67, 2.33) };
+            s.size = em * size;
             s.bold = true; s.line_height = s.line_height.min(1.3);
-            s.margin = space(em * 0.5, em * 0.6);
+            s.margin = space(s.size * room, s.size * room);
         }
-        "p" | "dl" => s.margin.bottom = em * 0.7,
-        "ul" | "ol" | "menu" => { s.margin.bottom = em * 0.7; s.padding.left = em * 1.2; }
-        "dd" => s.margin.left = em * 2.0,
-        "blockquote" | "figure" => s.margin = Edges { top: 0.0, right: em * 1.5, bottom: em * 0.7, left: em * 1.5 },
+        "body" => s.margin = Edges { top: 8.0, right: 8.0, bottom: 8.0, left: 8.0 },
+        "p" | "dl" => s.margin = space(em, em),
+        // Lists inside of lists have no room around them
+        "ul" | "ol" | "menu" => { if !parent.list { s.margin = space(em, em); } s.padding.left = 40.0; s.list = true; }
+        "dd" => s.margin.left = 40.0,
+        "blockquote" | "figure" => s.margin = Edges { top: em, right: 40.0, bottom: em, left: 40.0 },
+        "button" | "input" | "select" | "textarea" => {
+            let button = tag == "button";
+            s.display = Display::InlineBlock;
+            if !bright { s.color = 0x1a1a1a; s.size = 13.33; }
+            (s.bold, s.italic, s.underline, s.uppercase, s.nowrap, s.preformatted) = (false, false, false, false, true, tag == "textarea");
+            (s.family, s.line_height) = (Family::Sans, 1.3);
+            s.background = Some(match (bright, button) { (true, _) => 0x59405a, (_, true) => 0xeceaf0, _ => 0xffffff });
+            (s.border, s.border_color, s.radius) = (1.0, if bright { 0xb77c48 } else { 0xa9a4b0 }, 4.0);
+            s.padding = Edges { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 };
+            s.text_align = if button { TextAlign::Center } else { TextAlign::Left };
+            s.border_box = matches!(tag, "button" | "select");
+        }
         "hr" => { s.margin = space(em * 0.5, em * 0.5); s.borders = [1.0, 0.0, 0.0, 0.0]; s.height = Some(0.0); s.border_color = if bright { 0x8a7f80 } else { 0xb8b8b8 }; }
         "a" => { s.color = if bright { 0xffc46b } else { 0x0b57d0 }; s.underline = true; }
         "b" | "strong" => s.bold = true,
@@ -335,7 +355,7 @@ fn defaults(tag: &str, parent: Style) -> Style {
             if tag == "th" { s.bold = true; }
         }
         "code" | "kbd" | "samp" | "tt" => s.family = Family::Mono,
-        "pre" | "textarea" => { s.family = Family::Mono; s.preformatted = true; s.margin.bottom = em * 0.7; }
+        "pre" => { s.family = Family::Mono; s.preformatted = true; s.margin = space(em, em); }
         _ => {}
     }
     s
@@ -477,7 +497,7 @@ impl Setter<'_> {
             "border" => { s.border = from.border; s.borders = from.borders; s.border_color = from.border_color; }
             "border-width" => { s.border = from.border; s.borders = from.borders; } "border-color" => s.border_color = from.border_color,
             "border-radius" => s.radius = from.radius, "width" => s.width = from.width, "max-width" => s.max_width = from.max_width,
-            "min-width" => s.min_width = from.min_width, "height" => s.height = from.height, "float" => s.float = from.float,
+            "min-width" => s.min_width = from.min_width, "min-height" => s.min_height = from.min_height, "height" => s.height = from.height, "float" => s.float = from.float,
             "list-style" | "list-style-type" => s.list_marker = from.list_marker,
             _ => {}
         }
@@ -532,6 +552,8 @@ impl Setter<'_> {
                 let n = if v == "auto" || v.contains('%') { None } else { self.length(v, em).map(|n| n.clamp(0.0, 8192.0)) };
                 s.height = n; self.hidden.small[1] = n.is_some_and(|n| n <= 1.0); self.hidden.flat = n == Some(0.0);
             }
+            "min-height" | "min-block-size" => s.min_height = if v.contains('%') { None } else { self.length(v, em).map(|n| n.clamp(0.0, 4096.0)).filter(|n| *n > 0.0) },
+            "align-self" => s.own_align = if v == "auto" { None } else { alignment(v).filter(|a| *a != Align::SpaceBetween) },
             "max-height" => self.hidden.flat = !v.contains('%') && self.length(v, em) == Some(0.0),
             // Fixed elements would cover the page, so they stay at their place in it
             "z-index" => s.level = v.parse::<f32>().map_or(0, |n| n.clamp(-30_000.0, 30_000.0) as i16),

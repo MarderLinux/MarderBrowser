@@ -71,6 +71,22 @@ impl Item<'_> {
     }
     fn is_loose(&self) -> bool { self.style.position == Position::Absolute }
     fn is_blank(&self) -> bool { matches!(self.kind, Kind::Text(t) if t.chars().all(is_space)) && !self.style.preformatted }
+    /// The margins of a box and of its first and last part are one when nothing is between them.
+    fn join_margins(&mut self) {
+        let s = &self.style;
+        if s.display != Display::Block || s.float != Float::None || self.is_loose() || s.cut || matches!(self.tag, "html" | "td" | "th" | "caption" | "button" | "fieldset") { return; }
+        let frame = self.frame();
+        let fits = |c: &Item<'_>| matches!(c.kind, Kind::Element) && matches!(c.style.display, Display::Block | Display::Table | Display::Flex | Display::Grid) && c.style.float == Float::None;
+        let first = self.children.iter().position(|c| !c.is_blank() && !c.is_loose());
+        if let Some(c) = first.map(|i| &mut self.children[i]).filter(|c| fits(c) && frame[0] == 0.0 && c.style.margin.top > 0.0 && s.margin.top >= 0.0) {
+            self.style.margin.top = self.style.margin.top.max(std::mem::take(&mut c.style.margin.top));
+        }
+        let s = &self.style;
+        let last = self.children.iter().rposition(|c| !c.is_blank() && !c.is_loose());
+        if let Some(c) = last.map(|i| &mut self.children[i]).filter(|c| fits(c) && frame[2] == 0.0 && s.height.is_none() && s.min_height.is_none() && c.style.margin.bottom > 0.0 && s.margin.bottom >= 0.0) {
+            self.style.margin.bottom = self.style.margin.bottom.max(std::mem::take(&mut c.style.margin.bottom));
+        }
+    }
     /// Padding and border: top, right, bottom, left.
     fn frame(&self) -> [f32; 4] {
         let (s, p) = (&self.style, &self.style.padding);
@@ -78,6 +94,9 @@ impl Item<'_> {
         [p.top + b[0], p.right + b[1], p.bottom + b[2], p.left + b[3]]
     }
 }
+
+/// How far the line of the letters is below the top of its line. The room of the line is the same above and below.
+fn rise(s: &Style) -> f32 { s.size * (s.line_height / 2.0 + 0.36) }
 
 fn is_space(c: char) -> bool { matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}') }
 
@@ -119,11 +138,12 @@ impl<'a> Builder<'_, 'a> {
                         let get = |name: &str| attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
                         // The title of a part that can be folded opens and closes it
                         let folded = path.len().checked_sub(2).map(|i| path[i].element()).filter(|e| tag == "summary" && e.tag == "details");
-                        let href = folded.and_then(|e| self.addresses.get(&(e as *const Element<'_> as usize)).copied()).or(href);
+                        let href = folded.and_then(|e| self.addresses.get(&(e as *const Element<'_> as usize)).copied()).or(if tag == "button" { get("marder-field") } else { None }).or(href);
                         let kind = match tag.as_str() {
                             "br" => Some(Kind::Break),
                             "img" | "svg" => image.as_ref().map(Kind::Image),
-                            "input" | "button" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), children).map(|label| {
+                            "button" => Some(Kind::Element),
+                            "input" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), children).map(|label| {
                                 let target = control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id));
                                 Kind::Field(label, target)
                             }),
@@ -171,6 +191,7 @@ impl<'a> Builder<'_, 'a> {
                                     }
                                 }
                                 item.children = self.nodes(children, &path, s, href);
+                                if !matches!(parent.display, Display::Flex | Display::Grid) || path.len() == 1 { item.join_margins(); }
                             }
                             out.push(item);
                         }
@@ -195,7 +216,7 @@ fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str
     let value = control.map_or("", |c| c.value.as_str());
     let shown = |other: &str| if value.is_empty() { placeholder.unwrap_or(other).to_owned() } else { value.to_owned() };
     match (tag, kind) {
-        ("button", _) | ("select", _) => (!inside.is_empty()).then_some(inside),
+        ("select", _) => (!inside.is_empty()).then_some(inside),
         ("textarea", _) => Some(if inside.is_empty() { placeholder.unwrap_or("").to_owned() } else { inside }),
         (_, "submit" | "button" | "reset") => Some(if value.is_empty() { "OK".into() } else { value.to_owned() }),
         (_, "checkbox" | "radio") => Some("☐".into()),
@@ -206,17 +227,11 @@ fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str
 }
 
 fn style_field(s: &mut Style, tag: &str, control: Option<&FormData>) {
-    let bright = s.color >> 8 & 255 > 128;
     let kind = control.map_or("", |c| c.kind.as_str());
-    let button = tag == "button" || matches!(kind, "submit" | "button" | "reset");
-    s.display = Display::InlineBlock;
+    let button = matches!(kind, "submit" | "button" | "reset");
     s.underline = false;
-    if matches!(kind, "checkbox" | "radio") { return; }
-    if s.background.is_none() { s.background = Some(match (bright, button) { (true, _) => 0x59405a, (_, true) => 0xeceaf0, _ => 0xffffff }); }
-    if s.border == 0.0 && s.borders == [0.0; 4] { s.border = 1.0; s.border_color = if bright { 0xb77c48 } else { 0xa9a4b0 }; }
-    if s.radius == 0.0 { s.radius = 4.0; }
-    let p = &mut s.padding;
-    if p.left < 6.0 { p.left = 6.0; } if p.right < 6.0 { p.right = 6.0; } if p.top < 3.0 { p.top = 3.0; } if p.bottom < 3.0 { p.bottom = 3.0; }
+    if matches!(kind, "checkbox" | "radio") { (s.background, s.border, s.borders, s.padding) = (None, 0.0, [0.0; 4], Default::default()); s.size = s.size.max(16.0); return; }
+    if button && s.background == Some(0xffffff) && s.border == 1.0 { s.background = Some(0xeceaf0); }
     if button || tag == "select" { s.text_align = TextAlign::Center; s.width = None; }
     else if s.width.is_none() { s.width = Some(Width::Pixels(if tag == "textarea" { 320.0 } else { 200.0 })); }
 }
@@ -538,7 +553,8 @@ impl Flow<'_> {
             match &p.bit {
                 Bit::Word { item, space, .. } if !*space || item.style.preformatted => {
                     let s = &item.style;
-                    above = above.max(s.size); below = below.max(s.size * (s.line_height - 1.0));
+                    let up = rise(s);
+                    above = above.max(up); below = below.max(s.size * s.line_height - up);
                 }
                 Bit::Box { item, width, .. } => {
                     let start = self.mark();
@@ -607,8 +623,10 @@ impl Flow<'_> {
             }
             Kind::Field(label, target) => {
                 let frame = item.frame();
-                let inner = s.size * s.line_height.min(1.4);
-                let height = inner + frame[0] + frame[2];
+                let inner = s.size * s.line_height;
+                let least = |h: Option<f32>| h.map_or(0.0, |h| if s.border_box { h } else { h + frame[0] + frame[2] });
+                let height = (inner + frame[0] + frame[2]).max(least(s.height)).max(least(s.min_height));
+                let down = s.margin.top + (height - inner + frame[0] - frame[2]) / 2.0 + rise(s) - s.size;
                 let outer = (width - s.margin.left - s.margin.right).max(1.0);
                 if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip }); }
                 let room = (outer - frame[1] - frame[3]).max(1.0);
@@ -616,8 +634,8 @@ impl Flow<'_> {
                 while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
                 let w = self.measure(&text, s);
                 let x = s.margin.left + frame[3] + if s.text_align == TextAlign::Center { ((room - w) / 2.0).max(0.0) } else { 0.0 };
-                self.result.runs.push(Run { x, y: s.margin.top + frame[0], size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
-                (height + s.margin.top + s.margin.bottom, s.margin.top + frame[0] + s.size)
+                self.result.runs.push(Run { x, y: down, size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
+                (height + s.margin.top + s.margin.bottom, down + s.size)
             }
             _ => {
                 let start = self.mark();
@@ -700,7 +718,7 @@ impl Flow<'_> {
         let list = if holder { &mut own } else { &mut *waiting };
         if let Some(marker) = &item.marker {
             let w = self.measure(marker, s);
-            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy, size: s.size.round() as usize, text: marker.clone(), color: s.color, family: s.family, bold: s.bold, href: item.href.map(str::to_owned), width: w, italic: false, underline: false, layer: self.layer, clip: self.clip });
+            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy + rise(s) - s.size, size: s.size.round() as usize, text: marker.clone(), color: s.color, family: s.family, bold: s.bold, href: item.href.map(str::to_owned), width: w, italic: false, underline: false, layer: self.layer, clip: self.clip });
         }
         // The page itself is never cut, it can be scrolled
         let cut = s.cut && !matches!(item.tag, "html" | "body");
@@ -709,6 +727,7 @@ impl Flow<'_> {
             self.result.clips.push(Clip { x: bx, y: by, width: outer, height: 0.0, around: outside });
             self.clip = number as u32 + 1;
         }
+        let inside = self.mark();
         let bottom = match (&item.kind, s.display) {
             (Kind::Text(_) | Kind::Break, _) => self.lines(&[item], s.text_align, ix, iy, iw, &mut Floats::default(), &mut Vec::new()),
             (_, Display::Flex) => self.flex(item, ix, iy, iw, list),
@@ -719,8 +738,10 @@ impl Flow<'_> {
         let mut height = bottom - by + frame[2];
         if let Some(h) = s.height {
             let h = if s.border_box { h } else { h + frame[0] + frame[2] };
+            if item.tag == "button" && h > height { self.shift(inside, 0.0, (h - height) / 2.0); }
             height = if cut { h } else { height.max(h) };
         }
+        if let Some(h) = s.min_height { height = height.max(if s.border_box { h } else { h + frame[0] + frame[2] }); }
         if paint { self.result.boxes[index].height = height; }
         if holder { self.loose(own, Holder { x: bx, y: by, width: outer }, height); }
         if cut { self.result.clips[number].height = height; self.clip = outside; }
@@ -799,7 +820,11 @@ impl Flow<'_> {
         let items: Vec<&Item<'_>> = item.children.iter().filter(|c| !c.is_loose() && !c.is_blank()).take(512).collect();
         let (gap, row_gap) = (s.column_gap.unwrap_or(s.gap), s.row_gap.unwrap_or(s.gap));
         let mut y = top;
+        // The height that the box has at least
+        let sides = if s.border_box { let f = item.frame(); f[0] + f[2] } else { 0.0 };
+        let inner = s.height.unwrap_or(0.0).max(s.min_height.unwrap_or(0.0)) - sides;
         if s.direction == Direction::Column {
+            let start = self.mark();
             for (i, c) in items.iter().enumerate() {
                 if i > 0 { y += row_gap; }
                 let (left, wide, exact) = if s.align == Align::Start || c.style.width.is_some() || c.style.auto_margins != [false; 2] { (x, width, false) } else {
@@ -808,6 +833,8 @@ impl Flow<'_> {
                 };
                 y += self.block(c, left, y, wide, exact, &mut Floats::default(), waiting);
             }
+            let free = (inner - (y - top)).max(0.0);
+            self.shift(start, 0.0, match s.justify { Align::Center => free / 2.0, Align::End => free, _ => 0.0 });
             return y;
         }
         let sizes: Vec<(f32, f32)> = items.iter().map(|c| self.sizes_of_run(std::slice::from_ref(*c))).collect();
@@ -824,6 +851,7 @@ impl Flow<'_> {
             if s.flex_wrap && i > from && used + more > width + 0.5 { lines.push(from..i); from = i; used = base[i]; } else { used += more; }
         }
         if from < items.len() { lines.push(from..items.len()); }
+        let single = lines.len() == 1;
         for (n, line) in lines.into_iter().enumerate() {
             if n > 0 { y += row_gap; }
             let room = (width - gap * (line.len() - 1) as f32).max(1.0);
@@ -864,8 +892,8 @@ impl Flow<'_> {
                 placed.push((start, self.mark(), height, *c));
                 pen += w + between + if c.style.auto_margins[1] { each } else { 0.0 };
             }
-            let tall = placed.iter().map(|p| p.2).fold(0.0, f32::max);
-            for (start, end, height, c) in placed { self.settle(start, end, s.align, tall, height, c); }
+            let tall = placed.iter().map(|p| p.2).fold(if single { inner.max(0.0) } else { 0.0 }, f32::max);
+            for (start, end, height, c) in placed { self.settle(start, end, c.style.own_align.unwrap_or(s.align), tall, height, c); }
             y += tall;
         }
         y
@@ -962,7 +990,7 @@ impl Flow<'_> {
             }
             let ends = open.iter().filter(|o| o.0 == r + 1).map(|o| o.1 - y).fold(0.0, f32::max);
             let tall = placed.iter().map(|p| p.2).fold(ends, f32::max);
-            for (start, end, height, c) in placed { self.settle(start, end, s.align, tall, height, c); }
+            for (start, end, height, c) in placed { self.settle(start, end, c.style.own_align.unwrap_or(s.align), tall, height, c); }
             y += tall;
         }
         y
@@ -1169,7 +1197,7 @@ mod tests {
         let doc = marder_html::parse("<style>.outer {position:relative; margin:20px; padding:10px} .abs {position:absolute; left:15px; top:12px; width:120px} .shift {position:relative; left:7px; top:-5px}</style><div class='outer'><div class='abs'>Overlay</div><p>Normal</p><p class='shift'>Shift</p><p>After</p></div>").unwrap();
         let l = layout(&doc, 300.0, &Typeface::fallback());
         let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
-        assert_eq!((run("Overlay").x, run("Overlay").y), (35.0, 32.0));
+        assert_eq!((run("Overlay").x, run("Overlay").y.floor()), (35.0, 33.0));
         assert_eq!(run("Normal").x, 30.0);
         assert_eq!(run("Shift").x, 37.0);
         assert!(run("After").y > run("Shift").y + 5.0);
@@ -1215,9 +1243,9 @@ mod tests {
         assert!(at(&l, "A").y == at(&l, "B").y && at(&l, "C").y > at(&l, "A").y && at(&l, "C").x == 0.0);
     }
     #[test] fn text_flows_around_floating_boxes() {
-        let l = page("<style>.f{float:right;width:100px;height:40px;background:red}.l{float:left}</style><div class=f>F</div><p>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</p>", 200.0);
+        let l = page("<style>.f{float:right;width:100px;height:40px;background:red}.l{float:left}p{margin:0}</style><div class=f>F</div><p>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</p>", 200.0);
         assert_eq!((l.boxes[0].x, at(&l, "F").x), (100.0, 100.0));
-        assert!(at(&l, "aaaa").y == 0.0 && at(&l, "aaaa").x == 0.0);
+        assert!(at(&l, "aaaa").y < 3.0 && at(&l, "aaaa").x == 0.0);
         assert!(l.runs.iter().filter(|r| r.y < 40.0 && r.text != "F").all(|r| r.x + r.width <= 100.0));
         assert!(l.runs.iter().any(|r| r.y > 40.0 && r.x + r.width > 100.0));
         let l = page("<style>li{float:left}</style><ul><li>A</li><li>B</li></ul><p style='clear:both'>C</p>", 200.0);
@@ -1273,7 +1301,7 @@ mod tests {
         let line = 16.0 * 1.45;
         assert!((at(&l, "B").y - at(&l, "A").y - line - 20.0).abs() < 0.1);
         assert_eq!(l.anchors.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["x", "y"]);
-        assert!((l.anchors[0].1 - at(&l, "B").y).abs() < 0.1);
+        assert!((l.anchors[0].1 - at(&l, "B").y).abs() < 2.0);
         assert_eq!(page("<body style='background:#123456'>x", 100.0).background, Some(0x123456));
     }
     #[test] fn broken_and_large_pages_end() {
@@ -1322,5 +1350,20 @@ mod tests {
         assert!(doc.toggle_details(&link) && !show(&doc).runs.iter().any(|r| r.text == "Inside"));
         // A page cannot name such an address itself
         assert_eq!(at(&show(&marder_html::parse("<a href='marder:details/1'>x</a>").unwrap()), "x").href, None);
+    }
+    #[test] fn buttons_hold_pictures_and_center_their_text() {
+        let l = page("<style>body{margin:0}</style><form><button style='height:60px'><b>Go</b></button></form><div style='display:flex;align-items:center;height:100px'><p style='margin:0'>Mid</p><p style='margin:0;align-self:flex-end'>Low</p></div>", 400.0);
+        let middle = |t: &str| at(&l, t).y + at(&l, t).size as f32 * 0.6;
+        assert!((middle("Go") - 30.0).abs() < 3.0, "{}", middle("Go"));
+        assert!(at(&l, "Go").href.as_deref().is_some_and(|h| h.starts_with("marder:field/")));
+        let row = l.boxes[0].y + l.boxes[0].height;
+        assert!((middle("Mid") - row - 50.0).abs() < 4.0, "{} {row}", middle("Mid"));
+        assert!(at(&l, "Low").y > at(&l, "Mid").y + 25.0);
+        let l = page("<div style='min-height:90px;display:flex;flex-direction:column;justify-content:center;background:red'><p style='margin:0'>X</p></div>", 400.0);
+        assert!(l.boxes[0].height == 90.0 && (at(&l, "X").y - 36.0).abs() < 4.0);
+        // Margins of boxes inside of each other are one
+        let l = page("<style>p{margin:20px 0}</style><div style='margin:12px 0;background:red'><div><p>X</p></div></div><p>Y</p>", 400.0);
+        assert_eq!((l.boxes[0].y, l.boxes[0].height), (20.0, 16.0 * 1.45));
+        assert!((at(&l, "Y").y - at(&l, "X").y - 20.0 - 16.0 * 1.45).abs() < 0.1);
     }
 }

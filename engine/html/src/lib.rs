@@ -475,7 +475,8 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             around = picture(attrs).filter(|v| !v.starts_with("data:")).map(|v| (stack.len(), v));
         }
         let mut attrs_kept = others(attrs);
-        attrs_kept.retain(|(n, _)| n != "marder-details");
+        attrs_kept.retain(|(n, _)| n != "marder-details" && n != "marder-field");
+        if let ("button", Some(c)) = (tag.as_str(), &control) { if c.kind == "submit" { attrs_kept.push(("marder-field".into(), format!("marder:field/{}", c.id))); } }
         if tag == "details" { attrs_kept.push(("marder-details".into(), format!("marder:details/{count}"))); }
         let void = matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
         // At the deepest level the content continues in the element around it

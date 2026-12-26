@@ -515,6 +515,11 @@ fn run() -> Result<(), String> {
             return snapshot(page, path, false);
         }
         [flag, url, path] if flag == "--snapshot-url" => { return snapshot(bounded_load(url.clone())?, path, false); }
+        [flag, url, path, width] if flag == "--snapshot-url" => {
+            let mut scene = Scene::new(width.parse::<usize>().unwrap_or(1000).clamp(200, 4000), 900);
+            scene.draw(&mut Browser::new(bounded_load(url.clone())?), &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
         [flag, path] if flag == "--snapshot-browser" => {
             let page = Page::new(include_str!("../../browser-example.html"), "marder:demo".into(), false)?;
             return snapshot(page, path, true);
@@ -531,7 +536,7 @@ fn run() -> Result<(), String> {
             scene.draw(&mut Browser::new(Page::home()), &font());
             return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
-        _ => return Err("Usage: marder-browser [--file PATH | --url HTTPS_URL | --check-url HTTPS_URL | --snapshot-url HTTPS_URL PATH | --snapshot PPM_PATH | --smoke-window]".into()),
+        _ => return Err("Usage: marder-browser [--file PATH | --url HTTPS_URL | --check-url HTTPS_URL | --snapshot-url HTTPS_URL PATH [WIDTH] | --snapshot PPM_PATH | --smoke-window]".into()),
     };
     let font = font();
     let mut window = Window::new("Marder Browser · Experiment", 1000, 720, WindowOptions { resize: true, ..WindowOptions::default() })
@@ -684,7 +689,7 @@ mod tests {
         let html = "<!doctype html><html><head><title>Example Domain</title><style>p{color:red}</style></head><body><h1>Example Domain</h1><p>Text</p><p><a href='https://example.org/info'>More information</a></p></body></html>";
         let page = Page::new(html, "marder:fixture".into(), false).unwrap();
         let rendered = layout_with_images(&page.doc, 800.0, &Typeface::fallback(), &page.dimensions);
-        assert!(rendered.runs.iter().any(|r| r.text == "Example" && r.size == 36));
+        assert!(rendered.runs.iter().any(|r| r.text == "Example" && r.size == 38));
         assert!(rendered.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org/info")));
         assert_eq!(page.title(), "Example Domain");
     }
@@ -702,10 +707,10 @@ mod tests {
         assert_eq!(scene.pixels[299 * 400 + 200], 0xeeeeff);
         // The address names a place at the end of the page
         assert!(scene.scroll > 1000.0 && browser.tab().entry().scroll == scene.scroll);
-        assert!(scene.link_at(5.0, CHROME as f32 + 5.0, false).is_none());
+        assert!(scene.link_at(12.0, CHROME as f32 + 22.0, false).is_none());
         browser.tab_mut().entry_mut().scroll = 0.0;
         scene.draw(&mut browser, &Typeface::fallback());
-        assert_eq!(scene.link_at(5.0, CHROME as f32 + 5.0, false).as_deref(), Some("/next"));
+        assert_eq!(scene.link_at(12.0, CHROME as f32 + 22.0, false).as_deref(), Some("/next"));
         assert_eq!(scene.bar().0, CHROME as f32);
     }
     #[test] fn drawings_and_data_are_images() {
