@@ -108,6 +108,8 @@ pub struct Style {
     pub veil: u8,
     /// The number of the gradient for `Stylesheet::shade`, 0 for none
     pub shade: u16,
+    /// `line-height` in points, it stays the same for letters of another size
+    pub line_points: Option<f32>,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -120,7 +122,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0, shade: 0 }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0, shade: 0, line_points: None }
     }
 }
 impl Style {
@@ -132,7 +134,7 @@ impl Style {
     /// What a child takes over from its parent.
     pub fn inherited(self) -> Self {
         Self { veil: self.veil, color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
-            line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
+            line_points: self.line_points, line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
             uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list: self.list, list_marker: self.list_marker,
             ..Self::default() }
     }
@@ -351,6 +353,7 @@ impl Stylesheet {
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, name, value) in matching.iter().filter(|m| !matches!(m.1, "font-size" | "color")) { set.apply(&mut style, name, value); }
         style.cut = hidden.cut;
+        if let Some(n) = style.line_points { style.line_height = (n / style.size.max(1.0)).clamp(1.0, 12.0); }
         // A small part again and again is a pattern and not a gradient
         if matches!(style.fit, Fit::Size(Some(Width::Pixels(_)), _) | Fit::Size(_, Some(Width::Pixels(_)))) { style.shade = 0; }
         if hidden.letters {
@@ -565,7 +568,7 @@ impl Setter<'_> {
     fn line_height(&self, v: &str, s: &Style) -> Option<f32> {
         if v == "normal" { return Some(1.3); }
         let units = self.units(s.size, Some(s.size));
-        plain(v, units).filter(|n| *n > 0.0).or_else(|| pixels(v, units).map(|n| n / s.size)).map(|n| n.clamp(1.0, 3.0))
+        plain(v, units).filter(|n| *n > 0.0).or_else(|| pixels(v, units).map(|n| n / s.size)).map(|n| n.clamp(1.0, 12.0))
     }
 
     fn tracks(&self, value: &str, s: &Style) -> Option<([Track; 12], usize)> {
@@ -623,7 +626,7 @@ impl Setter<'_> {
         match name {
             "color" => s.color = from.color, "background-image" => { s.picture = from.picture; s.shade = from.shade; } "background" => { s.background = from.background; s.picture = from.picture; s.shade = from.shade; } "background-color" => s.background = from.background,
             "font-size" => s.size = from.size, "font-family" => s.family = from.family, "font-weight" => s.bold = from.bold,
-            "font-style" => s.italic = from.italic, "line-height" => s.line_height = from.line_height,
+            "font-style" => s.italic = from.italic, "line-height" => { s.line_height = from.line_height; s.line_points = from.line_points; }
             "font" => { s.size = from.size; s.family = from.family; s.bold = from.bold; s.italic = from.italic; s.line_height = from.line_height; }
             "text-align" => s.text_align = from.text_align, "text-decoration" | "text-decoration-line" => s.underline = from.underline,
             "text-transform" => s.uppercase = from.uppercase, "white-space" => { s.preformatted = from.preformatted; s.nowrap = from.nowrap; }
@@ -865,12 +868,13 @@ impl Setter<'_> {
             "font-family" => s.family = family(v),
             "font-weight" => s.bold = match v { "bold" | "bolder" => true, "normal" | "lighter" => false, _ => v.parse::<f32>().map_or(s.bold, |n| n >= 600.0) },
             "font-style" => s.italic = v.starts_with("italic") || v.starts_with("oblique"),
-            "line-height" => if let Some(n) = self.line_height(v, s) { s.line_height = n; },
+            "line-height" => if let Some(n) = self.line_height(v, s) { s.line_height = n; s.line_points = if v == "normal" || v.parse::<f32>().is_ok() { None } else { Some(n * s.size) }; },
             "font" => {
                 let parts = split(v, None);
                 let Some(at) = parts.iter().position(|p| self.size(p.split('/').next().unwrap_or("")).is_some() && p.parse::<f32>().is_err()) else { return; };
                 s.size = self.size(parts[at].split('/').next().unwrap_or("")).unwrap_or(s.size);
                 s.line_height = parts[at].split_once('/').and_then(|(_, l)| self.line_height(l, s)).unwrap_or(1.3);
+                s.line_points = None;
                 s.bold = parts[..at].iter().any(|p| matches!(*p, "bold" | "bolder") || p.parse::<f32>().is_ok_and(|n| n >= 600.0));
                 s.italic = parts[..at].iter().any(|p| matches!(*p, "italic" | "oblique"));
                 s.family = family(&parts[at + 1..].join(" "));
@@ -961,6 +965,13 @@ mod tests {
         assert_eq!(child.size, 30.0);
     }
     fn style(css: &str, tag: &str, class: &str) -> Style { Stylesheet::parse(&[css.into()]).compute(&e(tag, None, Some(class)), &[], None, Style::page()) }
+    #[test] fn lines_in_points_keep_their_height() {
+        let sheet = Stylesheet::parse(&["div{line-height:64px} p{font-size:32px} b{line-height:2}".to_owned()]);
+        let e = |tag| Element { tag, id: None, class: None, attrs: &[] };
+        let div = sheet.compute(&e("div"), &[], None, Style::page());
+        let p = sheet.compute(&e("p"), &[e("div")], None, div);
+        assert_eq!((div.line_height, p.line_height, sheet.compute(&e("b"), &[e("div")], None, div).line_height), (4.0, 2.0, 2.0));
+    }
     #[test] fn opacity_reaches_what_is_inside() {
         let sheet = Stylesheet::parse(&["div{opacity:.5;color:#fff} p{opacity:50%;color:rgba(255,0,0,.5)} i{filter:blur(40px);background:red}".to_owned()]);
         let e = |tag| Element { tag, id: None, class: None, attrs: &[] };
