@@ -57,6 +57,23 @@ def main():
                 })();
             """)
             assert empty, "Empty sidebar must link to settings"
+            refreshed = post("/execute/async", args=[], script="""
+                const done = arguments[arguments.length - 1];
+                (async () => {
+                  const preview = document.getElementById("preview");
+                  await browser.storage.local.set({ providerConfigs: [{
+                    name: "Fixture", endpoint: "http://localhost:11434/v1/chat/completions", model: "fixture"
+                  }] });
+                  for (let i = 0; i < 50 && preview.disabled; i++)
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                  const enabled = !preview.disabled;
+                  await browser.storage.local.remove("providerConfigs");
+                  for (let i = 0; i < 50 && !preview.disabled; i++)
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                  done(enabled && preview.disabled);
+                })().catch(() => done(false));
+            """)
+            assert refreshed, "Open sidebar must refresh when providers change"
             post("/url", url=base + "settings.html")
             saved = post("/execute/async", args=[], script="""
                 const done = arguments[arguments.length - 1];

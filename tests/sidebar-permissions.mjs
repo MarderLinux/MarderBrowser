@@ -9,7 +9,7 @@ const script = (await readFile(new URL("../ai/sidebar/sidebar.js", import.meta.u
 
 function fixture(configs = []) {
   const nodes = new Map(), removed = [];
-  let activated, updated, reply, permissionRequest;
+  let activated, updated, reply, permissionRequest, storageChanged;
   let tab = { id: 1, url: "https://example.org/page" };
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, {
@@ -28,19 +28,40 @@ function fixture(configs = []) {
       remove: async value => { removed.push(value); } },
     runtime: { sendMessage: async () => reply ? reply() : ({ ...tab, title: "Page", text: "Text" }),
       getURL: value => value },
-    storage: { local: { get: async () => ({ providerConfigs: configs }) } },
+    storage: { local: { get: async () => ({ providerConfigs: configs }) },
+      onChanged: { addListener: fn => { storageChanged = fn; } } },
   };
   runInNewContext(script, { browser, URL, hostPattern, destination, grantPattern,
     preview: options => ({ url: options.endpoint, body: "request", cancel() {} }),
     localize() {}, t: key => key,
     displayError: error => error.message,
-    document: { getElementById: node, createElement: node } });
+    document: { getElementById: node, createElement: () => ({}) } });
   return { node, removed, activate: id => activated({ tabId: id }),
+    changeConfigs: values => { configs = values; storageChanged({ providerConfigs: {} }, "local"); },
     update: (...args) => updated(...args), setReply: fn => { reply = fn; },
     setPermissionRequest: fn => { permissionRequest = fn; },
     capture: () => node("capture").handlers.click(),
     preview: () => node("preview").handlers.click(), discard: () => node("discard").handlers.click() };
 }
+
+test("provider changes refresh the open sidebar and disable preview when empty", async () => {
+  const first = "https://first.example/v1/chat/completions";
+  const second = "https://second.example/v1/chat/completions";
+  const f = fixture();
+  await new Promise(setImmediate);
+  assert.equal(f.node("preview").disabled, true);
+  f.changeConfigs([{ endpoint: first, model: "one" }, { endpoint: second, model: "two" }]);
+  await new Promise(setImmediate);
+  assert.equal(f.node("preview").disabled, false);
+  assert.deepEqual(f.node("provider").options.map(option => option.value), [first, second]);
+  f.node("provider").value = second;
+  f.changeConfigs([{ endpoint: second, model: "updated" }]);
+  await new Promise(setImmediate);
+  assert.equal(f.node("provider").value, second);
+  f.changeConfigs([]);
+  await new Promise(setImmediate);
+  assert.equal(f.node("preview").disabled, true);
+});
 
 test("switching tabs clears the page and releases its permission", async () => {
   const f = fixture();

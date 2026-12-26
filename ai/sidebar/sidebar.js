@@ -255,6 +255,7 @@ browser.tabs.onUpdated.addListener((tabId, change) => {
 async function providers() {
   const data = await browser.storage.local.get("providerConfigs");
   const configs = data.providerConfigs || [];
+  const selected = endpoint.value;
   endpoint.replaceChildren();
   for (const item of configs) {
     try {
@@ -271,8 +272,18 @@ async function providers() {
     option.textContent = t("noProviders");
     endpoint.append(option);
     $("preview").disabled = true;
+  } else {
+    if (Array.from(endpoint.options).some(option => option.value === selected)) endpoint.value = selected;
+    $("preview").disabled = false;
   }
 }
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.providerConfigs) {
+    clearDraft();
+    providers().catch(error => { status.textContent = displayError(error); });
+  }
+});
 
 updatePrompt();
 refreshTab();
