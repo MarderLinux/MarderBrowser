@@ -8,6 +8,13 @@ use sheet::{declarations, Declaration, Rule};
 use value::{color, pixels, plain, split, Units};
 pub use value::Media;
 
+/// A gradient. Every stop has a place, None for between its neighbours, and a color.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shade { pub radial: bool, pub way: Way, pub stops: Vec<(Option<Width>, u32)> }
+/// Where a gradient goes: degrees from the top, or to a side or corner of the box
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way { Angle(f32), Side(f32, f32) }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
     Block, Inline, InlineBlock, Flex, Grid, Table, None,
@@ -99,6 +106,8 @@ pub struct Style {
     pub object: Fit,
     /// How much of what is behind the element is seen through it because of `opacity`, up to 255
     pub veil: u8,
+    /// The number of the gradient for `Stylesheet::shade`, 0 for none
+    pub shade: u16,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -111,7 +120,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0 }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0, shade: 0 }
     }
 }
 impl Style {
@@ -186,6 +195,7 @@ impl Scope {
 /// their place in memory, so it must not live longer than the document.
 #[derive(Default)]
 pub struct Stylesheet {
+    shades: RefCell<Vec<Rc<Shade>>>,
     rules: Vec<Rule>, media: Media,
     by_id: HashMap<String, Vec<u32>>, by_class: HashMap<String, Vec<u32>>, by_tag: HashMap<String, Vec<u32>>, by_attribute: HashMap<String, Vec<u32>>, others: Vec<u32>,
     root: Cell<Option<f32>>,
@@ -293,6 +303,7 @@ impl Stylesheet {
         Some((style, text))
     }
 
+    pub fn shade(&self, number: u16) -> Option<Rc<Shade>> { self.shades.borrow().get((number as usize).checked_sub(1)?).cloned() }
     /// The address of a background picture or a shape.
     pub fn picture(&self, number: u16) -> Option<Rc<str>> { self.pictures.borrow().get((number as usize).checked_sub(1)?).cloned() }
     pub fn areas(&self, style: &Style) -> Option<Areas> { self.areas.borrow().get((style.grid_areas as usize).checked_sub(1)?).cloned() }
@@ -335,12 +346,20 @@ impl Stylesheet {
         let mut hidden = Hidden::default();
         let root = self.root.get().unwrap_or(parent.size);
         // Relative box lengths use the final font size regardless of declaration order.
-        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures, texts: &self.texts };
+        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures, texts: &self.texts, shades: &self.shades };
         for (_, name, value) in matching.iter().filter(|m| matches!(m.1, "font-size" | "font" | "color")) { set.apply(&mut style, name, value); }
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, name, value) in matching.iter().filter(|m| !matches!(m.1, "font-size" | "color")) { set.apply(&mut style, name, value); }
         style.cut = hidden.cut;
-        if hidden.blurred { (style.background, style.picture) = (None, 0); }
+        // A small part again and again is a pattern and not a gradient
+        if matches!(style.fit, Fit::Size(Some(Width::Pixels(_)), _) | Fit::Size(_, Some(Width::Pixels(_)))) { style.shade = 0; }
+        if hidden.letters {
+            // The background is only inside of the letters
+            let first = self.shade(style.shade).and_then(|s| s.stops.iter().map(|s| s.1).find(|c| c >> 24 < 128)).or(style.background);
+            if let Some(c) = first { style.color = c; }
+            (style.background, style.shade) = (None, 0);
+        }
+        if hidden.blurred { (style.background, style.picture, style.shade) = (None, 0, 0); }
         if hidden.is(&style) { style.display = Display::None; }
         style
     }
@@ -374,7 +393,7 @@ fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool, blurred: bool }
+struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool, blurred: bool, letters: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
         self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
@@ -503,7 +522,7 @@ fn lines(from: &str, to: &str) -> (u8, u8) {
     }
 }
 
-struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>>, pictures: &'a RefCell<Vec<Rc<str>>>, texts: &'a RefCell<Vec<Rc<str>>> }
+struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>>, pictures: &'a RefCell<Vec<Rc<str>>>, texts: &'a RefCell<Vec<Rc<str>>>, shades: &'a RefCell<Vec<Rc<Shade>>> }
 
 impl Setter<'_> {
     fn units(&self, em: f32, percent: Option<f32>) -> Units { Units { em, root: self.root, media: self.media, percent } }
@@ -602,7 +621,7 @@ impl Setter<'_> {
     /// Takes one property over from another style, for `inherit`, `initial` and their relatives.
     fn copy(s: &mut Style, from: &Style, name: &str) {
         match name {
-            "color" => s.color = from.color, "background-image" => s.picture = from.picture, "background" => { s.background = from.background; s.picture = from.picture; } "background-color" => s.background = from.background,
+            "color" => s.color = from.color, "background-image" => { s.picture = from.picture; s.shade = from.shade; } "background" => { s.background = from.background; s.picture = from.picture; s.shade = from.shade; } "background-color" => s.background = from.background,
             "font-size" => s.size = from.size, "font-family" => s.family = from.family, "font-weight" => s.bold = from.bold,
             "font-style" => s.italic = from.italic, "line-height" => s.line_height = from.line_height,
             "font" => { s.size = from.size; s.family = from.family; s.bold = from.bold; s.italic = from.italic; s.line_height = from.line_height; }
@@ -630,6 +649,34 @@ impl Setter<'_> {
         if address.is_empty() || address.starts_with('#') || address.len() > if address.starts_with("data:") { 262_144 } else { 2048 } { return 0; }
         let mut all = self.pictures.borrow_mut();
         let i = all.iter().position(|a| **a == *address).unwrap_or_else(|| { all.push(address.into()); all.len() - 1 });
+        if i < 60_000 { i as u16 + 1 } else { 0 }
+    }
+    /// Reads a gradient and returns its number, 0 when it cannot be painted.
+    fn gradient(&self, v: &str, current: u32, em: f32) -> u16 {
+        let Some((name, inside)) = v.split_once('(').and_then(|(n, r)| Some((n.trim_start_matches("-webkit-"), r.strip_suffix(')')?))) else { return 0; };
+        if !matches!(name, "linear-gradient" | "radial-gradient") { return 0; }
+        let mut shade = Shade { radial: name == "radial-gradient", way: Way::Angle(180.0), stops: Vec::new() };
+        for (i, part) in split(inside, Some(',')).into_iter().enumerate() {
+            let words = split(part.trim(), None);
+            let Some(first) = words.first() else { continue; };
+            if let Some((c, alpha)) = color(first, current) {
+                let c = clear(c, alpha);
+                let places: Vec<Width> = words[1..].iter().filter_map(|w| if let Some(n) = w.strip_suffix('%') { n.parse().ok().map(Width::Percent) } else { self.length(w, em).map(Width::Pixels) }).collect();
+                if places.is_empty() { shade.stops.push((None, c)); }
+                shade.stops.extend(places.into_iter().map(|p| (Some(p), c)));
+            } else if i == 0 && !shade.radial {
+                if *first == "to" {
+                    let side = |a, b| words[1..].iter().find_map(|w| if *w == a { Some(-1.0) } else if *w == b { Some(1.0) } else { None }).unwrap_or(0.0);
+                    shade.way = Way::Side(side("left", "right"), side("top", "bottom"));
+                } else {
+                    let turn = |end: &str, full: f32| first.strip_suffix(end).and_then(|n| n.parse::<f32>().ok()).map(|n| n * 360.0 / full);
+                    if let Some(n) = turn("deg", 360.0).or(turn("grad", 400.0)).or(turn("rad", std::f32::consts::TAU)).or(turn("turn", 1.0)) { shade.way = Way::Angle(n); }
+                }
+            }
+        }
+        if shade.stops.len() < 2 || shade.stops.len() > 64 { return 0; }
+        let mut all = self.shades.borrow_mut();
+        let i = all.iter().position(|a| **a == shade).unwrap_or_else(|| { all.push(Rc::new(shade)); all.len() - 1 });
         if i < 60_000 { i as u16 + 1 } else { 0 }
     }
     fn fit(&self, v: &str, em: f32) -> Option<Fit> {
@@ -687,13 +734,10 @@ impl Setter<'_> {
                 if name == "background" { (s.fit, s.tile, s.spot) = (Fit::Natural, [true; 2], [Width::Percent(0.0); 2]); if s.picture > 0 { self.placing(s, v); } }
                 let layer = split(v, Some(',')).last().copied().unwrap_or(v);
                 let plain = split(layer, None).iter().find_map(|p| self.paint(p, s));
-                // The first color of a gradient stands for all of it
-                let gradient = || split(v, None).iter().filter(|p| p.contains("gradient(")).find_map(|p| {
-                    let inside = p.split_once('(')?.1.strip_suffix(')')?;
-                    split(inside, Some(',')).iter().find_map(|stop| self.paint(split(stop, None).first()?, s))
-                });
-                if let Some(c) = plain.or_else(gradient) { s.background = c; } else if name == "background" { s.background = None; }
+                s.shade = split(v, Some(',')).iter().flat_map(|l| split(l, None)).find(|p| p.contains("gradient(")).map_or(0, |p| self.gradient(p, s.color, em));
+                if let Some(c) = plain { s.background = c; } else if name == "background" { s.background = None; }
             }
+            "background-clip" | "-webkit-background-clip" => self.hidden.letters = v.contains("text"),
             "display" => { s.inline = matches!(v, "inline-flex" | "inline-grid"); match v {
                 "block" | "flow-root" | "list-item" | "table-row" | "table-cell" | "table-caption" | "table-row-group" | "-webkit-box" => s.display = Display::Block,
                 "inline" => s.display = Display::Inline,
@@ -942,7 +986,12 @@ mod tests {
         assert_eq!((s.border, s.borders, s.border_color), (0.0, [0.0, 0.0, 2.0, 0.0], 0xff0000));
         assert_eq!((s.flex_grow, s.radius), (1.0, 999.0));
         assert_eq!(style("p{background:url(x.png) no-repeat #eee}", "p", "").background, Some(0xeeeeee));
-        assert_eq!(style("p{background:linear-gradient(90deg, #111 10%, #222)}", "p", "").background, Some(0x111111));
+        let sheet = Stylesheet::parse(&["p{background:linear-gradient(to right, #111 10%, rgba(2,2,2,0) 20px, red),#eee} b{background:linear-gradient(.25turn,#123456,red);-webkit-background-clip:text;color:transparent}".to_owned()]);
+        let e = |tag| Element { tag, id: None, class: None, attrs: &[] };
+        let p = sheet.compute(&e("p"), &[], None, Style::page());
+        assert_eq!((p.background, sheet.shade(p.shade).unwrap().as_ref()), (Some(0xeeeeee), &Shade { radial: false, way: Way::Side(1.0, 0.0), stops: vec![(Some(Width::Percent(10.0)), 0x111111), (Some(Width::Pixels(20.0)), 0xff020202), (None, 0xff0000)] }));
+        let b = sheet.compute(&e("b"), &[], None, Style::page());
+        assert_eq!((b.color, b.background, b.shade), (0x123456, None, 0));
         assert_eq!(style("p{background:rgba(0,0,0,.5)}", "p", "").background, Some(0x80000000));
         assert_eq!(style("p{max-width:calc(100% - 110px);width:50%}", "p", "").max_width, Some(Width::Percent(90.0)));
     }
