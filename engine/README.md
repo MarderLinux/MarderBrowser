@@ -82,6 +82,8 @@ Text and search fields can be edited over the page. Enter saves the field and su
 
 Use Ctrl+F to search the current page. Enter advances to the next match. Drag over text to select words, then press Ctrl+C to copy. Ctrl+A selects the page text. Middle-click a link to open it in a new tab.
 
+Use Ctrl+mouse wheel or Ctrl+plus/minus to zoom web pages. Ctrl+0 restores 100%. The supported range is 75% to 200%.
+
 Ctrl+D adds or removes the current HTTPS address from bookmarks. Saved links appear on the home page. Bookmarks are stored in the user's application data directory. HTML documents support UTF-8, UTF-16 with a byte order mark and Windows-1252, including common Latin-1 labels.
 
 ## Session cookies

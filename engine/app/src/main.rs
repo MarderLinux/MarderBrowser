@@ -578,6 +578,7 @@ fn background_at(width: usize, height: usize, hour: u32) -> Vec<u32> {
 
 struct Scene {
     width: usize, height: usize, hour: u32, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32,
+    zoom: f32,
     /// The page and the state of its fields that the layout is for
     laid: Option<(u64, u64)>,
     hover: Option<String>,
@@ -601,14 +602,38 @@ fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, brows
     let caret = left + font.measure(&browser.editor.before_caret(), run.size) as i32;
     if caret < left + width - 8 { c.round_rect(caret, top, 2, run.size as i32 + 3, 0, 0xffc46b, 255); }
 }
+
+fn paint_contents(c: &mut Canvas<'_>, font: &Typeface, page: &Page, browser: &Browser, layout: &Layout,
+    top: i32, show_marks: bool, hits: &[usize], index: usize, selection: Option<(usize, usize)>) {
+    layout.paint(c, font, 0, top, |image, c, x, y| draw_picture(page, image, c, x, y));
+    if show_marks {
+        if let Some((a, b)) = selection {
+            for r in layout.runs.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
+                c.round_rect(r.x as i32, top + r.y as i32, r.width as i32, r.size as i32 + 3, 2, 0x996c8d, 90);
+            }
+        }
+        if let Some(run) = hits.get(index).and_then(|&i| layout.runs.get(i)) {
+            c.round_rect(run.x as i32, top + run.y as i32, run.width as i32, run.size as i32 + 3, 2, 0xffc46b, 85);
+        }
+    }
+    draw_field_editor(c, font, layout, browser, 0, top);
+}
 impl Scene {
+    fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = (zoom.clamp(0.75, 2.0) * 100.0).round() / 100.0;
+        self.laid = None;
+        self.selection = None;
+        self.find_hits.clear();
+        self.find_query.clear();
+    }
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, laid: None, hover: None,
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, zoom: 1.0, laid: None, hover: None,
             find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None }
     }
     fn run_at(&self, x: f32, y: f32) -> Option<usize> {
-        let y = y - CHROME as f32 + self.scroll;
+        let x = x / self.zoom;
+        let y = (y - CHROME as f32) / self.zoom + self.scroll;
         self.layout.runs.iter().enumerate().find(|(_, r)| x >= r.x && x <= r.x + r.width &&
             y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45).map(|(i, _)| i)
     }
@@ -683,10 +708,10 @@ impl Scene {
     /// A page of the web uses the whole window. It is only laid out again when something has changed.
     fn draw_page(&mut self, page: &Page, browser: &mut Browser, font: &Typeface) {
         let (w, h) = (self.width as i32, self.height as i32);
-        let view = (h - CHROME).max(1) as f32;
+        let view = (h - CHROME).max(1) as f32 / self.zoom;
         let key = (page.id, browser.form_state());
         if self.laid != Some(key) {
-            let media = Media { width: (w - BAR).max(40) as f32, height: view, dark: false };
+            let media = Media { width: (w - BAR).max(40) as f32 / self.zoom, height: view, dark: false };
             self.layout = layout_page(&page.doc, media, font, &page.dimensions);
             // A new page begins at the place that its address names
             if self.laid.is_none_or(|old| old.0 != page.id) && self.scroll == 0.0 {
@@ -697,24 +722,28 @@ impl Scene {
         self.scroll = self.scroll.clamp(0.0, (self.layout.height + 24.0 - view).max(0.0));
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let (bar_top, bar_length) = self.bar();
-        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
-        c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
-        self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
-        if self.find_page == page.id {
-            if let Some((a, b)) = self.selection {
-                for r in self.layout.runs.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
-                    c.round_rect(r.x as i32, CHROME + r.y as i32 - self.scroll as i32,
-                        r.width as i32, r.size as i32 + 3, 2, 0x996c8d, 90);
+        if self.find_page != page.id { self.selection = None; }
+        if self.zoom == 1.0 {
+            let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
+            c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
+            paint_contents(&mut c, font, page, browser, &self.layout, CHROME - self.scroll as i32,
+                self.find_page == page.id, &self.find_hits, self.find_index, self.selection);
+        } else {
+            let vw = ((w as f32 / self.zoom).ceil() as usize).max(1);
+            let vh = (view.ceil() as usize).max(1);
+            let mut pixels = vec![self.layout.background.unwrap_or(0xffffff); vw * vh];
+            let mut canvas = Canvas::new(&mut pixels, vw, vh, 0, vh as i32);
+            paint_contents(&mut canvas, font, page, browser, &self.layout, -(self.scroll as i32),
+                self.find_page == page.id, &self.find_hits, self.find_index, self.selection);
+            for y in 0..(h - CHROME).max(0) as usize {
+                let sy = ((y as f32 / self.zoom) as usize).min(vh - 1);
+                for x in 0..self.width {
+                    let sx = ((x as f32 / self.zoom) as usize).min(vw - 1);
+                    self.pixels[(y + CHROME as usize) * self.width + x] = pixels[sy * vw + sx];
                 }
             }
-        } else { self.selection = None; }
-        if self.find_page == page.id {
-            if let Some(run) = self.find_hits.get(self.find_index).and_then(|&i| self.layout.runs.get(i)) {
-                c.round_rect(run.x as i32, CHROME + run.y as i32 - self.scroll as i32,
-                    run.width as i32, run.size as i32 + 3, 2, 0xffc46b, 85);
-            }
         }
-        draw_field_editor(&mut c, font, &self.layout, browser, 0, CHROME - self.scroll as i32);
+        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         if self.layout.height + 24.0 > view {
             c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
             c.round_rect(w - BAR + 2, bar_top as i32, BAR - 4, bar_length as i32, 4, 0x6b5870, 220);
@@ -730,10 +759,11 @@ impl Scene {
 
     /// Where the bar for scrolling begins and how long it is.
     fn bar(&self) -> (f32, f32) {
-        let view = (self.height as f32 - CHROME as f32).max(1.0);
+        let view = (self.height as f32 - CHROME as f32).max(1.0) / self.zoom;
+        let screen = view * self.zoom;
         let all = (self.layout.height + 24.0).max(view);
-        let length = (view * view / all).max(30.0).min(view);
-        (CHROME as f32 + (view - length) * (self.scroll / (all - view).max(1.0)).clamp(0.0, 1.0), length)
+        let length = (screen * view / all).max(30.0).min(screen);
+        (CHROME as f32 + (screen - length) * (self.scroll / (all - view).max(1.0)).clamp(0.0, 1.0), length)
     }
 
     /// The height of the element with this id. The name may come from an address.
@@ -746,8 +776,9 @@ impl Scene {
     fn link_at(&self, x: f32, y: f32, home: bool) -> Option<String> {
         if y < CHROME as f32 { return None; }
         let margin = 32.min(self.width as i32 / 12).max(8) as f32;
-        let (left, top) = if home { (margin + 24.0, CHROME as f32 - self.scroll + 203.0) } else { (0.0, CHROME as f32 - self.scroll) };
-        self.layout.link_at(x - left, y - top).map(str::to_owned)
+        let (x, y) = if home { (x - margin - 24.0, y - CHROME as f32 + self.scroll - 203.0) }
+            else { (x / self.zoom, (y - CHROME as f32) / self.zoom + self.scroll) };
+        self.layout.link_at(x, y).map(str::to_owned)
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
         if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {
@@ -899,7 +930,12 @@ fn run() -> Result<(), String> {
         let typed: String = input.borrow_mut().drain(..).collect();
         if pressed_key(Key::Escape) {
             if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
-        } else if ctrl && pressed_key(Key::D) { browser.bookmark(); dirty = true; }
+        } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Equal) || pressed_key(Key::NumPadPlus)) {
+            scene.set_zoom(scene.zoom + 0.25); dirty = true;
+        } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Minus) || pressed_key(Key::NumPadMinus)) {
+            scene.set_zoom(scene.zoom - 0.25); dirty = true;
+        } else if ctrl && pressed_key(Key::Key0) { scene.set_zoom(1.0); dirty = true; }
+        else if ctrl && pressed_key(Key::D) { browser.bookmark(); dirty = true; }
         else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
         else if ctrl && pressed_key(Key::F) {
             browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
@@ -954,7 +990,7 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0);
+            let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0) / if browser.tab().entry().page.home { 1.0 } else { scene.zoom };
             let again = |key| window.is_key_pressed(key, KeyRepeat::Yes);
             let way = if again(Key::PageDown) || again(Key::Space) { view } else if again(Key::PageUp) { -view }
                 else if again(Key::Down) { 56.0 } else if again(Key::Up) { -56.0 }
@@ -963,12 +999,19 @@ fn run() -> Result<(), String> {
         }
         let (w, h) = window.get_size();
         if w == 0 || h == 0 || w > 4096 || h > 4096 { window.update(); continue; }
-        if (w, h) != (scene.width, scene.height) { scene = Scene::new(w, h); dirty = true; }
+        if (w, h) != (scene.width, scene.height) {
+            let zoom = scene.zoom; scene = Scene::new(w, h); scene.set_zoom(zoom); dirty = true;
+        }
         if let Some((_, dy)) = window.get_scroll_wheel() {
-            let tab = browser.tab().id;
-            let base = wheel_target.filter(|(id, _)| *id == tab).map_or(browser.tab().entry().scroll, |(_, y)| y);
-            let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32)).max(0.0);
-            wheel_target = Some((tab, (base - dy * 64.0).clamp(0.0, max)));
+            if ctrl && !browser.tab().entry().page.home {
+                if dy != 0.0 { scene.set_zoom(scene.zoom + dy.signum() * 0.25); wheel_target = None; dirty = true; }
+            } else {
+                let tab = browser.tab().id;
+                let base = wheel_target.filter(|(id, _)| *id == tab).map_or(browser.tab().entry().scroll, |(_, y)| y);
+                let zoom = if browser.tab().entry().page.home { 1.0 } else { scene.zoom };
+                let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32) / zoom).max(0.0);
+                wheel_target = Some((tab, (base - dy * 64.0 / zoom).clamp(0.0, max)));
+            }
         }
         if let Some((tab, target)) = wheel_target {
             if browser.tab().id != tab || dragging { wheel_target = None; }
@@ -1020,7 +1063,7 @@ fn run() -> Result<(), String> {
                 let view = (h as f32 - CHROME as f32).max(1.0);
                 let (_, length) = scene.bar();
                 let part = ((y - CHROME as f32 - length / 2.0) / (view - length).max(1.0)).clamp(0.0, 1.0);
-                browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view).max(0.0); dirty = true;
+                browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view / scene.zoom).max(0.0); dirty = true;
             } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
                 else if let Some(Some(link)) = over {
@@ -1051,6 +1094,18 @@ mod tests {
         assert_eq!(document_text(b"\x80", Some("text/html; charset=ISO-8859-1")), "€");
         assert_eq!(document_text(&[0xff, 0xfe, 0x41, 0, 0xe4, 0], Some("text/html; charset=windows-1252")), "Aä");
         assert_eq!(document_text("Grüße".as_bytes(), None), "Grüße");
+    }
+    #[test] fn zoom_preserves_link_hit_testing_and_limits() {
+        let page = Page::new("<p><a href='/next'>Next</a></p>", "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        let mut scene = Scene::new(400, 300);
+        scene.set_zoom(3.0);
+        assert_eq!(scene.zoom, 2.0);
+        scene.draw(&mut browser, &Typeface::fallback());
+        let run = scene.layout.runs.iter().find(|r| r.href.as_deref() == Some("/next")).unwrap();
+        assert_eq!(scene.link_at((run.x + 2.0) * 2.0, CHROME as f32 + (run.y + 2.0) * 2.0, false).as_deref(), Some("/next"));
+        scene.set_zoom(0.1);
+        assert_eq!(scene.zoom, 0.75);
     }
     use super::*;
     #[test] fn page_search_cycles_and_selection_copies() {
