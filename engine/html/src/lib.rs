@@ -34,6 +34,34 @@ pub struct Form {
     pub action: String, pub method: String, pub fields: Vec<FormData>,
 }
 
+impl Form {
+    pub fn get_query(&self, edits: &[(usize, String)], submit: Option<usize>) -> Option<String> {
+        if self.method != "get" { return None; }
+        fn encode(value: &str) -> String {
+            let mut out = String::new();
+            for b in value.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
+                    b' ' => out.push('+'),
+                    _ => { use std::fmt::Write; let _ = write!(out, "%{b:02X}"); }
+                }
+            }
+            out
+        }
+        let mut pairs = Vec::new();
+        for (i, field) in self.fields.iter().enumerate() {
+            if field.kind == "submit" && submit != Some(i) { continue; }
+            let value = if matches!(field.kind.as_str(), "text" | "search") {
+                edits.iter().find(|(index, _)| *index == i).map(|(_, v)| v.as_str()).unwrap_or(&field.value)
+            } else { &field.value };
+            if value.len() > 4096 || field.name.len() > 1024 { return None; }
+            pairs.push(format!("{}={}", encode(&field.name), encode(value)));
+        }
+        let query = pairs.join("&");
+        (query.len() <= 8192).then_some(query)
+    }
+}
+
 impl Document {
     pub fn forms(&self) -> Vec<Form> {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
@@ -256,6 +284,15 @@ pub fn parse(input: &str) -> Result<Document, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn get_forms_encode_edits_and_selected_submit() {
+        let d = parse("<form><input name='q' value='old'><input type='hidden' name='lang' value='de'><button name='go' value='yes'>Go</button><button name='other' value='no'>Other</button></form>").unwrap();
+        let form = &d.forms()[0];
+        assert_eq!(form.get_query(&[(0, "Grüße & Wald".into())], Some(2)).as_deref(),
+            Some("q=Gr%C3%BC%C3%9Fe+%26+Wald&lang=de&go=yes"));
+        let post = Form { method: "post".into(), ..form.clone() };
+        assert!(post.get_query(&[], None).is_none());
+        assert!(form.get_query(&[(0, "x".repeat(4097))], None).is_none());
+    }
     #[test] fn reads_form_controls_without_passwords_or_disabled_fields() {
         let d = parse("<form action='/search' method='GET'><input name='q' value='hello'><input type='hidden' name='lang' value='de'><input type='password' name='secret'><input disabled name='off'><button name='go' value='1'>Go</button></form>").unwrap();
         let forms = d.forms();
