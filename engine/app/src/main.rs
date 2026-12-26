@@ -10,7 +10,8 @@ mod browser;
 mod chrome;
 use browser::Browser;
 const CHROME: i32 = 112;
-const HOME: &str = "<h2>Dein Platz zum Entdecken</h2><p>Willkommen im Marder Browser. Dieser Browser ist ein Experiment mit einem eigenen HTML-Kern.</p><p>Öffne eine lokale HTML-Datei oder eine HTTPS-Adresse über die Startoptionen. Der Röntgenblick und weitere Funktionen folgen.</p>";
+const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><p>Gib oben eine HTTPS-Adresse ein.</p>";
 const DAY: &[u8] = include_bytes!("../../assets/Forest.jpg");
 const EVENING: &[u8] = include_bytes!("../../assets/Ember.jpg");
 const NIGHT: &[u8] = include_bytes!("../../assets/Night.jpg");
@@ -20,17 +21,18 @@ fn font() -> Typeface {
     let mut font = Typeface::fallback();
     for path in [
         "C:/Windows/Fonts/segoeui.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
     ] {
         if let Ok(bytes) = fs::read(path) { font = Typeface::from_bytes(&bytes); break; }
     }
     for (family, bold, paths) in [
-        (Family::Sans, true, ["C:/Windows/Fonts/segoeuib.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]),
-        (Family::Serif, false, ["C:/Windows/Fonts/georgia.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]),
-        (Family::Serif, true, ["C:/Windows/Fonts/georgiab.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]),
-        (Family::Mono, false, ["C:/Windows/Fonts/consola.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]),
-        (Family::Mono, true, ["C:/Windows/Fonts/consolab.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"]),
+        (Family::Sans, true, ["C:/Windows/Fonts/segoeuib.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]),
+        (Family::Serif, false, ["C:/Windows/Fonts/georgia.ttf", "/usr/share/fonts/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]),
+        (Family::Serif, true, ["C:/Windows/Fonts/georgiab.ttf", "/usr/share/fonts/dejavu/DejaVuSerif-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]),
+        (Family::Mono, false, ["C:/Windows/Fonts/consola.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]),
+        (Family::Mono, true, ["C:/Windows/Fonts/consolab.ttf", "/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"]),
     ] {
         for path in paths {
             if let Ok(bytes) = fs::read(path) { font.add_variant(family, bold, &bytes); break; }
@@ -47,22 +49,24 @@ fn https(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn fetch(input: &str) -> Result<(String, String), String> {
-    fetch_scoped(input, None, marder_html::MAX_BYTES)
+fn remaining(deadline: Instant) -> Result<Duration, String> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        .ok_or_else(|| "Page load timed out".into())
 }
 
-fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize) -> Result<(String, String), String> {
-    let (bytes, address) = fetch_bytes(input, origin, limit)?;
+fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(String, String), String> {
+    let (bytes, address) = fetch_bytes(input, origin, limit, deadline)?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), address))
 }
 
-fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize) -> Result<(Vec<u8>, String), String> {
-    let timeout = if origin.is_some() { 5 } else { 15 };
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).redirects(0).build();
+fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
     let mut url = https(input)?;
     for _ in 0..6 {
-        if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin stylesheet blocked".into()); }
+        if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
+        let timeout = remaining(deadline)?.min(if origin.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
+        let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
         let response = agent.get(url.as_str()).call().map_err(|_| "HTTPS request failed".to_string())?;
+        remaining(deadline)?;
         if (300..400).contains(&response.status()) {
             let location = response.header("Location").ok_or("Missing redirect address")?;
             url = https(url.join(location).map_err(|_| "Invalid redirect")?.as_str())?;
@@ -71,10 +75,30 @@ fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize) -> Result<(Vec<u
         let mut bytes = Vec::new();
         response.into_reader().take((limit + 1) as u64)
             .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
+        remaining(deadline)?;
         if bytes.len() > limit { return Err("Response is too large".into()); }
         return Ok((bytes, url.to_string()));
     }
     Err("Too many redirects".into())
+}
+
+fn load_url(address: &str) -> Result<Page, String> {
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let (html, address) = fetch_scoped(address, None, marder_html::MAX_BYTES, deadline)?;
+    let page = Page::new_until(&html, address, false, deadline)?;
+    remaining(deadline)?;
+    Ok(page)
+}
+
+// DNS resolution may outlive socket timeouts. The caller never waits for the worker after the deadline.
+fn bounded<T: Send + 'static>(timeout: Duration, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(work()); });
+    rx.recv_timeout(timeout).map_err(|_| "Page load timed out".to_string())?
+}
+
+fn bounded_load(address: String) -> Result<Page, String> {
+    bounded(LOAD_TIMEOUT, move || load_url(&address))
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
@@ -117,6 +141,9 @@ struct Page {
 }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
+        Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT)
+    }
+    fn new_until(html: &str, address: String, home: bool, deadline: Instant) -> Result<Self, String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let base = https(&address).ok();
         let mut loaded = 0;
@@ -128,7 +155,7 @@ impl Page {
                 StyleSource::Link(link) if loaded < 8 => {
                     loaded += 1;
                     base.as_ref().and_then(|b| b.join(&link).ok())
-                        .and_then(|u| fetch_scoped(u.as_str(), base.as_ref(), 65_536).ok())
+                        .and_then(|u| fetch_scoped(u.as_str(), base.as_ref(), 65_536, deadline).ok())
                         .map(|(css, _)| css)
                 }
                 _ => None,
@@ -149,7 +176,7 @@ impl Page {
         for src in sources {
             let bytes = if src == "marder:logo" { Some(LOGO.to_vec()) }
                 else { base.as_ref().and_then(|b| b.join(&src).ok())
-                    .and_then(|u| fetch_bytes(u.as_str(), base.as_ref(), 4 * 1024 * 1024).ok())
+                    .and_then(|u| fetch_bytes(u.as_str(), base.as_ref(), 4 * 1024 * 1024, deadline).ok())
                     .map(|(bytes, _)| bytes) };
             if let Some(pic) = bytes.as_deref().and_then(Picture::decode) {
                 if decoded_bytes + pic.rgba.len() > 8 * 1024 * 1024 { continue; }
@@ -187,31 +214,39 @@ impl Page {
 }
 
 fn background(width: usize, height: usize) -> Vec<u32> {
-    let hour = Local::now().hour();
+    background_at(width, height, Local::now().hour())
+}
+
+fn background_at(width: usize, height: usize, hour: u32) -> Vec<u32> {
+    let night = !(6..21).contains(&hour);
     let bytes = if (6..17).contains(&hour) { DAY } else if (17..21).contains(&hour) { EVENING } else { NIGHT };
     let mut pixels = vec![0x251a2b; width * height];
     if let Ok(reader) = ImageReader::new(io::Cursor::new(bytes)).with_guessed_format() {
         if let Ok(img) = reader.decode() {
             let (iw, ih) = (img.width() as usize, img.height() as usize);
-            let scale = (width as f64 / iw as f64).max(height as f64 / ih as f64);
-            let (ox, oy) = ((iw as f64 * scale - width as f64) / 2.0, (ih as f64 * scale - height as f64) / 2.0);
+            let top = (CHROME as usize).min(height);
+            let content_height = (height - top).max(1);
+            let scale = (width as f64 / iw as f64).max(content_height as f64 / ih as f64);
+            let (ox, oy) = ((iw as f64 * scale - width as f64) / 2.0, (ih as f64 * scale - content_height as f64) / 2.0);
             let rgb = img.to_rgb8();
-            for y in 0..height { for x in 0..width {
-                let sx = (((x as f64 + ox) / scale) as usize).min(iw - 1);
+            for y in 0..height - top { for x in 0..width {
+                // The night image has a quiet left edge. Mirror that edge when shifting the face right.
+                let offset = if night { width as f64 * 0.18 } else { 0.0 };
+                let sx = (((x as f64 + ox - offset).abs() / scale) as usize).min(iw - 1);
                 let sy = (((y as f64 + oy) / scale) as usize).min(ih - 1);
                 let p = rgb.get_pixel(sx as u32, sy as u32).0;
-                pixels[y * width + x] = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
+                pixels[(y + top) * width + x] = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
             }}
         }
     }
     pixels
 }
 
-struct Scene { width: usize, height: usize, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32 }
+struct Scene { width: usize, height: usize, hour: u32, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32 }
 impl Scene {
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0 }
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0 }
     }
     fn draw(&mut self, browser: &mut Browser, font: &Typeface) {
         let page = browser.tab().entry().page.clone();
@@ -222,7 +257,8 @@ impl Scene {
         let h = self.height as i32;
         let margin = 32.min(w / 12).max(8);
         let panel_x = margin;
-        let panel_w = if page.home { (w - margin * 2).min(480) } else { w - margin * 2 };
+        let home_width = if !(6..21).contains(&self.hour) { 260 } else { 360 };
+        let panel_w = if page.home { (w - margin * 2).min(home_width) } else { w - margin * 2 };
         self.layout = layout_with_images(&page.doc, (panel_w - 48).max(40) as f32, font, &page.dimensions);
         let hero = if page.home { 185 } else { 20 };
         let total = hero as f32 + self.layout.height + 64.0;
@@ -230,18 +266,24 @@ impl Scene {
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let top = CHROME - self.scroll as i32;
         let mut c = Canvas { pixels: &mut self.pixels, width: self.width, height: self.height, clip_top: CHROME, clip_bottom: h };
-        c.round_rect(0, CHROME, w, h - CHROME, 0, 0x160e1c, 62);
+        c.round_rect(0, CHROME, w, h - CHROME, 0, 0x160e1c, if page.home { 18 } else { 62 });
         if page.home {
-            c.round_rect(panel_x, top + 20, panel_w, 150, 25, 0x201424, 192);
-            c.text(font, (panel_x + 24) as f32, (top + 36) as f32, 15, "MARDER BROWSER  /  EXPERIMENT", 0xffc46b);
-            let greeting = match Local::now().hour() {
+            c.round_rect(panel_x, top + 12, panel_w, 163, 24, 0xd5a982, 85);
+            c.round_rect(panel_x + 1, top + 13, panel_w - 2, 161, 23, 0x281a2b, 115);
+            let greeting = match self.hour {
                 5..=11 => "Guten Morgen", 12..=17 => "Guten Tag", 18..=22 => "Guten Abend", _ => "Gute Nacht",
             };
-            c.text(font, (panel_x + 24) as f32, (top + 62) as f32, 34, greeting, 0xfff4e8);
-            c.text(font, (panel_x + 24) as f32, (top + 116) as f32, 18, &Local::now().format("%H:%M").to_string(), 0xffc46b);
+            c.text(font, (panel_x + 20) as f32, (top + 26) as f32, 20, greeting, 0xfff4e8);
+            let clock = format!("{:02}:{:02}", self.hour, Local::now().minute());
+            c.text(font, (panel_x + 20) as f32, (top + 55) as f32, 48, &clock, 0xffe6c6);
+            c.text(font, (panel_x + 20) as f32, (top + 135) as f32, 12, "MARDER  /  EXPERIMENT", 0xffc46b);
         }
         let body_y = top + hero;
-        c.round_rect(panel_x, body_y, panel_w, (self.layout.height as i32 + 44).max(60), 22, 0x201424, 220);
+        let body_h = (self.layout.height as i32 + 44).max(60);
+        if page.home {
+            c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0xd5a982, 70);
+            c.round_rect(panel_x + 1, body_y + 1, panel_w - 2, body_h - 2, 21, 0x281a2b, 135);
+        } else { c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0x201424, 220); }
         for b in &self.layout.boxes {
             let x = panel_x + 24 + b.x.round() as i32;
             let y = body_y + 18 + b.y.round() as i32;
@@ -313,20 +355,25 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     if let [flag, url] = args.as_slice() {
         if flag == "--check-url" || flag == "--check-file" {
-            let (html, address) = if flag == "--check-url" {
-                fetch(url)?
+            let page = if flag == "--check-url" {
+                bounded_load(url.clone())?
             } else {
-                (read_file(Path::new(url))?, url.clone())
+                Page::new(&read_file(Path::new(url))?, url.clone(), false)?
             };
-            let page = Page::new(&html, address, false)?;
             let rendered = layout_with_images(&page.doc, 800.0, &font(), &page.dimensions);
             println!("Page read and laid out: {} runs", rendered.runs.len());
             return Ok(());
         }
     }
-    let smoke = args.as_slice() == ["--smoke-window"];
+    let smoke = args.as_slice() == ["--smoke-window"] || env::var_os("MARDER_SMOKE_WINDOW").is_some();
+    let initial_url = match args.as_slice() {
+        [url] if url.starts_with("https://") => Some(url.clone()),
+        [flag, url] if flag == "--url" => Some(url.clone()),
+        _ => None,
+    };
     let page = match args.as_slice() {
         [] => Page::home(),
+        [_] if initial_url.is_some() => Page::home(),
         [flag] if flag == "--smoke-window" => Page::home(),
         [flag, path] if flag == "--snapshot-css" => {
             let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
@@ -337,9 +384,16 @@ fn run() -> Result<(), String> {
             return snapshot(page, path, true);
         }
         [flag, path] if flag == "--file" => Page::new(&read_file(Path::new(path))?, path.clone(), false)?,
-        [flag, url] if flag == "--url" => { let (html, address) = fetch(url)?; Page::new(&html, address, false)? },
+        [flag, _] if flag == "--url" => Page::home(),
         [flag, path] if flag == "--snapshot" => {
             return snapshot(Page::home(), path, false);
+        }
+        [flag, path] if flag == "--snapshot-night" => {
+            let mut scene = Scene::new(1000, 720);
+            scene.hour = 23;
+            scene.bg = background_at(scene.width, scene.height, 23);
+            scene.draw(&mut Browser::new(Page::home()), &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
         _ => return Err("Usage: marder-browser [--file PATH | --url HTTPS_URL | --check-url HTTPS_URL | --snapshot PPM_PATH | --smoke-window]".into()),
     };
@@ -350,13 +404,26 @@ fn run() -> Result<(), String> {
     let input = Rc::new(RefCell::new(Vec::new()));
     window.set_input_callback(Box::new(TextInput(input.clone())));
     let mut browser = Browser::new(page);
+    if let Some(url) = initial_url { browser.navigate(&url, false); }
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
     let mut dirty = true;
     let started = Instant::now();
+    let mut last_minute = Local::now().timestamp() / 60;
+    let mut last_hour = Local::now().hour();
     while window.is_open() {
         if smoke && started.elapsed() > Duration::from_secs(2) { break; }
+        let now = Local::now();
+        if now.timestamp() / 60 != last_minute {
+            last_minute = now.timestamp() / 60;
+            if now.hour() != last_hour {
+                last_hour = now.hour();
+                scene.hour = last_hour;
+                scene.bg = background(scene.width, scene.height);
+            }
+            dirty = true;
+        }
         let changed = browser.poll();
         dirty |= changed;
         let pressed_key = |key| window.is_key_pressed(key, KeyRepeat::No);
@@ -445,8 +512,23 @@ mod tests {
     }
     #[test] fn stylesheet_origin_is_checked_before_network_access() {
         let origin = https("https://example.org/page").unwrap();
-        assert_eq!(fetch_scoped("https://other.invalid/style.css", Some(&origin), 1024),
-            Err("Cross-origin stylesheet blocked".into()));
+        assert_eq!(fetch_scoped("https://other.invalid/style.css", Some(&origin), 1024, Instant::now() + LOAD_TIMEOUT),
+            Err("Cross-origin resource blocked".into()));
+    }
+    #[test] fn deadline_bounds_blocking_work() {
+        let result = bounded(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(100)); Ok(())
+        });
+        assert_eq!(result, Err("Page load timed out".into()));
+        assert!(remaining(Instant::now() - Duration::from_secs(1)).is_err());
+    }
+    #[test] fn headings_and_links_in_body_are_visible() {
+        let html = "<!doctype html><html><head><title>Example Domain</title><style>p{color:red}</style></head><body><h1>Example Domain</h1><p>Text</p><p><a href='https://example.org/info'>More information</a></p></body></html>";
+        let page = Page::new(html, "marder:fixture".into(), false).unwrap();
+        let rendered = layout_with_images(&page.doc, 800.0, &Typeface::fallback(), &page.dimensions);
+        assert!(rendered.runs.iter().any(|r| r.text == "Example" && r.size == 36));
+        assert!(rendered.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org/info")));
+        assert_eq!(page.title(), "Example Domain");
     }
     #[test] fn home_renders() {
         let mut scene = Scene::new(320, 240);

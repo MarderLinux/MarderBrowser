@@ -1,5 +1,6 @@
-use crate::{fetch, https, read_file, Page};
+use crate::{https, load_url, read_file, Page, LOAD_TIMEOUT};
 use std::sync::{mpsc, Arc};
+use std::time::Instant;
 use url::Url;
 
 const MAX_TABS: usize = 8;
@@ -26,6 +27,7 @@ impl Tab {
 #[derive(Clone, Copy)]
 enum Mode { Push, Replace }
 struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Page }
+struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant, timed_out: bool }
 
 #[derive(Default)]
 pub struct Editor { pub focused: bool, chars: Vec<char>, caret: usize, anchor: usize }
@@ -75,14 +77,14 @@ impl Editor {
 
 pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
-    next_id: u64, next_token: u64, busy: bool,
+    next_id: u64, next_token: u64, inflight: Option<Inflight>,
     sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
 }
 impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
-            next_id: 1, next_token: 1, busy: false, sender, receiver }
+            next_id: 1, next_token: 1, inflight: None, sender, receiver }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
@@ -126,17 +128,19 @@ impl Browser {
         if input.is_empty() || input.chars().any(char::is_whitespace) {
             self.notice = "Enter an HTTPS address".into(); return;
         }
-        if self.busy { self.notice = "A page is already loading".into(); return; }
+        if self.inflight.is_some() { self.notice = "A previous request is still stopping".into(); return; }
         let id = self.tab().id;
         let token = self.next_token; self.next_token += 1;
         self.tab_mut().pending = Some(token);
-        self.busy = true; self.editor.focused = false; self.notice.clear();
+        let mode = if reload { Mode::Replace } else { Mode::Push };
+        let address = url.to_string();
+        self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
+            deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
+        self.editor.focused = false; self.notice.clear();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let address = url.to_string();
-            let result = fetch(&address).and_then(|(html, final_url)| Page::new(&html, final_url, false));
-            let page = result.unwrap_or_else(|_| Page::error(&address));
-            let _ = sender.send(ResultMessage { tab: id, token, mode: if reload { Mode::Replace } else { Mode::Push }, page });
+            let page = load_url(&address).unwrap_or_else(|_| Page::error(&address));
+            let _ = sender.send(ResultMessage { tab: id, token, mode, page });
         });
     }
     pub fn reload(&mut self) {
@@ -151,8 +155,22 @@ impl Browser {
         } else { self.notice = "The file could not be reloaded".into(); }
     }
     pub fn poll(&mut self) -> bool {
-        let Ok(message) = self.receiver.try_recv() else { return false; };
-        self.busy = false;
+        let message = match self.receiver.try_recv() {
+            Ok(message) => { self.inflight = None; message }
+            Err(_) => {
+                let Some(job) = self.inflight.as_mut() else { return false; };
+                if job.timed_out || Instant::now() < job.deadline { return false; }
+                job.timed_out = true;
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
+                tab.pending = None;
+                let page = Page::error(&job.address);
+                match job.mode {
+                    Mode::Push => tab.push(page),
+                    Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
+                }
+                return true;
+            }
+        };
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == message.tab && t.pending == Some(message.token)) else { return false; };
         tab.pending = None;
         match message.mode {
@@ -203,5 +221,16 @@ mod tests {
         assert!(!b.tab().can_forward());
         b.navigate("file:/private", false);
         assert!(!b.notice.is_empty());
+    }
+    #[test] fn timeout_shows_error_without_waiting_for_worker() {
+        let mut b = Browser::new(Page::home());
+        b.tab_mut().pending = Some(42);
+        b.inflight = Some(Inflight { tab: 0, token: 42, address: "https://example.org/".into(),
+            mode: Mode::Push, deadline: Instant::now() - std::time::Duration::from_secs(1), timed_out: false });
+        assert!(b.poll());
+        assert!(b.tab().pending.is_none());
+        assert_eq!(b.tab().entry().page.address, "https://example.org/");
+        assert!(b.inflight.as_ref().unwrap().timed_out);
+        assert!(!b.poll());
     }
 }

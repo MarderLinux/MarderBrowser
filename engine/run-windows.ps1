@@ -28,7 +28,7 @@ if (!(Test-Path $cargo) -or !(Test-Path $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_
 Push-Location $PSScriptRoot
 try {
     if ($Action -eq "test") {
-        & $cargo test --workspace --locked
+        & $cargo test --workspace --locked -- --test-threads=2
     } elseif ($Action -eq "snapshot") {
         if (!$File) { throw "Provide a snapshot output path with -File." }
         & $cargo run --locked -p marder-browser -- --snapshot $File

@@ -18,6 +18,8 @@ Click the address field or press Ctrl+L to edit an address. Enter opens it. Ctrl
 
 On this Windows workspace, run `./run-windows.ps1` from the engine directory. Use `-Action test`, `-File example.html`, or `-Url https://example.org/` as needed. For a snapshot, use `-Action snapshot -File PATH.ppm`. The conversion script in `tools/` converts that snapshot to PNG.
 
+The built executable accepts an HTTPS address directly, for example `marder-browser https://example.org/`. The Linux font search includes `/usr/share/fonts/dejavu/DejaVuSans.ttf` and its bold variant.
+
 The executable also accepts `--check-file PATH`, `--check-url HTTPS_URL`, and `--smoke-window` for automated checks. The window smoke check closes after two seconds.
 
 The Windows GNU distribution from Rust can be unpacked locally. Copy the contents of the `rustc`, `cargo`, `rust-std-x86_64-pc-windows-gnu` and `rust-mingw` component directories into one portable directory, preserving their relative paths. The local Windows script also uses the portable LLVM-MinGW 20261215 UCRT x86_64 release for C compilation and linking. Verify both archives against their official published SHA-256 values before unpacking. Set `CARGO_HOME` and `CARGO_TARGET_DIR` to project directories before building.
@@ -29,6 +31,10 @@ The script supplies the Rust distribution's GCC runtime libraries to LLVM-MinGW.
 The reader supports a small subset of HTML. Headings, paragraphs, lists, links and JPEG/PNG images are displayed. Images are limited to the page's HTTPS origin, eight sources and 8 MiB of decoded pixels per page. Missing images show alternative text when supplied. Scripts, forms and cookies are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
 
 Tabs are limited to eight and each tab retains up to sixteen history entries. Navigation runs in a background worker, with one network navigation at a time. Failed HTTPS requests show a Marder error page. Use `--snapshot-browser PATH.ppm` to render the browser example with two tabs.
+
+The page deadline is 15 seconds across redirects and subresources. The interface and command-line check enforce the deadline even if the operating system's DNS resolver is still blocked. A blocked worker cannot be forcibly interrupted, so another network navigation waits for it to return. The local stalled-peer check is available as `python tools/check_timeout.py PATH_TO_MARDER_BROWSER`.
+
+The current response from example.org contains its title in the document head and a paragraph in the body. It does not contain a body heading or a link. The test suite also checks a separate HTML fixture with a heading and link.
 
 ## CSS
 
