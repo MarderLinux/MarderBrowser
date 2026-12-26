@@ -147,33 +147,55 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
     Err("Too many redirects".into())
 }
 
-fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT).map(|p| p.0) }
+fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT / 2, SCRIPT_TIME * 2).map(|p| p.0) }
 
-/// The page as soon as it can be shown, and its HTML if pictures are still missing.
-fn load_page(address: &str, wait: Duration) -> Result<(Page, Option<String>), String> {
+/// Work that makes a page better after it is shown. It gets the pictures of the page and returns the new one.
+struct Later(Box<dyn FnOnce(Pictures) -> Option<Done> + Send>);
+type Done = (Page, Option<Later>);
+
+/// The page as soon as it can be shown. `wait` is for its pictures, `patience` for its scripts.
+fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
     let mut address = address.to_owned();
     for hop in 0..4 {
-        let (mut html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
+        let (html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
         address = at;
-        let mut session = None;
-        if let Some((done, scripts)) = https(&address).ok().and_then(|url| run_scripts(&html, &url, deadline)) {
-            // Some pages only send the visitor on
-            if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
-            if !done.html.is_empty() { if done.html.contains(" marder-click=") { session = Some(scripts); } html = done.html; address = done.address.into(); }
+        let Ok(url) = https(&address) else { return finish(html, address, None, wait, None); };
+        let (tell, hear) = std::sync::mpsc::channel();
+        let text = html.clone();
+        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url, deadline)); });
+        match hear.recv_timeout(patience.min(remaining(deadline)?)) {
+            Ok(Some((done, scripts))) => {
+                // Some pages only send the visitor on
+                if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
+                if done.html.is_empty() { return finish(html, address, None, wait, None); }
+                return finish(done.html, done.address.into(), Some(scripts), wait, None);
+            }
+            Ok(None) => return finish(html, address, None, wait, None),
+            Err(_) => {
+                let (page, _) = finish(html.clone(), address.clone(), None, wait, None)?;
+                return Ok((page, Some(Later(Box::new(move |had| match hear.recv_timeout(LOAD_TIMEOUT).ok().flatten() {
+                    Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_page(done.go?.as_str(), wait, patience).ok(),
+                    Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
+                    _ => late_pictures(&html, address, had),
+                })))));
+            }
         }
-        let (mut page, late) = Page::new_until(&html, address, false, deadline, wait, None)?;
-        page.session = std::sync::Mutex::new(session);
-        remaining(deadline)?;
-        return Ok((page, late.then_some(html)));
     }
     Err("Too many redirects".into())
 }
 
+/// Styles and pictures for a page, and what is still to come.
+fn finish(html: String, address: String, scripts: Option<marder_script::Session>, wait: Duration, old: Option<&Pictures>) -> Result<Done, String> {
+    let (mut page, late) = Page::new_until(&html, address.clone(), false, Instant::now() + LOAD_TIMEOUT, wait, old)?;
+    page.session = std::sync::Mutex::new(scripts.filter(|_| html.contains(" marder-click=")));
+    Ok((page, late.then(|| Later(Box::new(move |had| late_pictures(&html, address, had))))))
+}
+
 /// The page again with the pictures that were too late. None is for no new ones.
-fn late_pictures(html: &str, address: String, had: Pictures) -> Option<Page> {
+fn late_pictures(html: &str, address: String, had: Pictures) -> Option<Done> {
     let page = Page::new_until(html, address, false, Instant::now() + LOAD_TIMEOUT, PARTS_TIMEOUT, Some(&had)).ok()?.0;
-    (page.images.len() > had.len()).then_some(page)
+    (page.images.len() > had.len()).then_some((page, None))
 }
 
 /// Gives a click to the scripts of a page. Returns the new page and whether it has another address.
@@ -198,7 +220,9 @@ fn show_log(done: &marder_script::Outcome) {
 /// Whether pages may run scripts. `--no-scripts` turns them off.
 static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// How long the scripts of a page may take
-const SCRIPT_TIME: Duration = Duration::from_secs(4);
+const SCRIPT_TIME: Duration = Duration::from_secs(6);
+/// How long the window waits for them before it shows the page without
+const SCRIPT_PATIENCE: Duration = Duration::from_millis(900);
 
 /// Scripts only get other scripts and data from the server of their own page.
 fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<(marder_script::Outcome, marder_script::Session)> {
@@ -303,7 +327,8 @@ fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i3
     }
 }
 
-struct Picture { width: u32, height: u32, rgba: Vec<u8> }
+/// `size` is how large it wants to be, drawings have more points than that.
+struct Picture { width: u32, height: u32, rgba: Vec<u8>, size: (u32, u32) }
 impl Picture {
     /// Drawings are made of lines. They cannot load anything, no files and no addresses.
     fn draw(bytes: &[u8]) -> Option<Self> {
@@ -313,12 +338,13 @@ impl Picture {
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         let tree = usvg::Tree::from_data(bytes, &options).ok()?;
         let (w, h) = (tree.size().width(), tree.size().height());
-        let scale = (2048.0 / w.max(h)).min(1.0);
+        // Small drawings are often shown larger
+        let scale = (2048.0 / w.max(h)).min((192.0 / w.max(h)).clamp(1.0, 12.0));
         let (width, height) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
         let mut canvas = tiny_skia::Pixmap::new(width, height)?;
         resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut canvas.as_mut());
         let rgba = canvas.pixels().iter().flat_map(|p| { let p = p.demultiply(); [p.red(), p.green(), p.blue(), p.alpha()] }).collect();
-        Some(Self { width, height, rgba })
+        Some(Self { width, height, rgba, size: (w.ceil().max(1.0) as u32, h.ceil().max(1.0) as u32) })
     }
     fn decode(bytes: &[u8]) -> Option<Self> {
         let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
@@ -330,7 +356,7 @@ impl Picture {
         limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
         reader.limits(limits);
         let image = reader.decode().ok()?.to_rgba8();
-        Some(Self { width: image.width(), height: image.height(), rgba: image.into_raw() })
+        Some(Self { width: image.width(), height: image.height(), size: image.dimensions(), rgba: image.into_raw() })
     }
 }
 
@@ -441,7 +467,7 @@ impl Page {
             for (src, picture) in sources.into_iter().zip(pictures) {
                 let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
                 decoded_bytes += picture.rgba.len();
-                dimensions.insert(src.clone(), (picture.width, picture.height));
+                dimensions.insert(src.clone(), picture.size);
                 images.insert(src, picture);
             }
         };
@@ -778,8 +804,15 @@ fn run() -> Result<(), String> {
         // How long a page takes to load, to be laid out and to be painted while scrolling
         [flag, url] if flag == "--time-url" => {
             let (font, start) = (font(), Instant::now());
-            let mut browser = Browser::new(bounded_load(url.clone())?);
-            let loaded = start.elapsed();
+            // The same way as in the window: the page first, slow scripts and pictures later
+            let mut browser = Browser::new(Page::home());
+            browser.navigate(url, false);
+            let (mut loaded, mut last, mut changes) = (Duration::ZERO, Duration::ZERO, 0);
+            while start.elapsed() < loaded.max(Duration::from_secs(7)) + Duration::from_secs(5) {
+                if browser.poll() { last = start.elapsed(); if changes == 0 { loaded = last; } changes += 1; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            println!("{changes} changes, the last one after {last:.0?}");
             let mut scene = Scene::new(1400, 900);
             let start = Instant::now();
             scene.draw(&mut browser, &font);
@@ -792,7 +825,7 @@ fn run() -> Result<(), String> {
                 frames.push(start.elapsed());
             }
             frames.sort();
-            println!("load {loaded:.0?}, first picture {first:.1?}, scrolling {:.1?} in the middle, {:.1?} at most", frames[20], frames[39]);
+            println!("shown after {loaded:.0?}, first picture {first:.1?}, scrolling {:.1?} in the middle, {:.1?} at most", frames[20], frames[39]);
             return Ok(());
         }
         [flag, path] if flag == "--snapshot-browser" => {
