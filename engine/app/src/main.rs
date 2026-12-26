@@ -79,12 +79,23 @@ fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Insta
 }
 
 fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
-    fetch_for(input, origin, None, limit, deadline)
+    fetch_for(input, origin, None, false, limit, deadline)
 }
 
 /// Loads a part of a page. Other servers get no cookies and cannot set any.
 fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _)| bytes)
+    fetch_for(input, None, Some(page), false, limit, deadline).ok().map(|(bytes, _)| bytes)
+}
+
+/// Loads something that the scripts of a page can read. Other servers have to agree to that.
+fn fetch_data(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    if Url::parse(input).is_ok_and(|u| blocked::blocked(&u, page)) { return None; }
+    fetch_for(input, None, Some(page), true, limit, deadline).ok().map(|(bytes, _)| bytes)
+}
+
+/// Whether the answer of another server may be read by the scripts of this page.
+fn agrees(header: Option<&str>, page: &Url) -> bool {
+    header.map(str::trim).is_some_and(|h| h == "*" || h == page.origin().ascii_serialization())
 }
 
 /// Styles, scripts and pictures of the last minutes. Every server has its own, so no page
@@ -117,7 +128,7 @@ fn resolve(server: &str) -> io::Result<Vec<std::net::SocketAddr>> {
     Ok(all)
 }
 
-fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
+fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
     static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
     let jar = COOKIES.get_or_init(Default::default);
     let mut url = https(input)?;
@@ -131,6 +142,7 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = agent.get(url.as_str()).timeout(timeout);
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
+        if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
         let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
         if let (true, Ok(mut jar)) = (own, jar.lock()) {
             for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
@@ -141,6 +153,7 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
             url = https(url.join(location).map_err(|_| "Invalid redirect")?.as_str())?;
             continue;
         }
+        if page.is_some_and(|p| data && !own && !agrees(response.header("Access-Control-Allow-Origin"), p)) { return Err("The server does not agree".into()); }
         let mut bytes = Vec::new();
         response.into_reader().take((limit + 1) as u64)
             .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
@@ -159,7 +172,7 @@ type Done = (Page, Option<Later>);
 
 /// The page as soon as it can be shown. `wait` is for its pictures, `patience` for its scripts.
 fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
-    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let deadline = Instant::now() + LOAD_TIMEOUT + patience;
     let mut address = address.to_owned();
     for hop in 0..4 {
         let (html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
@@ -167,7 +180,7 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
         let Ok(url) = https(&address) else { return finish(html, address, None, wait, None); };
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
-        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url, deadline)); });
+        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url)); });
         // The page as it came, while its scripts are at work
         let start = Instant::now();
         let first = finish(html.clone(), address.clone(), None, wait, None)?;
@@ -180,7 +193,7 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
             }
             Ok(None) => return Ok(first),
             Err(_) => {
-                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(LOAD_TIMEOUT).ok().flatten() {
+                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(SCRIPT_TIME * 2).ok().flatten() {
                     Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_page(done.go?.as_str(), wait, patience).ok(),
                     Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
                     _ => late_pictures(&html, address, had),
@@ -226,22 +239,21 @@ fn show_log(done: &marder_script::Outcome) {
 /// Whether pages may run scripts. `--no-scripts` turns them off.
 static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// How long the scripts of a page may take
-const SCRIPT_TIME: Duration = Duration::from_secs(6);
+const SCRIPT_TIME: Duration = Duration::from_secs(12);
 /// How long the window waits for them before it shows the page without
 const SCRIPT_PATIENCE: Duration = Duration::from_millis(900);
 
-/// Scripts only get other scripts and data from the server of their own page.
-fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<(marder_script::Outcome, marder_script::Session)> {
+/// Scripts get data from the server of their page, and from others that agree to it.
+fn run_scripts(html: &str, address: &Url) -> Option<(marder_script::Outcome, marder_script::Session)> {
     if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-    let time = SCRIPT_TIME.min(remaining(deadline).ok()?);
+    let time = SCRIPT_TIME;
     marder_script::LOUD.store(env::var_os("MARDER_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
     let end = || Instant::now() + SCRIPT_TIME;
     let (one, two) = (address.clone(), address.clone());
     let loader = marder_script::Loader {
         scripts: std::sync::Arc::new(move |all| parallel(all, |u| fetch_kept(u.as_str(), &one, 4 * 1024 * 1024, end()).map(|b| String::from_utf8_lossy(&b).into_owned()))),
         data: std::sync::Arc::new(move |u| {
-            if u.origin() != two.origin() { return None; }
-            let text = String::from_utf8_lossy(&fetch_part(u.as_str(), &two, 4 * 1024 * 1024, end())?).into_owned();
+            let text = String::from_utf8_lossy(&fetch_data(u.as_str(), &two, 4 * 1024 * 1024, end())?).into_owned();
             let kind = if text.trim_start().starts_with(['{', '[']) { "application/json" } else { "text/html" };
             Some((200, kind.into(), text))
         }),
@@ -260,7 +272,7 @@ fn bounded<T: Send + 'static>(timeout: Duration, work: impl FnOnce() -> Result<T
 }
 
 fn bounded_load(address: String) -> Result<Page, String> {
-    bounded(LOAD_TIMEOUT, move || load_url(&address))
+    bounded(LOAD_TIMEOUT * 2, move || load_url(&address))
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
@@ -1057,6 +1069,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn other_servers_have_to_agree() {
+        let page = Url::parse("https://example.org/a").unwrap();
+        assert!(agrees(Some("*"), &page) && agrees(Some("https://example.org"), &page));
+        assert!(!agrees(None, &page) && !agrees(Some("https://example.org.evil.test"), &page) && !agrees(Some("null"), &page));
+    }
     #[test] fn page_search_cycles_and_selection_copies() {
         let page = Page::new("<p>Red marder</p><p>Blue marder</p>", "https://example.org/".into(), false).unwrap();
         let mut browser = Browser::new(page);

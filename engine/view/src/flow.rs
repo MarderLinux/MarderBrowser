@@ -955,9 +955,14 @@ impl Flow<'_> {
             let start = self.mark();
             for (i, c) in items.iter().enumerate() {
                 if i > 0 { y += row_gap; }
-                let (left, wide, exact) = if s.align == Align::Start || c.style.width.is_some() || c.style.auto_margins != [false; 2] { (x, width, false) } else {
+                let align = c.style.own_align.unwrap_or(s.align);
+                let (left, wide, exact) = if align == Align::Start || c.style.auto_margins != [false; 2] { (x, width, false) } else if let Some(w) = c.style.width {
+                    let sides = c.style.margin.left + c.style.margin.right + if c.style.border_box { 0.0 } else { let f = c.frame(); f[1] + f[3] };
+                    let w = match w { Width::Pixels(n) => n + sides, Width::Percent(n) => width * n / 100.0 };
+                    (x + ((width - w) / if align == Align::Center { 2.0 } else { 1.0 }).max(0.0), width, false)
+                } else {
                     let w = self.sizes(c).1.min(width);
-                    (x + if s.align == Align::Center { (width - w) / 2.0 } else { width - w }, w, true)
+                    (x + if align == Align::Center { (width - w) / 2.0 } else { width - w }, w, true)
                 };
                 y += self.block(c, left, y, wide, exact, &mut Floats::default(), waiting);
             }
@@ -1281,6 +1286,12 @@ mod tests {
         assert!(l.height > 60.0);
         assert!(l.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org")));
         assert!(l.runs.iter().all(|r| r.x >= 0.0 && r.y >= 0.0));
+    }
+    #[test] fn columns_have_places_of_their_own() {
+        let doc = marder_html::parse("<style>body{margin:0}.c{display:flex;flex-direction:column}i{display:block;height:9px;background:#010101;width:100px;align-self:center}b{display:block;height:9px;background:#020202;width:100px;align-self:flex-end}</style><div class=c><i></i><b></b></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 400.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let a = |color| { let b = l.boxes.iter().find(|b| b.background == Some(color)).unwrap(); (b.x, b.width) };
+        assert_eq!((a(0x010101), a(0x020202)), ((150.0, 100.0), (300.0, 100.0)));
     }
     #[test] fn free_boxes_have_limits() {
         let doc = marder_html::parse("<style>.h{position:relative;width:400px;height:90px}.a{position:absolute;right:0;top:0;width:100%;max-width:100px;height:9px;background:#010101}</style><div class=h><div class=a></div></div>").unwrap();
