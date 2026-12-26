@@ -14,7 +14,10 @@ const CHROME: i32 = 112;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Stylesheets and images may take this long, then the page is shown without the rest
 const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_SHEETS: usize = 24;
+/// How long a page waits for its pictures before it is shown without the late ones
+const PICTURE_WAIT: Duration = Duration::from_millis(1500);
+type Pictures = HashMap<String, std::sync::Arc<Picture>>;
+const MAX_SHEETS: usize = 64;
 const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -144,7 +147,10 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
     Err("Too many redirects".into())
 }
 
-fn load_url(address: &str) -> Result<Page, String> {
+fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT).map(|p| p.0) }
+
+/// The page as soon as it can be shown, and its HTML if pictures are still missing.
+fn load_page(address: &str, wait: Duration) -> Result<(Page, Option<String>), String> {
     let deadline = Instant::now() + LOAD_TIMEOUT;
     let mut address = address.to_owned();
     for hop in 0..4 {
@@ -156,12 +162,18 @@ fn load_url(address: &str) -> Result<Page, String> {
             if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
             if !done.html.is_empty() { if done.html.contains(" marder-click=") { session = Some(scripts); } html = done.html; address = done.address.into(); }
         }
-        let mut page = Page::new_until(&html, address, false, deadline, None)?;
+        let (mut page, late) = Page::new_until(&html, address, false, deadline, wait, None)?;
         page.session = std::sync::Mutex::new(session);
         remaining(deadline)?;
-        return Ok(page);
+        return Ok((page, late.then_some(html)));
     }
     Err("Too many redirects".into())
+}
+
+/// The page again with the pictures that were too late. None is for no new ones.
+fn late_pictures(html: &str, address: String, had: Pictures) -> Option<Page> {
+    let page = Page::new_until(html, address, false, Instant::now() + LOAD_TIMEOUT, PARTS_TIMEOUT, Some(&had)).ok()?.0;
+    (page.images.len() > had.len()).then_some(page)
 }
 
 /// Gives a click to the scripts of a page. Returns the new page and whether it has another address.
@@ -170,7 +182,7 @@ fn click_page(old: &Page, session: marder_script::Session, node: usize, fields: 
     show_log(&done);
     if let Some(go) = done.go { return Some((load_url(go.as_str()).unwrap_or_else(|_| Page::error(go.as_str())), true)); }
     if done.html.is_empty() { if let Ok(mut place) = old.session.lock() { *place = Some(session); } return None; }
-    let mut page = Page::new_until(&done.html, done.address.into(), false, Instant::now() + LOAD_TIMEOUT, Some(old)).ok()?;
+    let mut page = Page::new_until(&done.html, done.address.into(), false, Instant::now() + LOAD_TIMEOUT, PICTURE_WAIT, Some(&old.images)).ok()?.0;
     page.session = std::sync::Mutex::new(Some(session));
     Some((page, false))
 }
@@ -397,23 +409,23 @@ fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Opti
 struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
-    images: HashMap<String, std::sync::Arc<Picture>>, dimensions: HashMap<String, (u32, u32)>,
+    images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
 }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
-        Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT, None)
+        Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT, PARTS_TIMEOUT, None).map(|p| p.0)
     }
-    /// Pictures of `old`, an earlier state of the page, are used again.
-    fn new_until(html: &str, address: String, home: bool, deadline: Instant, old: Option<&Page>) -> Result<Self, String> {
+    /// Pictures of `old`, an earlier state of the page, are used again. Tells whether some were too late.
+    fn new_until(html: &str, address: String, home: bool, deadline: Instant, wait: Duration, old: Option<&Pictures>) -> Result<(Self, bool), String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let base = https(&address).ok();
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
-        let part = |link: &str, limit: usize| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, deadline));
+        let part = |link: &str, limit: usize, until: Instant| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, until));
         let mut left = MAX_SHEETS;
         doc.styles.retain(|s| match s { StyleSource::Inline(_) => true, StyleSource::Link(_) if left > 0 => { left -= 1; true } _ => false });
-        let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES, deadline).map(|b| String::from_utf8_lossy(&b).into_owned());
         doc.styles = parallel(&doc.styles, |source| match (source, &base) {
             (StyleSource::Inline(css), Some(base)) => whole_sheet(css, base, 0, &sheet),
             (StyleSource::Inline(css), None) => css.clone(),
@@ -421,8 +433,11 @@ impl Page {
             _ => String::new(),
         }).into_iter().map(StyleSource::Inline).collect();
         let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
-        let mut load = |sources: Vec<String>, images: &mut HashMap<String, std::sync::Arc<Picture>>, dimensions: &mut HashMap<String, (u32, u32)>| {
-            let pictures = parallel(&sources, |src| if let Some(picture) = old.and_then(|o| o.images.get(src)) { return Some(picture.clone()); } else if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) }.map(std::sync::Arc::new));
+        let until = deadline.min(Instant::now() + wait);
+        let mut late = false;
+        let mut load = |sources: Vec<String>, images: &mut Pictures, dimensions: &mut HashMap<String, (u32, u32)>| {
+            let pictures = parallel(&sources, |src| if let Some(picture) = old.and_then(|o| o.get(src)) { return Some(picture.clone()); } else if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024, until).as_deref().and_then(Picture::decode) }.map(std::sync::Arc::new));
+            late |= Instant::now() >= until && pictures.iter().any(Option::is_none);
             for (src, picture) in sources.into_iter().zip(pictures) {
                 let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
                 decoded_bytes += picture.rgba.len();
@@ -440,7 +455,7 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self { id, doc, address, home, images, dimensions, session: Default::default() })
+        Ok((Self { id, doc, address, home, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
     fn error(address: &str) -> Self {

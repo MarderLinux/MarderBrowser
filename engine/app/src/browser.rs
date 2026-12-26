@@ -1,4 +1,4 @@
-use crate::{https, load_url, read_file, Page, LOAD_TIMEOUT};
+use crate::{https, read_file, Page, LOAD_TIMEOUT};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use url::Url;
@@ -49,6 +49,8 @@ impl Tab {
 enum Mode { Push, Replace, Keep }
 /// Without a page nothing has changed
 struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page> }
+/// The page with the number `of` once more, now with all of its pictures
+struct Late { of: u64, page: Page }
 struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant, timed_out: bool }
 
 #[derive(Default)]
@@ -105,13 +107,14 @@ pub struct Browser {
     folds: u64,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
     sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
+    late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
             form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), folds: 0,
-            next_id: 1, next_token: 1, inflight: None, sender, receiver }
+            next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel() }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
@@ -173,10 +176,12 @@ impl Browser {
             deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
         self.form_edit = None; self.form_values.clear();
         self.editor.focused = false; self.notice.clear();
-        let sender = self.sender.clone();
+        let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
-            let page = load_url(&address).unwrap_or_else(|_| Page::error(&address));
+            let (page, html) = crate::load_page(&address, crate::PICTURE_WAIT).unwrap_or_else(|_| (Page::error(&address), None));
+            let (of, address, had) = (page.id, page.address.clone(), page.images.clone());
             let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
+            if let Some(page) = html.and_then(|html| crate::late_pictures(&html, address, had)) { let _ = late.send(Late { of, page }); }
         });
     }
     /// Gives a click to the scripts of the page.
@@ -209,7 +214,20 @@ impl Browser {
             }
         } else { self.notice = "The file could not be reloaded".into(); }
     }
+    /// Puts late pictures into their page, if it is still the same.
+    fn take_late(&mut self) -> bool {
+        let Ok(Late { of, mut page }) = self.late.1.try_recv() else { return false; };
+        let Some(entry) = self.tabs.iter_mut().flat_map(|t| &mut t.entries).find(|e| e.page.id == of) else { return false; };
+        // While the scripts work on a click, a new page is on its way
+        let session = match entry.page.session.lock() { Ok(mut s) => s.take(), Err(_) => None };
+        let had = page.doc.forms().iter().any(|f| !f.fields.is_empty());
+        if had { for (id, value) in &self.form_values { page.doc.set_field_value(*id, value); } }
+        page.session = std::sync::Mutex::new(session);
+        entry.page = Arc::new(page);
+        true
+    }
     pub fn poll(&mut self) -> bool {
+        if self.inflight.is_none() && self.take_late() { return true; }
         let message = match self.receiver.try_recv() {
             Ok(message) => { self.inflight = None; message }
             Err(_) => {
