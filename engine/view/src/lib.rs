@@ -2,9 +2,10 @@
 use font8x8::UnicodeFonts;
 use fontdue::{Font, FontSettings, Metrics};
 pub use marder_css::{Family, Media};
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 
 mod flow;
+mod spare;
 pub use flow::{layout, layout_page, layout_with_images, BoxPaint, Clip, ImageRun, Layout, Run};
 
 type Letter = (char, usize, Family, bool);
@@ -12,16 +13,22 @@ type Letter = (char, usize, Family, bool);
 struct Memory { widths: HashMap<Letter, f32>, letters: HashMap<Letter, (Metrics, Arc<[u8]>)> }
 
 /// The fonts, and the letters that were already drawn.
-pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>, Mutex<Memory>);
+pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>, Mutex<Memory>, Vec<spare::Spare>);
 impl Typeface {
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Font::from_bytes(bytes, FontSettings::default()).ok(), Vec::new(), Mutex::default())
+        Self(Font::from_bytes(bytes, FontSettings::default()).ok(), Vec::new(), Mutex::default(), Vec::new())
     }
-    pub fn fallback() -> Self { Self(None, Vec::new(), Mutex::default()) }
+    pub fn fallback() -> Self { Self(None, Vec::new(), Mutex::default(), Vec::new()) }
     pub fn add_variant(&mut self, family: Family, bold: bool, bytes: &[u8]) {
         if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
             self.1.push((family, bold, font));
         }
+    }
+    /// Another font for the letters that the others do not have. It is only read when it is needed.
+    pub fn add_spare(&mut self, path: impl Into<PathBuf>) { self.3.push(spare::Spare { path: path.into(), bytes: OnceLock::new() }); }
+    fn spare(&self, font: &Font, c: char) -> Option<&spare::Spare> {
+        if c < '\u{a0}' || font.lookup_glyph_index(c) != 0 { return None; }
+        self.3.iter().find(|s| s.has(c))
     }
     fn select(&self, family: Family, bold: bool) -> Option<&Font> {
         self.1.iter().find(|(f, b, _)| *f == family && *b == bold).map(|(_, _, f)| f)
@@ -31,13 +38,13 @@ impl Typeface {
         let Some(font) = self.select(family, bold) else { return size as f32 * 0.75; };
         let mut memory = self.2.lock().unwrap_or_else(|e| e.into_inner());
         if memory.widths.len() > 50_000 { memory.widths.clear(); }
-        *memory.widths.entry((c, size, family, bold)).or_insert_with(|| font.metrics(c, size as f32).advance_width)
+        *memory.widths.entry((c, size, family, bold)).or_insert_with(|| self.spare(font, c).and_then(|s| s.draw(c, size as f32)).map_or_else(|| font.metrics(c, size as f32).advance_width, |l| l.0.advance_width))
     }
     fn letter(&self, c: char, size: usize, family: Family, bold: bool) -> Option<(Metrics, Arc<[u8]>)> {
         let font = self.select(family, bold)?;
         let mut memory = self.2.lock().unwrap_or_else(|e| e.into_inner());
         if memory.letters.len() > 8_000 { memory.letters.clear(); }
-        Some(memory.letters.entry((c, size, family, bold)).or_insert_with(|| { let (m, b) = font.rasterize(c, size as f32); (m, b.into()) }).clone())
+        Some(memory.letters.entry((c, size, family, bold)).or_insert_with(|| { let (m, b) = self.spare(font, c).and_then(|s| s.draw(c, size as f32)).unwrap_or_else(|| font.rasterize(c, size as f32)); (m, b.into()) }).clone())
     }
     pub fn measure(&self, s: &str, size: usize) -> f32 {
         self.measure_with(s, size, Family::Sans, false)

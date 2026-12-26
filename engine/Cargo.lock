@@ -712,6 +712,8 @@ dependencies = [
  "fontdue",
  "marder-css",
  "marder-html",
+ "tiny-skia",
+ "ttf-parser",
 ]
 
 [[package]]

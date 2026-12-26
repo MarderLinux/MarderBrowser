@@ -9,3 +9,5 @@ marder-html = { path = "../html" }
 marder-css = { path = "../css" }
 fontdue = "0.9"
 font8x8 = "0.3"
+ttf-parser = "0.25"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

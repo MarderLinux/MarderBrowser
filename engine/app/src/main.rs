@@ -47,6 +47,10 @@ fn font() -> Typeface {
             if let Ok(bytes) = fs::read(path) { font.add_variant(family, bold, &bytes); break; }
         }
     }
+    for path in ["C:/Windows/Fonts/seguisym.ttf", "C:/Windows/Fonts/seguiemj.ttf", "C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/YuGothM.ttc", "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/Nirmala.ttc", "C:/Windows/Fonts/LeelawUI.ttf", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf"] {
+        if Path::new(path).exists() { font.add_spare(path); }
+    }
     font
 }
 
@@ -77,6 +81,13 @@ fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Optio
     fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _)| bytes)
 }
 
+/// The addresses of a server. IPv4 comes first, because many networks announce IPv6 without a way to it.
+fn resolve(server: &str) -> io::Result<Vec<std::net::SocketAddr>> {
+    let mut all: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(server)?.collect();
+    all.sort_by_key(|a| a.is_ipv6());
+    Ok(all)
+}
+
 fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
     static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
     let jar = COOKIES.get_or_init(Default::default);
@@ -85,9 +96,11 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
         let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let own = page.is_none_or(|p| p.origin() == url.origin());
-        let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
+        // Open connections are used again
+        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+        let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build());
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
-        let mut request = agent.get(url.as_str());
+        let mut request = agent.get(url.as_str()).timeout(timeout);
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
         if let (true, Ok(mut jar)) = (own, jar.lock()) {
