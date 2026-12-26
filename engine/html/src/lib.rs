@@ -325,6 +325,7 @@ pub fn parse(input: &str) -> Result<Document, Error> { read(input, false) }
 
 /// Reads a page for scripts. Every attribute stays in `attrs` and nothing is left out,
 /// what is no HTML, for example a script or a style, is one text in its element.
+/// A comment is an element with the name `#comment`.
 pub fn parse_whole(input: &str) -> Result<Document, Error> { read(input, true) }
 
 /// Elements whose content is not read as HTML.
@@ -363,7 +364,14 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
         // The beginning of a huge page is better than nothing
         if count > MAX_NODES { break; }
         if rest.starts_with("<!--") {
-            rest = if rest.starts_with("<!-->") { &rest[5..] } else { rest[4..].find("-->").map(|n| &rest[4 + n + 3..]).unwrap_or("") };
+            let inside = if rest.starts_with("<!-->") { "" } else { rest[4..].find("-->").map_or(&rest[4..], |n| &rest[4..4 + n]) };
+            // Scripts use comments as marks for the places of their parts
+            if whole {
+                let mut mark = element("#comment");
+                if let Node::Element { children, .. } = &mut mark { children.push(Node::Text(inside.to_owned())); }
+                stack.last_mut().unwrap().children.push(mark);
+            }
+            rest = if rest.starts_with("<!-->") { &rest[5..] } else { rest.get(4 + inside.len() + 3..).unwrap_or("") };
             continue;
         }
         let tag_follows = rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
@@ -570,6 +578,12 @@ fn drawing(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn only_scripts_see_comments() {
+        assert_eq!(parse("a<!--$-->b").unwrap().children.len(), 2);
+        let d = parse_whole("a<!--$?--><!-->b<!--x").unwrap();
+        let marks: Vec<&str> = d.children.iter().filter_map(|n| match n { Node::Element { tag, children, .. } if tag == "#comment" => match &children[..] { [Node::Text(t)] => Some(t.as_str()), _ => None }, _ => None }).collect();
+        assert_eq!((d.children.len(), marks), (5, vec!["$?", "", "x"]));
+    }
     #[test] fn drawings_get_their_names_back() {
         assert_eq!(super::drawing("<svg viewbox='0 0 1 1'><lineargradient id=a></lineargradient><path clip-path='x'/></svg>"), "<svg viewBox='0 0 1 1'><linearGradient id=a></linearGradient><path clip-path='x'/></svg>");
     }
