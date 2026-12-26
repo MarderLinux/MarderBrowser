@@ -3,7 +3,7 @@
 use boa_engine::{native_function::NativeFunction, object::builtins::JsArray, object::JsObject, property::PropertyKey, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, Source};
 use marder_css::{style_parts, Element, Media, Place, Query};
 use marder_html::{is_opaque, is_void, parse_whole, Node};
-use std::{cell::RefCell, collections::{HashMap, VecDeque}, sync::Arc, time::{Duration, Instant}};
+use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque}, sync::{mpsc, Arc}, time::{Duration, Instant}};
 use url::Url;
 
 const NONE: usize = usize::MAX;
@@ -31,6 +31,8 @@ struct Item { tag: String, text: String, attrs: Vec<(String, String)>, parent: O
 struct Tree {
     items: Vec<Item>, address: Url, agent: String, media: Media, loader: Loader,
     waiting: VecDeque<usize>, current: Option<usize>, go: Option<Url>, log: Vec<String>, loads: usize, text: usize,
+    /// Elements with a function for clicks, and forms with one for sending
+    clicks: HashSet<usize>, sends: HashSet<usize>,
 }
 thread_local! { static TREE: RefCell<Option<Tree>> = const { RefCell::new(None) }; }
 fn tree<T>(work: impl FnOnce(&mut Tree) -> T) -> T { TREE.with_borrow_mut(|t| work(t.as_mut().expect("scripts only run inside of a page"))) }
@@ -65,6 +67,28 @@ impl Tree {
         for &k in &item.kids { self.content(k, out); }
     }
     fn top(&self, mut id: usize) -> usize { while let Some(p) = self.items[id].parent { id = p; } id }
+    /// Whether a click on the element has to go through the scripts.
+    fn clickable(&self, id: usize) -> bool {
+        let tag = self.items[id].tag.as_str();
+        if self.attr(id, "disabled").is_some() || matches!(tag, "html" | "body" | "main" | "form") { return false; }
+        if self.clicks.contains(&id) || self.attr(id, "onclick").is_some() {
+            // Large areas that listen for everything are no buttons
+            let mut text = String::new();
+            self.content(id, &mut text);
+            if text.trim().chars().count() <= 300 { return true; }
+        }
+        let form = || { let mut at = self.items[id].parent; while let Some(p) = at { if self.items[p].tag == "form" { return Some(p); } at = self.items[p].parent; } None };
+        // Forms without scripts are sent by the browser
+        let sends = || form().is_none_or(|f| self.sends.contains(&f));
+        let kind = self.attr(id, "type").unwrap_or("").to_ascii_lowercase();
+        match tag {
+            "button" => kind == "button" || sends(),
+            "input" => matches!(kind.as_str(), "checkbox" | "radio" | "button") || matches!(kind.as_str(), "submit" | "image") && sends(),
+            "label" => { let mut found = Vec::new(); self.sweep(id, &|t, k| t.items[k].tag == "input", false, &mut found); !found.is_empty() || self.attr(id, "for").is_some() }
+            "a" => self.attr(id, "href").is_none_or(|h| h.trim() == "#" || h.trim().starts_with("javascript:")) && self.attr(id, "role") == Some("button"),
+            _ => matches!(self.attr(id, "role"), Some("button" | "tab" | "menuitem" | "switch" | "checkbox" | "option")),
+        }
+    }
     /// `clean` leaves out what only matters to scripts.
     fn write(&self, id: usize, out: &mut String, clean: bool) {
         let item = &self.items[id];
@@ -79,7 +103,9 @@ impl Tree {
                 let element = !tag.starts_with('#');
                 if element {
                     out.push('<'); out.push_str(tag);
+                    if clean && self.clickable(id) { out.push_str(&format!(" marder-click=\"marder:click/{id}\"")); }
                     for (name, value) in &item.attrs {
+                        if clean && name.starts_with("marder-") { continue; }
                         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '/' | '=' | '<')) { continue; }
                         out.push(' '); out.push_str(name); out.push_str("=\"");
                         for c in value.chars() { match c { '&' => out.push_str("&amp;"), '"' => out.push_str("&quot;"), _ => out.push(c) } }
@@ -303,7 +329,17 @@ fn set_address(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
     tree(|t| if let Some(u) = t.address.join(&new).ok().filter(|u| u.origin() == t.address.origin()) { t.address = u; });
     Ok(JsValue::undefined())
 }
-fn go(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer { let to = text(a, 0, c)?; tree(|t| t.go = t.address.join(&to).ok().filter(|u| u.scheme() == "https")); Ok(JsValue::undefined()) }
+fn go(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
+    let to = text(a, 0, c)?;
+    tree(|t| if let Some(to) = t.address.join(&to).ok().filter(|u| u.scheme() == "https") {
+        // Another place on the same page is no other page
+        let (mut one, mut two) = (to.clone(), t.address.clone());
+        one.set_fragment(None); two.set_fragment(None);
+        if one == two && to.fragment().is_some() { t.address = to; } else { t.go = Some(to); }
+    });
+    Ok(JsValue::undefined())
+}
+fn listens(_: &JsValue, a: Args<'_>, _: &mut Context) -> Answer { let (id, send) = (node(a, 0)?, number(a, 1) == Some(1.0)); tree(|t| if send { t.sends.insert(id) } else { t.clicks.insert(id) }); Ok(JsValue::undefined()) }
 fn current(_: &JsValue, _: Args<'_>, _: &mut Context) -> Answer { Ok(id_of(tree(|t| t.current))) }
 fn script(_: &JsValue, a: Args<'_>, _: &mut Context) -> Answer { let id = node(a, 0)?; tree(|t| if !t.items[id].ran && t.waiting.len() < 200 { t.waiting.push_back(id); }); Ok(JsValue::undefined()) }
 fn fetch(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
@@ -330,12 +366,12 @@ const CALLS: &[(&str, Call)] = &[
     ("$log", log), ("$tag", tag), ("$data", content), ("$content", content), ("$setData", set_data), ("$clear", clear), ("$text", new_text), ("$create", create), ("$insert", insert), ("$remove", remove), ("$clone", clone),
     ("$parent", parent), ("$kids", kids), ("$beside", beside), ("$connected", connected), ("$order", order), ("$outer", outer), ("$inner", inner), ("$setInner", set_inner), ("$attr", attr), ("$setAttr", set_attr), ("$delAttr", del_attr),
     ("$attrs", attrs), ("$find", find), ("$matches", matches), ("$id", by_id), ("$declarations", parts), ("$url", address_parts), ("$setUrl", change_address), ("$address", address), ("$setAddress", set_address), ("$go", go),
-    ("$current", current), ("$script", script), ("$fetch", fetch), ("$media", media), ("$size", size), ("$agent", agent), ("$computed", computed),
+    ("$current", current), ("$script", script), ("$fetch", fetch), ("$media", media), ("$size", size), ("$agent", agent), ("$computed", computed), ("$listens", listens),
 ];
 
-struct Machine { context: Context, tick: JsObject, ready: JsObject, end: Instant }
+struct Machine { context: Context, tick: JsObject, ready: JsObject, click: JsObject, marks: JsObject, end: Instant, body: usize, before: usize, last: String }
 impl Machine {
-    fn new(end: Instant) -> JsResult<Self> {
+    fn new(end: Instant, body: usize, before: usize) -> JsResult<Self> {
         let mut context = Context::default();
         let limits = context.runtime_limits_mut();
         limits.set_loop_iteration_limit(3_000_000);
@@ -347,9 +383,9 @@ impl Machine {
         context.eval(Source::from_bytes(library.as_bytes()))?;
         let global = context.global_object();
         let mut take = |name: &str| -> JsResult<JsObject> { global.get(JsString::from(name), &mut context)?.as_object().ok_or_else(|| error("the library is not complete")) };
-        let (tick, ready) = (take("$tick")?, take("$ready")?);
-        for name in CALLS.iter().map(|c| c.0).chain(["$tick", "$ready"]) { global.delete_property_or_throw(PropertyKey::from(JsString::from(name)), &mut context)?; }
-        Ok(Self { context, tick, ready, end })
+        let (tick, ready, click, marks) = (take("$tick")?, take("$ready")?, take("$click")?, take("$marks")?);
+        for name in CALLS.iter().map(|c| c.0).chain(["$tick", "$ready", "$click", "$marks"]) { global.delete_property_or_throw(PropertyKey::from(JsString::from(name)), &mut context)?; }
+        Ok(Self { context, tick, ready, click, marks, end, body, before, last: String::new() })
     }
     fn over(&self) -> bool { Instant::now() >= self.end }
     fn note(&mut self, place: &str, e: JsError) { let line = format!("error in {place}: {e}").chars().take(500).collect(); tree(|t| if t.log.len() < 200 { t.log.push(line); }); }
@@ -372,6 +408,39 @@ impl Machine {
                 if place != "the page" { if let Err(e) = self.context.eval(Source::from_bytes(event.as_bytes())) { self.note("load", e); } self.jobs(); }
             }
         }
+    }
+    /// Lets the timers run until the page is quiet.
+    fn settle(&mut self) {
+        for _ in 0..1500 {
+            if self.over() { break; }
+            let tick = self.tick.clone();
+            match tick.call(&JsValue::undefined(), &[], &mut self.context) { Ok(v) if v.as_number() == Some(-1.0) => break, Ok(_) => {} Err(e) => self.note("a timer", e) }
+            self.jobs();
+            self.added();
+        }
+    }
+    fn press(&mut self, click: &Click) {
+        if click.node >= tree(|t| { t.loads = 0; t.go = None; t.items.len() }) { return; }
+        let fields: Vec<JsValue> = click.fields.iter().map(|(n, v)| array([string(n), string(v)], &mut self.context)).collect();
+        let fields = array(fields, &mut self.context);
+        let call = self.click.clone();
+        if let Err(e) = call.call(&JsValue::undefined(), &[id_of(Some(click.node)), fields], &mut self.context) { self.note("a click", e); }
+        self.jobs();
+        self.added();
+        self.settle();
+    }
+    /// The page as it is now. The HTML is empty when nothing has changed.
+    fn outcome(&mut self) -> Outcome {
+        let marks = self.marks.clone();
+        if let Err(e) = marks.call(&JsValue::undefined(), &[], &mut self.context) { self.note("the marks", e); }
+        let (body, before) = (self.body, self.before);
+        let (mut html, address, go, log) = tree(|t| {
+            // A script that only removed the page has not done its work
+            let html = if before > 200 && words(t, body) < before / 4 { t.log.push("the scripts removed the content, the page stays as it came".into()); String::new() } else { let mut out = String::new(); t.write(0, &mut out, true); out };
+            (html, t.address.clone(), t.go.take(), std::mem::take(&mut t.log))
+        });
+        if html == self.last { html.clear(); } else { self.last.clone_from(&html); }
+        Outcome { html, address, go, log }
     }
     fn state(&mut self, name: &str) {
         let ready = self.ready.clone();
@@ -402,9 +471,12 @@ fn code_of(id: usize, loaded: &HashMap<Url, String>) -> Option<(String, String)>
     }
 }
 
-fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, end: Instant) -> Option<Outcome> {
+/// How many letters the page shows.
+fn words(t: &Tree, body: usize) -> usize { let mut out = String::new(); t.write(body, &mut out, true); parse_whole(&out).map_or(0, |d| count(&d.children)) }
+
+fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, end: Instant) -> Option<(Option<Machine>, Outcome)> {
     let page = parse_whole(html).ok()?;
-    let mut t = Tree { items: Vec::new(), address: address.clone(), agent, media: size, loader, waiting: VecDeque::new(), current: None, go: None, log: Vec::new(), loads: 0, text: 0 };
+    let mut t = Tree { items: Vec::new(), address: address.clone(), agent, media: size, loader, waiting: VecDeque::new(), current: None, go: None, log: Vec::new(), loads: 0, text: 0, clicks: HashSet::new(), sends: HashSet::new() };
     t.add("#document", "");
     t.take_in(&page.children, 0);
     // Scripts rely on a root, a head and a body
@@ -432,31 +504,37 @@ fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, en
     // First what stops the page, then what may wait
     let later = |t: &Tree, k: usize| t.attr(k, "src").is_some() && (t.attr(k, "defer").is_some() || t.attr(k, "async").is_some());
     let (last, first): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|k| later(&t, *k));
-    let words = |t: &Tree| { let mut out = String::new(); t.write(body, &mut out, true); marder_html::parse_whole(&out).map_or(0, |d| count(&d.children)) };
-    let before = words(&t);
+    let before = words(&t, body);
     let load = t.loader.scripts.clone();
     TREE.set(Some(t));
     let loaded: HashMap<Url, String> = addresses.iter().cloned().zip(load(&addresses)).filter_map(|(u, c)| Some((u, c?))).collect();
-    let mut machine = match Machine::new(end) { Ok(m) => m, Err(e) => { return Some(Outcome { html: String::new(), address, go: None, log: vec![format!("error in the library: {e}")] }); } };
+    let mut machine = match Machine::new(end, body, before) { Ok(m) => m, Err(e) => { return Some((None, Outcome { html: String::new(), address, go: None, log: vec![format!("error in the library: {e}")] })); } };
     for id in first.into_iter().chain(last) {
         if machine.over() { break; }
         if let Some((code, place)) = code_of(id, &loaded) { machine.run(id, &code, &place); machine.added(); }
     }
     machine.state("interactive");
     machine.state("complete");
-    for _ in 0..1500 {
-        if machine.over() { break; }
-        let tick = machine.tick.clone();
-        match tick.call(&JsValue::undefined(), &[], &mut machine.context) { Ok(v) if v.as_number() == Some(-1.0) => break, Ok(_) => {} Err(e) => machine.note("a timer", e) }
-        machine.jobs();
-        machine.added();
-    }
-    drop(machine);
-    let mut t = TREE.take()?;
-    // A script that only removed the page has not done its work
-    let html = if before > 200 && words(&t) < before / 4 { t.log.push("the scripts removed the content, the page stays as it came".into()); String::new() } else { let mut out = String::new(); t.write(0, &mut out, true); out };
-    Some(Outcome { html, address: t.address, go: t.go, log: t.log })
+    machine.settle();
+    let outcome = machine.outcome();
+    // Pages that nobody can click need no scripts any longer
+    let machine = outcome.html.contains(" marder-click=").then_some(machine);
+    Some((machine, outcome))
 }
+
+struct Click { node: usize, fields: Vec<(String, String)> }
+/// The scripts of a page that is shown. They end when this is dropped.
+pub struct Session { ask: mpsc::Sender<Click>, answers: mpsc::Receiver<Outcome> }
+impl Session {
+    /// Clicks the element behind an address like `marder:click/7`. `fields` are the names and values
+    /// of the fields that were edited. None is for scripts that never end, the session is of no use then.
+    pub fn click(&self, node: usize, fields: Vec<(String, String)>) -> Option<Outcome> {
+        self.ask.send(Click { node, fields }).ok()?;
+        self.answers.recv_timeout(CLICK_TIME + Duration::from_secs(2)).ok()
+    }
+}
+/// How long the scripts may take after a click
+const CLICK_TIME: Duration = Duration::from_secs(3);
 
 /// How many letters a page shows.
 fn count(nodes: &[Node]) -> usize {
@@ -465,19 +543,30 @@ fn count(nodes: &[Node]) -> usize {
 
 /// Runs the scripts of a page and returns the changed page. The HTML is empty when the page should stay
 /// as it was. None is for pages without scripts and for scripts that never end.
-pub fn run(html: &str, address: &Url, agent: &str, size: Media, loader: Loader, time: Duration) -> Option<Outcome> {
+pub fn run(html: &str, address: &Url, agent: &str, size: Media, loader: Loader, time: Duration) -> Option<(Outcome, Session)> {
     if !html.contains("<script") && !html.contains("<SCRIPT") { return None; }
     let (html, address, agent) = (html.to_owned(), address.clone(), agent.to_owned());
     let end = Instant::now() + time;
-    let (tell, hear) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("scripts".into()).stack_size(256 * 1024 * 1024).spawn(move || { let _ = tell.send(work(&html, address, agent, size, loader, end)); }).ok()?;
-    hear.recv_timeout(time + Duration::from_secs(2)).ok().flatten()
+    let ((tell, answers), (ask, asked)) = (mpsc::channel(), mpsc::channel::<Click>());
+    std::thread::Builder::new().name("scripts".into()).stack_size(256 * 1024 * 1024).spawn(move || {
+        let Some((machine, first)) = work(&html, address, agent, size, loader, end) else { return; };
+        if tell.send(first).is_err() { return; }
+        let Some(mut machine) = machine else { return; };
+        for click in asked {
+            machine.end = Instant::now() + CLICK_TIME;
+            machine.press(&click);
+            if tell.send(machine.outcome()).is_err() { return; }
+        }
+    }).ok()?;
+    let first = answers.recv_timeout(time + Duration::from_secs(2)).ok()?;
+    Some((first, Session { ask, answers }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn page(html: &str) -> Outcome {
+    fn page(html: &str) -> Outcome { open(html).0 }
+    fn open(html: &str) -> (Outcome, Session) {
         let loader = Loader {
             scripts: Arc::new(|all| all.iter().map(|u| match u.path() { "/a.js" => Some("window.a = 'loaded';".into()), "/late.js" => Some("document.body.append(' late');".into()), _ => None }).collect()),
             data: Arc::new(|u| (u.path() == "/data.json").then(|| (200, "application/json".into(), "{\"name\":\"Marder\"}".into()))),
@@ -501,6 +590,31 @@ mod tests {
     #[test] fn other_documents() {
         shows("const d = document.implementation.createHTMLDocument('T'); d.body.innerHTML = '<form></form><form id=f></form>'; say(d.body.childNodes.length); say(d.title); say(d.getElementById('f').tagName); say(document.getElementById('f')); say(document.querySelectorAll('li').length)", "2|T|FORM|null|2");
         shows("const d = new DOMParser().parseFromString('<html><body class=x><p>A</p></body></html>', 'text/html'); say(d.body.className); say(d.querySelector('p').textContent); say(document.doctype instanceof DocumentType)", "x|A|true");
+    }
+    /// The number of the element that `text` stands in
+    fn mark(html: &str, text: &str) -> usize {
+        let before = &html[..html.find(text).unwrap_or_else(|| panic!("{text} is missing in {html}"))];
+        let at = before.rfind("marder:click/").unwrap_or_else(|| panic!("nothing to click before {text} in {html}")) + 13;
+        before[at..].split('"').next().unwrap().parse().unwrap()
+    }
+    #[test] fn clicks() {
+        let (o, s) = open("<button type=button id=b>More</button><div id=m class=closed>Menu</div><p>Text</p><button onclick='this.textContent = 1 + 1'>Two</button><a id=l href=/there>Link</a><script>b.addEventListener('click', () => { m.classList.toggle('closed'); setTimeout(() => m.append('!'), 100); }); l.onclick = e => { if (m.className) e.preventDefault(); };</script>");
+        assert_eq!(o.html.matches("marder-click").count(), 3, "{}", o.html);
+        let p = s.click(mark(&o.html, "Link"), vec![]).unwrap();
+        assert!(p.html.is_empty() && p.go.is_none());
+        let p = s.click(mark(&o.html, "More"), vec![]).unwrap();
+        assert!(p.html.contains("class=\"\">Menu!</div>"), "{} {:#?}", p.html, p.log);
+        assert_eq!(s.click(mark(&o.html, "Link"), vec![]).unwrap().go.unwrap().path(), "/there");
+        assert!(s.click(mark(&o.html, "Two"), vec![]).unwrap().html.contains(">2</button>"));
+    }
+    #[test] fn forms() {
+        let (o, s) = open("<form action=/plain><input name=q><button>Plain</button></form><form id=f action=/find><input name=q><input type=checkbox name=c id=c><label for=c>Label</label><button name=go value=1>Send</button></form><p id=out></p><script>f.addEventListener('submit', e => { if (!c.checked) { e.preventDefault(); out.textContent = f.elements.q.value; } }); c.onchange = () => { out.textContent = 'changed'; }</script>");
+        assert!(!o.html[..o.html.find("Plain").unwrap()].contains("marder-click"));
+        let p = s.click(mark(&o.html, "Send"), vec![("q".into(), "marten".into())]).unwrap();
+        assert!(p.go.is_none() && p.html.contains(">marten</p>"), "{} {:#?}", p.html, p.log);
+        let p = s.click(mark(&o.html, "Label"), vec![]).unwrap();
+        assert!(p.html.contains(">changed</p>") && p.html.contains("checked"), "{} {:#?}", p.html, p.log);
+        assert_eq!(s.click(mark(&o.html, "Send"), vec![]).unwrap().go.unwrap().as_str(), "https://example.org/find?q=marten&c=on&go=1");
     }
     #[test] fn events_and_time() {
         shows("document.addEventListener('DOMContentLoaded', () => say('dom')); window.addEventListener('load', () => say('load')); setTimeout(() => say('later'), 50); setTimeout(say, 10, 'soon'); Promise.resolve().then(() => say('job')); say('now')", "now|job|dom|load|soon|later");

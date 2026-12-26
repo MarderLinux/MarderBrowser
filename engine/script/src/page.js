@@ -22,6 +22,7 @@ const listeners = new WeakMap();
 class EventTarget {
   addEventListener(type, call, o) {
     if (!call) return;
+    if (this instanceof Node && this._ !== undefined) { if (/^(click|mousedown|mouseup|pointerdown|pointerup)$/.test(type)) $listens(this._, 0); else if (type === 'submit') $listens(this._, 1); }
     const once = !!(o && o.once), capture = o === true || !!(o && o.capture);
     let all = listeners.get(this); if (!all) listeners.set(this, all = {});
     const list = all[type] || (all[type] = []);
@@ -40,7 +41,7 @@ class EventTarget {
     const run = (n, capture) => {
       e.currentTarget = n;
       const all = listeners.get(n), list = all && all[e.type] ? all[e.type].slice() : [];
-      if (!capture) { const own = n['on' + e.type]; if (typeof own === 'function') list.push({ call: own, capture: false }); }
+      if (!capture) { const own = n['on' + e.type] || inline(n, e.type); if (typeof own === 'function') list.push({ call: own, capture: false }); }
       for (const l of list) {
         if (l.capture !== capture && n !== this) continue;
         if (n === this && capture !== l.capture) continue;
@@ -55,6 +56,8 @@ class EventTarget {
     return !e.defaultPrevented;
   }
 }
+// What is written in an attribute like onclick
+const inline = (n, type) => { const code = n instanceof Element && n.getAttribute('on' + type); if (!code) return null; try { return new Function('event', code); } catch (x) { report(x); return null; } };
 const report = x => { $log('error', x && x.stack ? String(x) + ' ' + x.stack : String(x)); };
 
 // ---- nodes
@@ -219,7 +222,7 @@ class HTMLElement extends Element {
   get innerText() { return this.textContent; } set innerText(v) { this.textContent = v; } get outerText() { return this.textContent; }
   get offsetParent() { return this.isConnected ? document.body : null; }
   focus() { focused = this; this.dispatchEvent(new Event('focus')); } blur() { focused = null; this.dispatchEvent(new Event('blur')); }
-  click() { this.dispatchEvent(new events.MouseEvent('click', { bubbles: true, cancelable: true })); }
+  click() { press(this); }
   attachInternals() { return { setFormValue() {}, setValidity() {}, states: new Set(), form: null }; }
   showPopover() { this.setAttribute('data-popover-open', ''); } hidePopover() { this.removeAttribute('data-popover-open'); } togglePopover() { this.toggleAttribute('data-popover-open'); }
 }
@@ -255,7 +258,7 @@ Object.defineProperties(HTMLSelectElement.prototype, Object.getOwnPropertyDescri
   get selectedOptions() { const o = this.options[this.selectedIndex]; return list(o ? [o._] : []); }, add(o, b) { this.insertBefore(o, b || null); }, get type() { return 'select-one'; } }));
 kind('option', 'HTMLOptionElement', { disabled: 'bool', label: 'text', defaultSelected: { a: 'selected', t: 'bool' } }, { get value() { const v = this.getAttribute('value'); return v === null ? this.text : v; }, set value(v) { this.setAttribute('value', v); }, get text() { return this.textContent.trim().replace(/\s+/g, ' '); }, set text(v) { this.textContent = v; }, get selected() { return this.hasAttribute('selected'); }, set selected(v) { this.toggleAttribute('selected', !!v); }, get index() { const s = this.closest('select'); return s ? s.options.indexOf(this) : 0; } });
 kind('button', 'HTMLButtonElement', { type: { a: 'type', t: 'text', d: 'submit' }, name: 'text', value: 'text', disabled: 'bool' }, { get form() { return this.closest('form'); } });
-kind('form', 'HTMLFormElement', { action: 'url', method: { a: 'method', t: 'text', d: 'get' }, name: 'text', target: 'text', enctype: 'text', noValidate: 'bool' }, { get elements() { return named(this.querySelectorAll('input,select,textarea,button')); }, get length() { return this.elements.length; }, submit() {}, requestSubmit() { this.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); }, reset() {}, checkValidity() { return true; }, reportValidity() { return true; } });
+kind('form', 'HTMLFormElement', { action: 'url', method: { a: 'method', t: 'text', d: 'get' }, name: 'text', target: 'text', enctype: 'text', noValidate: 'bool' }, { get elements() { return named(this.querySelectorAll('input,select,textarea,button')); }, get length() { return this.elements.length; }, submit() { leave(this, null); }, requestSubmit() { send(this, null); }, reset() {}, checkValidity() { return true; }, reportValidity() { return true; } });
 kind('label', 'HTMLLabelElement', { htmlFor: { a: 'for', t: 'text' } }, { get control() { return this.htmlFor ? document.getElementById(this.htmlFor) : this.querySelector('input,select,textarea,button'); } });
 kind('iframe', 'HTMLIFrameElement', { src: 'url', name: 'text', width: 'text', height: 'text', allow: 'text', sandbox: 'text' }, { get contentWindow() { return null; }, get contentDocument() { return null; } });
 kind('template', 'HTMLTemplateElement', {}, { get content() { if (!this._content) { const f = document.createDocumentFragment(); $setInner(f._, $data(this._)); hide(this, { _content: f }); } return this._content; }, get innerHTML() { return $data(this._); }, set innerHTML(v) { $setData(this._, String(v)); hide(this, { _content: undefined }); } });
@@ -349,9 +352,39 @@ const location = {}; parts.slice(0, 8).concat('host').forEach(k => Object.define
 Object.assign(location, { assign(v) { $go(resolve(v)); }, replace(v) { $go(resolve(v)); }, reload() {}, toString() { return $address(); }, ancestorOrigins: [] });
 
 // ---- time
-let clock = 0, last = 0; let timers = [];
+let clock = 0, last = 0, limit = 5000; let timers = [];
 const start = Date.now();
-G.$tick = () => { if (!timers.length) return -1; let b = 0; for (let i = 1; i < timers.length; i++) if (timers[i].at < timers[b].at) b = i; const t = timers[b]; if (t.at > 5000) return -1; clock = Math.max(clock, t.at); if (t.every === undefined) timers.splice(b, 1); else t.at = clock + Math.max(t.every, 10); try { if (typeof t.call === 'function') t.call(...t.args); else (0, eval)(String(t.call)); } catch (x) { report(x); } return clock; };
+// What a click does besides its events
+const leave = (form, by) => {
+  if (String(form.method).toLowerCase() !== 'get') return;
+  const to = new URL(form.action || location.href), data = new URLSearchParams();
+  for (const [k, v] of new FormData(form)) if (typeof v === 'string') { const e = form.elements.find(e => e.name === k && /^(submit|button|image|reset)$/.test(e.type)); if (!e || e === by) data.append(k, v); }
+  to.search = data.toString(); $go(to.href);
+};
+const send = (form, by) => { if (form.dispatchEvent(new events.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: by }))) leave(form, by); };
+const press = n => {
+  if (n.disabled) return;
+  const input = n.localName === 'input' ? n.type : '', box = input === 'checkbox' || input === 'radio', before = box && n.checked;
+  const group = input === 'radio' && n.name ? (n.form || document).querySelectorAll('input').filter(e => e.type === 'radio' && e.name === n.name) : [n], were = group.map(e => e.checked);
+  if (box) { if (input === 'radio') for (const e of group) e.checked = e === n; else n.checked = !before; }
+  if (!n.dispatchEvent(new events.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0, detail: 1, clientX: 0, clientY: 0 }))) { if (box) group.forEach((e, i) => { e.checked = were[i]; }); return; }
+  if (box && n.checked !== before) for (const t of ['input', 'change']) n.dispatchEvent(new Event(t, { bubbles: true }));
+  const label = n.closest('label');
+  if (label && !box && !/^(input|select|textarea|button|a)$/.test(n.localName)) { const c = label.control; if (c && c !== n) return press(c); }
+  const button = n.closest('button') || (/^(submit|image)$/.test(input) ? n : null);
+  if (button && button.form && !/^(button|reset)$/.test(button.type)) return send(button.form, button);
+  const link = n.closest('a[href]');
+  if (link && !link.getAttribute('href').startsWith('javascript:')) $go(link.href);
+};
+G.$click = (id, fields) => {
+  const n = wrap(id); limit = clock + 2000;
+  for (const [name, value] of fields) for (const f of document.querySelectorAll('input,textarea')) if (f.name === name && f.value !== value) { f.value = value; for (const t of ['input', 'change']) f.dispatchEvent(new Event(t, { bubbles: true })); }
+  for (const [t, kind] of [['pointerdown', 'PointerEvent'], ['mousedown', 'MouseEvent'], ['pointerup', 'PointerEvent'], ['mouseup', 'MouseEvent']]) n.dispatchEvent(new events[kind](t, { bubbles: true, cancelable: true, composed: true, button: 0, isPrimary: true, pointerId: 1, pointerType: 'mouse' }));
+  press(n);
+};
+// Elements that got their function without addEventListener
+G.$marks = () => { for (const [id, n] of wraps) if (typeof n.onclick === 'function') $listens(id, 0); };
+G.$tick = () => { if (!timers.length) return -1; let b = 0; for (let i = 1; i < timers.length; i++) if (timers[i].at < timers[b].at) b = i; const t = timers[b]; if (t.at > limit) return -1; clock = Math.max(clock, t.at); if (t.every === undefined) timers.splice(b, 1); else t.at = clock + Math.max(t.every, 10); try { if (typeof t.call === 'function') t.call(...t.args); else (0, eval)(String(t.call)); } catch (x) { report(x); } return clock; };
 const later = (call, ms, args, every) => { const id = ++last; timers.push({ id, call, at: clock + Math.max(0, +ms || 0), every, args }); return id; };
 const stop = id => { timers = timers.filter(t => t.id !== id); };
 G.$ready = state => { ready = state; document.dispatchEvent(new Event('readystatechange')); if (state === 'interactive') document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); else { for (const i of document.images) i.dispatchEvent(new Event('load')); G.dispatchEvent(new Event('load')); if (typeof G.onload === 'function' && !(listeners.get(G) || {}).load) {} G.dispatchEvent(new events.PageTransitionEvent('pageshow', { persisted: false })); } };

@@ -81,6 +81,28 @@ fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Optio
     fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _)| bytes)
 }
 
+/// Styles, scripts and pictures of the last minutes. Every server has its own, so no page
+/// can find out what others have loaded.
+type Parts = std::collections::VecDeque<(String, Instant, std::sync::Arc<Vec<u8>>)>;
+static PARTS: std::sync::Mutex<Parts> = std::sync::Mutex::new(Parts::new());
+const PARTS_AGE: Duration = Duration::from_secs(600);
+const PARTS_BYTES: usize = 64 * 1024 * 1024;
+fn fetch_kept(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    let key = format!("{} {input}", page.origin().ascii_serialization());
+    if let Ok(parts) = PARTS.lock() {
+        if let Some((_, _, bytes)) = parts.iter().find(|(k, at, b)| *k == key && at.elapsed() < PARTS_AGE && b.len() <= limit) { return Some(bytes.to_vec()); }
+    }
+    let bytes = fetch_part(input, page, limit, deadline)?;
+    if let Ok(mut parts) = PARTS.lock() {
+        parts.retain(|(k, at, _)| *k != key && at.elapsed() < PARTS_AGE);
+        parts.push_back((key, Instant::now(), std::sync::Arc::new(bytes.clone())));
+        while parts.iter().map(|p| p.2.len()).sum::<usize>() > PARTS_BYTES { parts.pop_front(); }
+    }
+    Some(bytes)
+}
+/// A page that is loaded again gets everything new.
+fn forget_parts() { if let Ok(mut parts) = PARTS.lock() { parts.clear(); } }
+
 /// The addresses of a server. IPv4 comes first, because many networks announce IPv6 without a way to it.
 fn resolve(server: &str) -> io::Result<Vec<std::net::SocketAddr>> {
     let mut all: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(server)?.collect();
@@ -128,17 +150,31 @@ fn load_url(address: &str) -> Result<Page, String> {
     for hop in 0..4 {
         let (mut html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
         address = at;
-        if let Some(done) = https(&address).ok().and_then(|url| run_scripts(&html, &url, deadline)) {
+        let mut session = None;
+        if let Some((done, scripts)) = https(&address).ok().and_then(|url| run_scripts(&html, &url, deadline)) {
             // Some pages only send the visitor on
             if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
-            if !done.html.is_empty() { html = done.html; address = done.address.into(); }
+            if !done.html.is_empty() { if done.html.contains(" marder-click=") { session = Some(scripts); } html = done.html; address = done.address.into(); }
         }
-        let page = Page::new_until(&html, address, false, deadline)?;
+        let mut page = Page::new_until(&html, address, false, deadline, None)?;
+        page.session = std::sync::Mutex::new(session);
         remaining(deadline)?;
         return Ok(page);
     }
     Err("Too many redirects".into())
 }
+
+/// Gives a click to the scripts of a page. Returns the new page and whether it has another address.
+fn click_page(old: &Page, session: marder_script::Session, node: usize, fields: Vec<(String, String)>) -> Option<(Page, bool)> {
+    let done = session.click(node, fields)?;
+    show_log(&done);
+    if let Some(go) = done.go { return Some((load_url(go.as_str()).unwrap_or_else(|_| Page::error(go.as_str())), true)); }
+    if done.html.is_empty() { if let Ok(mut place) = old.session.lock() { *place = Some(session); } return None; }
+    let mut page = Page::new_until(&done.html, done.address.into(), false, Instant::now() + LOAD_TIMEOUT, Some(old)).ok()?;
+    page.session = std::sync::Mutex::new(Some(session));
+    Some((page, false))
+}
+fn show_log(done: &marder_script::Outcome) { if env::var_os("MARDER_LOG").is_some() { for line in &done.log { eprintln!("{line}"); } } }
 
 /// Whether pages may run scripts. `--no-scripts` turns them off.
 static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -146,23 +182,23 @@ static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 const SCRIPT_TIME: Duration = Duration::from_secs(4);
 
 /// Scripts only get other scripts and data from the server of their own page.
-fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<marder_script::Outcome> {
+fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<(marder_script::Outcome, marder_script::Session)> {
     if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
     let time = SCRIPT_TIME.min(remaining(deadline).ok()?);
-    let end = Instant::now() + time;
+    let end = || Instant::now() + SCRIPT_TIME;
     let (one, two) = (address.clone(), address.clone());
     let loader = marder_script::Loader {
-        scripts: std::sync::Arc::new(move |all| parallel(all, |u| fetch_part(u.as_str(), &one, 4 * 1024 * 1024, end).map(|b| String::from_utf8_lossy(&b).into_owned()))),
+        scripts: std::sync::Arc::new(move |all| parallel(all, |u| fetch_kept(u.as_str(), &one, 4 * 1024 * 1024, end()).map(|b| String::from_utf8_lossy(&b).into_owned()))),
         data: std::sync::Arc::new(move |u| {
             if u.origin() != two.origin() { return None; }
-            let text = String::from_utf8_lossy(&fetch_part(u.as_str(), &two, 4 * 1024 * 1024, end)?).into_owned();
+            let text = String::from_utf8_lossy(&fetch_part(u.as_str(), &two, 4 * 1024 * 1024, end())?).into_owned();
             let kind = if text.trim_start().starts_with(['{', '[']) { "application/json" } else { "text/html" };
             Some((200, kind.into(), text))
         }),
     };
     let agent = if cfg!(windows) { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarderBrowser/0.1" } else { "Mozilla/5.0 (X11; Linux x86_64) MarderBrowser/0.1" };
     let done = marder_script::run(html, address, agent, Media { width: 1280.0, height: 800.0, dark: false }, loader, time);
-    if let (Some(done), true) = (&done, env::var_os("MARDER_LOG").is_some()) { for line in &done.log { eprintln!("{line}"); } }
+    if let Some((done, _)) = &done { show_log(done); }
     done
 }
 
@@ -353,17 +389,20 @@ fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Opti
 struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
-    images: HashMap<String, Picture>, dimensions: HashMap<String, (u32, u32)>,
+    images: HashMap<String, std::sync::Arc<Picture>>, dimensions: HashMap<String, (u32, u32)>,
+    /// The scripts, as long as they can be asked
+    session: std::sync::Mutex<Option<marder_script::Session>>,
 }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
-        Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT)
+        Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT, None)
     }
-    fn new_until(html: &str, address: String, home: bool, deadline: Instant) -> Result<Self, String> {
+    /// Pictures of `old`, an earlier state of the page, are used again.
+    fn new_until(html: &str, address: String, home: bool, deadline: Instant, old: Option<&Page>) -> Result<Self, String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let base = https(&address).ok();
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
-        let part = |link: &str, limit: usize| base.as_ref().and_then(|b| fetch_part(b.join(link).ok()?.as_str(), b, limit, deadline));
+        let part = |link: &str, limit: usize| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, deadline));
         let mut left = MAX_SHEETS;
         doc.styles.retain(|s| match s { StyleSource::Inline(_) => true, StyleSource::Link(_) if left > 0 => { left -= 1; true } _ => false });
         let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned());
@@ -374,8 +413,8 @@ impl Page {
             _ => String::new(),
         }).into_iter().map(StyleSource::Inline).collect();
         let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
-        let mut load = |sources: Vec<String>, images: &mut HashMap<String, Picture>, dimensions: &mut HashMap<String, (u32, u32)>| {
-            let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
+        let mut load = |sources: Vec<String>, images: &mut HashMap<String, std::sync::Arc<Picture>>, dimensions: &mut HashMap<String, (u32, u32)>| {
+            let pictures = parallel(&sources, |src| if let Some(picture) = old.and_then(|o| o.images.get(src)) { return Some(picture.clone()); } else if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) }.map(std::sync::Arc::new));
             for (src, picture) in sources.into_iter().zip(pictures) {
                 let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
                 decoded_bytes += picture.rgba.len();
@@ -393,7 +432,7 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self { id, doc, address, home, images, dimensions })
+        Ok(Self { id, doc, address, home, images, dimensions, session: Default::default() })
     }
     fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
     fn error(address: &str) -> Self {

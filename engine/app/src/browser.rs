@@ -36,6 +36,8 @@ impl Tab {
     pub fn can_back(&self) -> bool { self.index > 0 }
     pub fn can_forward(&self) -> bool { self.index + 1 < self.entries.len() }
     pub fn push(&mut self, page: Page) {
+        // Only the page that is shown keeps its scripts
+        if let Ok(mut session) = self.entry().page.session.lock() { *session = None; }
         self.entries.truncate(self.index + 1);
         self.entries.push(Entry { page: Arc::new(page), scroll: 0.0 });
         if self.entries.len() > MAX_HISTORY { self.entries.remove(0); }
@@ -44,8 +46,9 @@ impl Tab {
 }
 
 #[derive(Clone, Copy)]
-enum Mode { Push, Replace }
-struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Page }
+enum Mode { Push, Replace, Keep }
+/// Without a page nothing has changed
+struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page> }
 struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant, timed_out: bool }
 
 #[derive(Default)]
@@ -170,10 +173,29 @@ impl Browser {
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let page = load_url(&address).unwrap_or_else(|_| Page::error(&address));
-            let _ = sender.send(ResultMessage { tab: id, token, mode, page });
+            let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
+        });
+    }
+    /// Gives a click to the scripts of the page.
+    fn click(&mut self, node: usize) {
+        if self.inflight.is_some() { return; }
+        let page = self.tab().entry().page.clone();
+        // A page from the history has to be loaded again before it can do something
+        let Some(session) = page.session.lock().ok().and_then(|mut s| s.take()) else { self.reload(); return; };
+        let fields = page.doc.forms().iter().flat_map(|f| &f.fields).filter_map(|f| Some((f.name.clone(), self.form_values.get(&f.id)?.clone()))).collect();
+        let (tab, token) = (self.tab().id, self.next_token);
+        self.next_token += 1;
+        self.tab_mut().pending = Some(token);
+        self.inflight = Some(Inflight { tab, token, address: page.address.clone(), mode: Mode::Keep, deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
+        self.editor.focused = false; self.form_edit = None;
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let (page, mode) = match crate::click_page(&page, session, node, fields) { Some((page, true)) => (Some(page), Mode::Push), Some((page, false)) => (Some(page), Mode::Keep), None => (None, Mode::Keep) };
+            let _ = sender.send(ResultMessage { tab, token, mode, page });
         });
     }
     pub fn reload(&mut self) {
+        crate::forget_parts();
         let address = self.tab().entry().page.address.clone();
         if address == "marder:home" || https(&address).is_ok() { self.navigate(&address, true); return; }
         // Only startup arguments can create a local file page.
@@ -193,19 +215,25 @@ impl Browser {
                 job.timed_out = true;
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
                 tab.pending = None;
+                if matches!(job.mode, Mode::Keep) { return true; }
                 let page = Page::error(&job.address);
                 match job.mode {
                     Mode::Push => tab.push(page),
-                    Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
+                    _ => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
                 }
                 return true;
             }
         };
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == message.tab && t.pending == Some(message.token)) else { return false; };
         tab.pending = None;
+        let Some(mut page) = message.page else { return true; };
         match message.mode {
-            Mode::Push => tab.push(message.page),
-            Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(message.page), scroll: 0.0 },
+            Mode::Push => { tab.push(page); if tab.id == self.tabs[self.active].id { self.form_values.clear(); } }
+            Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
+            Mode::Keep => {
+                for (id, value) in &self.form_values { page.doc.set_field_value(*id, value); }
+                tab.entry_mut().page = Arc::new(page);
+            }
         }
         true
     }
@@ -213,6 +241,7 @@ impl Browser {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
             self.form_control(id); return;
         }
+        if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node); return; }
         if href.starts_with("marder:details/") {
             if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
                 if page.doc.toggle_details(href) { self.folds = self.folds.wrapping_add(1 << 32); }
@@ -323,7 +352,7 @@ mod tests {
     }
     #[test] fn stale_results_do_not_replace_a_tab() {
         let mut b = Browser::new(Page::home());
-        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Page::home() }).unwrap();
+        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Some(Page::home()) }).unwrap();
         assert!(!b.poll()); assert_eq!(b.tab().entry().page.address, "marder:home");
     }
     #[test] fn home_navigation_truncates_forward_history() {

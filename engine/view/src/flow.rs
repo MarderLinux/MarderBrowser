@@ -179,17 +179,17 @@ impl<'a> Builder<'_, 'a> {
                     if s.display == Display::Contents {
                         out.extend(self.nodes(children, &path, Style { display: parent.display, ..s }, href));
                     } else if s.display != Display::None {
-                        let href = if tag == "a" { link.as_deref().filter(|v| !v.starts_with("marder:field/") && !v.starts_with("marder:details/")) } else { href };
+                        let href = if tag == "a" { link.as_deref().filter(|v| !["marder:field/", "marder:details/", "marder:click/"].iter().any(|own| v.starts_with(own))) } else { href };
                         let get = |name: &str| attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
                         // The title of a part that can be folded opens and closes it
                         let folded = path.len().checked_sub(2).map(|i| path[i].element()).filter(|e| tag == "summary" && e.tag == "details");
-                        let href = folded.and_then(|e| self.addresses.get(&(e as *const Element<'_> as usize)).copied()).or(if tag == "button" { get("marder-field") } else { None }).or(href);
+                        let href = folded.and_then(|e| self.addresses.get(&(e as *const Element<'_> as usize)).copied()).or(get("marder-click")).or(if tag == "button" { get("marder-field") } else { None }).or(href);
                         let kind = match tag.as_str() {
                             "br" => Some(Kind::Break),
                             "img" | "svg" => image.as_ref().map(Kind::Image),
                             "button" => Some(Kind::Element),
                             "input" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), children).map(|label| {
-                                let target = control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id));
+                                let target = get("marder-click").map(str::to_owned).or_else(|| control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id)));
                                 Kind::Field(label, target)
                             }),
                             "wbr" => None,
