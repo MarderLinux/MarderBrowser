@@ -56,6 +56,7 @@ impl Tree {
         for node in nodes {
             let id = match node {
                 Node::Text(text) => self.add("#text", text),
+                Node::Element { tag, children, .. } if tag == "#comment" => self.add(tag, match children.first() { Some(Node::Text(text)) => text, _ => "" }),
                 Node::Element { tag, attrs, children, .. } => {
                     let id = self.add(tag, "");
                     self.items[id].attrs = attrs.clone();
@@ -106,7 +107,7 @@ impl Tree {
                 if item.parent.is_some_and(|p| is_opaque(&self.items[p].tag)) { out.push_str(&item.text); return; }
                 for c in item.text.chars() { match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), _ => out.push(c) } }
             }
-            "#comment" => {}
+            "#comment" => if !clean { out.push_str("<!--"); out.push_str(&item.text); out.push_str("-->"); }
             "script" | "noscript" | "template" if clean => {}
             tag => {
                 let element = !tag.starts_with('#');
@@ -561,7 +562,7 @@ const CLICK_TIME: Duration = Duration::from_secs(3);
 
 /// How many letters a page shows.
 fn count(nodes: &[Node]) -> usize {
-    nodes.iter().map(|n| match n { Node::Text(t) => t.split_whitespace().map(str::len).sum(), Node::Element { tag, .. } if is_opaque(tag) => 0, Node::Element { children, .. } => count(children) }).sum()
+    nodes.iter().map(|n| match n { Node::Text(t) => t.split_whitespace().map(str::len).sum(), Node::Element { tag, .. } if is_opaque(tag) || tag == "#comment" => 0, Node::Element { children, .. } => count(children) }).sum()
 }
 
 /// Runs the scripts of a page and returns the changed page. The HTML is empty when the page should stay
@@ -608,6 +609,7 @@ mod tests {
     #[test] fn changes_the_page() {
         shows("say(document.querySelectorAll('#list > li').length); say(document.querySelector('li.two').textContent); say(document.querySelector('ul li:first-child').nextElementSibling.className)", "2|2|two");
         shows("const li = document.createElement('li'); li.textContent = '<3>'; li.className = 'new'; list.append(li); say(document.getElementById('list').innerHTML.length > 20); say(document.querySelector('.new').innerHTML)", "true|&amp;lt;3&amp;gt;");
+        shows("const l = document.getElementById('list'); l.innerHTML = '<!--$?--><template id=\"B:0\"></template><i>wait</i><!--/$-->'; const c = document.getElementById('B:0').previousSibling; say(c.nodeType + c.data); c.data = '$~'; say(l.innerHTML.slice(0, 9)); say(l.textContent); say(l.children.length)", "8$?|&lt;!--$~--&gt;|wait|2");
         shows("const l = document.getElementById('list'); l.innerHTML = '<li><b>x</b>'; say(l.children.length); say(l.firstChild.outerHTML); l.classList.toggle('a'); say(l.className); say(l.closest('body').tagName)", "1|&lt;li&gt;&lt;b&gt;x&lt;/b&gt;&lt;/li&gt;|b|BODY");
         shows("out.style.backgroundColor = 'red'; out.dataset.fooBar = 7; say(out.getAttribute('style')); say(out.dataset.fooBar); say(out.matches('[data-foo-bar=\"7\"]')); out.removeAttribute('style'); out.removeAttribute('data-foo-bar')", "background-color: red;|7|true");
         shows("try { document.querySelector('[') } catch (e) { say(e.name) } try { document.body.appendChild(document.documentElement) } catch (e) { say(e.name) }", "SyntaxError|HierarchyRequestError");
