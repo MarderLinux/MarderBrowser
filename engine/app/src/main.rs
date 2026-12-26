@@ -18,7 +18,7 @@ const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
 const PICTURE_WAIT: Duration = Duration::from_millis(700);
 type Pictures = HashMap<String, std::sync::Arc<Picture>>;
 const MAX_SHEETS: usize = 64;
-const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHEET_BYTES: usize = 6 * 1024 * 1024;
 const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Larger pictures are made smaller when they are loaded
