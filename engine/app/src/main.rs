@@ -533,9 +533,27 @@ fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Opti
 struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
+    password_fields: std::collections::HashSet<usize>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
+}
+
+/// Give the renderer an empty text control for each password field.
+fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>) {
+    for node in nodes {
+        if let Node::Element { tag, control, attrs, children, .. } = node {
+            if tag == "input" {
+                if let Some(c) = control.as_mut().filter(|c| c.kind == "password") {
+                    fields.insert(c.id);
+                    c.kind = "text".into(); c.value.clear();
+                    attrs.retain(|(name, _)| name != "value");
+                    if !attrs.iter().any(|(name, _)| name == "placeholder") { attrs.push(("placeholder".into(), "Passwort".into())); }
+                }
+            }
+            prepare_passwords(children, fields);
+        }
+    }
 }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
@@ -544,6 +562,8 @@ impl Page {
     /// Pictures of `old`, an earlier state of the page, are used again. Tells whether some were too late.
     fn new_until(html: &str, address: String, home: bool, deadline: Instant, wait: Duration, old: Option<&Pictures>) -> Result<(Self, bool), String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
+        let mut password_fields = std::collections::HashSet::new();
+        prepare_passwords(&mut doc.children, &mut password_fields);
         let base = https(&address).ok();
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
         let part = |link: &str, limit: usize, until: Instant| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, until));
@@ -579,7 +599,7 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((Self { id, doc, address, home, images, dimensions, session: Default::default() }, late))
+        Ok((Self { id, doc, address, home, password_fields, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self {
         Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
@@ -654,14 +674,15 @@ fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, brows
     let Some(run) = layout.runs.iter().find(|r| r.href.as_deref() == Some(target.as_str())) else { return; };
     let left = x + run.x as i32;
     let top = y + run.y as i32;
-    let value = browser.editor.value();
+    let value = if browser.password_edit() { "•".repeat(browser.editor.value().chars().count()) } else { browser.editor.value() };
     let width = (font.measure(&value, run.size) as i32 + 18).max(130).min((c.width as i32 - left - 12).max(20));
     c.round_rect(left - 4, top - 3, width, run.size as i32 + 10, 4, 0x49364c, 255);
     if browser.editor.selected() {
         c.round_rect(left, top, (font.measure(&value, run.size) as i32 + 2).min(width - 8), run.size as i32 + 3, 2, 0x996c8d, 255);
     }
     c.text(font, left as f32, top as f32, run.size, &value, 0xf6e8d8);
-    let caret = left + font.measure(&browser.editor.before_caret(), run.size) as i32;
+    let before = if browser.password_edit() { "•".repeat(browser.editor.before_caret().chars().count()) } else { browser.editor.before_caret() };
+    let caret = left + font.measure(&before, run.size) as i32;
     if caret < left + width - 8 { c.round_rect(caret, top, 2, run.size as i32 + 3, 0, 0xffc46b, 255); }
 }
 
@@ -1052,7 +1073,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         if pressed_key(Key::Escape) {
-            if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
+            if browser.editor.focused { browser.editor.clear(); browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
         } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Equal) || pressed_key(Key::NumPadPlus)) {
             scene.set_zoom(scene.zoom + 0.25); dirty = true;
         } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Minus) || pressed_key(Key::NumPadMinus)) {
@@ -1081,7 +1102,7 @@ fn run() -> Result<(), String> {
                 dirty = true;
             } else if ctrl && pressed_key(Key::A) { browser.editor.select_all(); dirty = true; }
             else if ctrl && (pressed_key(Key::C) || pressed_key(Key::X)) {
-                if browser.editor.selected() {
+                if browser.editor.selected() && !browser.password_edit() {
                     if clipboard.is_none() { clipboard = arboard::Clipboard::new().ok(); }
                     let copied = clipboard.as_mut().is_some_and(|c| c.set_text(browser.editor.selection()).is_ok());
                     if copied && pressed_key(Key::X) { browser.editor.backspace(); }

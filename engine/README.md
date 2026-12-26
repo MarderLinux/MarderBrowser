@@ -70,7 +70,7 @@ The address field accepts search terms. Submitting a search opens DuckDuckGo's H
 
 ## Form controls
 
-Select a text or search field to edit it over the page. Enter saves the field and submits the form when a submit button is available. GET and URL-encoded POST forms submit only to the same HTTPS origin. Hidden fields are included. POST redirects cannot replay the body. Password fields and other control types remain unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
+Select a text, search or password field to edit it over the page. Enter saves the field and submits the form when a submit button is available. GET and URL-encoded POST forms submit only to the same HTTPS origin. Hidden fields are included. POST redirects cannot replay the body. Passwords are masked, cannot be copied from the field, and are held in memory until leaving the page or submitting. Password forms require POST. There is no password manager. Other control types remain unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
 
 ## Web pages and navigation
 

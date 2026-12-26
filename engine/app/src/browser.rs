@@ -85,11 +85,13 @@ impl Drop for WorkerSlot {
 pub struct Editor { pub focused: bool, chars: Vec<char>, caret: usize, anchor: usize }
 impl Editor {
     pub fn focus(&mut self, value: &str) {
+        self.clear();
         self.focused = true;
         self.chars = value.chars().take(2048).collect();
         self.caret = self.chars.len();
         self.anchor = 0;
     }
+    pub fn clear(&mut self) { self.chars.fill('\0'); self.chars.clear(); self.caret = 0; self.anchor = 0; self.focused = false; }
     pub fn value(&self) -> String { self.chars.iter().collect() }
     pub fn before_caret(&self) -> String { self.chars[..self.caret].iter().collect() }
     pub fn selection(&self) -> String { self.chars[self.caret.min(self.anchor)..self.caret.max(self.anchor)].iter().collect() }
@@ -131,6 +133,7 @@ pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
     pub find_edit: bool,
     pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
+    passwords: std::collections::HashMap<usize, String>,
     pub download_prompt: Option<(String, String)>,
     download: Option<mpsc::Receiver<Result<String, String>>>,
     /// How often a part of a page was opened or closed
@@ -140,6 +143,9 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn password_edit(&self) -> bool {
+        self.form_edit.is_some_and(|id| self.tab().entry().page.password_fields.contains(&id))
+    }
     pub fn shield(&self) -> Option<(bool, usize)> {
         let url = https(&self.tab().entry().page.address).ok()?;
         Some(crate::blocked::status(&url))
@@ -177,14 +183,14 @@ impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
-            form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), folds: 0,
+            form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), passwords: std::collections::HashMap::new(), folds: 0,
             next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel(),
             download_prompt: None, download: None }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     pub fn select(&mut self, index: usize) {
-        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.form_edit = None; self.find_edit = false; self.form_values.clear(); self.notice.clear(); }
+        if index < self.tabs.len() { self.active = index; self.editor.clear(); self.form_edit = None; self.find_edit = false; self.form_values.clear(); self.passwords.clear(); self.notice.clear(); }
     }
     pub fn new_tab(&mut self) {
         if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
@@ -197,16 +203,17 @@ impl Browser {
         self.tabs.remove(index);
         if self.active > index { self.active -= 1; }
         self.active = self.active.min(self.tabs.len() - 1);
-        self.editor.focused = false;
+        self.editor.clear(); self.passwords.clear(); self.form_edit = None;
     }
     pub fn focus(&mut self) {
         self.find_edit = false;
         self.form_edit = None;
+        self.passwords.clear();
         let address = self.tab().entry().page.address.clone();
         self.editor.focus(&address);
     }
     pub fn history(&mut self, forward: bool) {
-        self.form_edit = None; self.form_values.clear();
+        self.form_edit = None; self.form_values.clear(); self.passwords.clear(); self.editor.clear();
         let tab = self.tab_mut();
         if forward && tab.can_forward() { tab.index += 1; tab.pending = None; }
         else if !forward && tab.can_back() { tab.index -= 1; tab.pending = None; }
@@ -223,6 +230,7 @@ impl Browser {
             return;
         }
         if input == "marder:home" {
+            self.passwords.clear(); self.form_values.clear(); self.form_edit = None; self.editor.clear();
             let tab = self.tab_mut();
             if reload { tab.entries[tab.index] = Entry { page: Arc::new(Page::home()), scroll: 0.0 }; }
             else { tab.push(Page::home()); }
@@ -243,7 +251,7 @@ impl Browser {
         let address = url.to_string();
         self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
             deadline: Instant::now() + LOAD_TIMEOUT });
-        self.form_edit = None; self.form_values.clear();
+        self.form_edit = None; self.form_values.clear(); self.passwords.clear(); self.editor.clear();
         self.editor.focused = false; self.notice.clear();
         let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
@@ -298,6 +306,7 @@ impl Browser {
     /// Puts late pictures into their page, if it is still the same.
     fn take_late(&mut self) -> bool {
         let Ok(Late { of, mut page }) = self.late.1.try_recv() else { return false; };
+        if self.tab().entry().page.id == of && (self.password_edit() || !self.passwords.is_empty()) { return false; }
         let Some(entry) = self.tabs.iter_mut().flat_map(|t| &mut t.entries).find(|e| e.page.id == of) else { return false; };
         // While the scripts work on a click, a new page is on its way
         let session = match entry.page.session.lock() { Ok(mut s) => s.take(), Err(_) => None };
@@ -378,6 +387,8 @@ impl Browser {
         self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
     }
     fn form_control(&mut self, id: usize) {
+        if self.form_edit == Some(id) { return; }
+        if self.form_edit.is_some() { self.save_form_edit(); }
         let forms = self.tab().entry().page.doc.forms();
         let Some((form, index)) = forms.iter().find_map(|f|
             f.fields.iter().position(|c| c.id == id).map(|i| (f, i))) else { return; };
@@ -385,13 +396,17 @@ impl Browser {
         match field.kind.as_str() {
             "text" | "search" => {
                 self.find_edit = false;
-                let value = self.form_values.get(&id).unwrap_or(&field.value).clone();
+                let value = if self.tab().entry().page.password_fields.contains(&id) { self.passwords.get(&id).cloned().unwrap_or_default() }
+                    else { self.form_values.get(&id).unwrap_or(&field.value).clone() };
                 self.form_edit = Some(id); self.editor.focus(&value);
                 self.notice = "Feld bearbeiten, Enter zum Absenden".into();
             }
             "submit" => {
+                if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
+                    self.notice = "Password forms require HTTPS POST".into(); return;
+                }
                 let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
-                    self.form_values.get(&f.id).map(|v| (i, v.clone()))).collect();
+                    self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id)).map(|v| (i, v.clone()))).collect();
                 if !matches!(form.method.as_str(), "get" | "post") {
                     self.notice = "Unsupported form method".into(); return;
                 }
@@ -412,11 +427,14 @@ impl Browser {
     pub fn save_form_edit(&mut self) -> bool {
         let Some(id) = self.form_edit.take() else { return false; };
         let value = self.editor.value();
+        let password = self.tab().entry().page.password_fields.contains(&id);
+        let shown = if password { "•".repeat(value.chars().count()) } else { value.clone() };
         if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
-            page.doc.set_field_value(id, &value);
+            page.doc.set_field_value(id, &shown);
         }
-        self.form_values.insert(id, value);
-        self.editor.focused = false;
+        if password { self.passwords.insert(id, value); self.folds = self.folds.wrapping_add(1 << 32); }
+        else { self.form_values.insert(id, value); }
+        self.editor.clear();
         self.notice = "Field saved. Select the submit button to continue.".into();
         true
     }
@@ -434,6 +452,30 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn password_edits_are_masked_and_only_postable() {
+        let page = Page::new("<form method=post action='/login'><input type=password name=p value=ignored><button>Go</button></form>",
+            "https://example.org/".into(), false).unwrap();
+        let fields = page.doc.forms().remove(0).fields;
+        let id = fields[0].id;
+        assert!(page.password_fields.contains(&id));
+        assert!(fields[0].value.is_empty());
+        let mut b = Browser::new(page);
+        b.form_control(id); assert!(b.password_edit());
+        b.editor.insert("secret"); assert!(b.save_form_edit());
+        assert!(!b.form_values.contains_key(&id));
+        assert_eq!(b.tab().entry().page.doc.forms()[0].fields[0].value, "••••••");
+        assert_eq!(b.passwords.get(&id).map(String::as_str), Some("secret"));
+        let mut form = b.tab().entry().page.doc.forms().remove(0); form.method = "get".into();
+        assert_eq!(form.get_query(&[(0, b.passwords[&id].clone())], Some(1)).as_deref(), Some("p=secret"));
+        b.history(false); assert!(b.passwords.is_empty());
+    }
+    #[test] fn password_forms_cannot_submit_with_get() {
+        let page = Page::new("<form method=get><input type=password name=p><button>Go</button></form>",
+            "https://example.org/".into(), false).unwrap();
+        let submit = page.doc.forms()[0].fields[1].id;
+        let mut b = Browser::new(page); b.form_control(submit);
+        assert!(b.inflight.is_none()); assert!(b.notice.contains("POST"));
+    }
     #[test] fn posts_keep_fields_out_of_addresses_and_reject_other_origins() {
         let (url, body) = form_target("https://example.org/a", "/submit", "post", "q=a+b".into()).unwrap();
         assert_eq!(url.as_str(), "https://example.org/submit");
