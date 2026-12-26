@@ -322,6 +322,12 @@ impl Scene {
         chrome::draw(&mut c, browser, font);
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
+        if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {
+            let mut rgb = Vec::with_capacity(self.pixels.len() * 3);
+            for &p in &self.pixels { rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]); }
+            return image::save_buffer_with_format(path, &rgb, self.width as u32, self.height as u32,
+                image::ColorType::Rgb8, image::ImageFormat::Png).map_err(io::Error::other);
+        }
         let mut file = fs::File::create(path)?;
         write!(file, "P6\n{} {}\n255\n", self.width, self.height)?;
         for &p in &self.pixels { file.write_all(&[(p >> 16) as u8, (p >> 8) as u8, p as u8])?; }

@@ -1,5 +1,5 @@
 use crate::Typeface;
-use marder_css::{Align, Direction, Display, Element, Family, Style, Stylesheet, Width};
+use marder_css::{Align, Direction, Display, Element, Family, Style, Stylesheet, Track, Width};
 use marder_html::{Document, ImageInfo, Node, StyleSource};
 use std::collections::HashMap;
 
@@ -30,6 +30,67 @@ struct Flow<'a> {
 }
 
 impl Flow<'_> {
+    fn grid<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
+        href: Option<&'a str>) {
+        let items: Vec<_> = children.iter().filter(|n| match n {
+            Node::Text(t) => !t.trim().is_empty(),
+            Node::Element { tag, id, class, style, .. } => {
+                let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
+                self.sheet.compute(&element, ancestors, style.as_deref(), s).display != Display::None
+            }
+        }).take(512).collect();
+        if items.is_empty() { return; }
+        let (left, right) = (self.left, self.right);
+        let count = s.column_count.max(1);
+        let column_gap = s.column_gap.unwrap_or(s.gap);
+        let row_gap = s.row_gap.unwrap_or(s.gap);
+        let width = right - left;
+        let mut widths = [0.0; 12];
+        let mut fixed = column_gap * (count - 1) as f32;
+        let mut fractions = 0.0;
+        for i in 0..count {
+            match s.columns[i] {
+                Track::Pixels(n) => widths[i] = n,
+                Track::Percent(n) => widths[i] = width * n / 100.0,
+                Track::Fraction(n) => fractions += n,
+            }
+            fixed += widths[i];
+        }
+        let fraction = if fractions > 0.0 { (width - fixed).max(0.0) / fractions } else { 0.0 };
+        for i in 0..count {
+            if let Track::Fraction(n) = s.columns[i] { widths[i] = fraction * n; }
+            widths[i] = widths[i].max(1.0);
+        }
+        let mut top = self.y;
+        for row in items.chunks(count) {
+            let mut x = left;
+            let mut bottom = top;
+            let mut spans = Vec::new();
+            for (i, node) in row.iter().enumerate() {
+                self.left = x; self.right = x + widths[i]; self.x = x; self.y = top;
+                self.line = 0.0; self.space = false;
+                let start = (self.result.runs.len(), self.result.boxes.len(), self.result.images.len());
+                self.visit_as(node, ancestors, s, href, None, true);
+                self.newline();
+                bottom = bottom.max(self.y);
+                spans.push((start, self.y));
+                x += widths[i] + column_gap;
+            }
+            for i in 0..spans.len() {
+                let ((r,b,m), end) = spans[i];
+                let delta = match s.align { Align::Center => (bottom - end) / 2.0, Align::End => bottom - end, _ => 0.0 };
+                let (re,be,me) = if i + 1 < spans.len() { spans[i+1].0 }
+                    else { (self.result.runs.len(), self.result.boxes.len(), self.result.images.len()) };
+                for run in &mut self.result.runs[r..re] { run.y += delta; }
+                for bx in &mut self.result.boxes[b..be] { bx.y += delta; }
+                for image in &mut self.result.images[m..me] { image.y += delta; }
+            }
+            top = bottom + row_gap;
+        }
+        self.left = left; self.right = right; self.x = left; self.y = top - row_gap;
+        self.line = 0.0; self.space = false;
+    }
+
     fn flex<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
         href: Option<&'a str>) {
         let items: Vec<_> = children.iter().filter(|n| match n {
@@ -194,7 +255,7 @@ impl Flow<'_> {
                 if tag == "img" { self.image(image.as_ref(), s, href); return; }
                 let href = if tag == "a" { link.as_deref() } else { href };
                 ancestors.push(element);
-                if matches!(s.display, Display::Block | Display::Flex) {
+                if matches!(s.display, Display::Block | Display::Flex | Display::Grid) {
                     self.newline();
                     let (left, right) = (self.left, self.right);
                     self.y += s.margin.top;
@@ -217,6 +278,7 @@ impl Flow<'_> {
                     self.y += s.border + s.padding.top;
                     if tag == "li" { self.text("• ", s, href, None); }
                     if s.display == Display::Flex { self.flex(children, ancestors, s, href); }
+                    else if s.display == Display::Grid { self.grid(children, ancestors, s, href); }
                     else { for child in children { self.visit(child, ancestors, s, href, None); } }
                     self.newline();
                     self.y += s.padding.bottom + s.border;
@@ -304,5 +366,16 @@ mod tests {
         let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
         assert_eq!(run("B").x - run("A").x, 160.0);
         assert!(run("D").y - run("C").y >= 30.0);
+    }
+    #[test] fn grid_resolves_tracks_gaps_and_rows() {
+        let doc = marder_html::parse("<style>.grid {display:grid;grid-template-columns:repeat(2, 1fr) 40px;column-gap:10px;row-gap:12px}.hide {display:none}</style><div class='grid'><div>A</div><div class='hide'>Hidden</div><div>B</div><div>C</div><div>D</div></div><p>E</p>").unwrap();
+        let l = layout(&doc, 200.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!(run("B").x - run("A").x, 80.0);
+        assert_eq!(run("C").x - run("A").x, 160.0);
+        assert_eq!(run("D").x, run("A").x);
+        assert!(run("D").y - run("A").y >= 39.0);
+        assert!(run("E").y > run("D").y);
+        assert!(!l.runs.iter().any(|r| r.text == "Hidden"));
     }
 }

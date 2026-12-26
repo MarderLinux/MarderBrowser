@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Marder Grid sample</title>
+  <style>
+    body { padding: 28px; color: #f6e8d8; }
+    h1 { color: #ffc46b; font-family: serif; }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr) 120px; column-gap: 14px; row-gap: 12px; }
+    .card { background: #38283c; border: 2px solid #b77c48; padding: 16px; }
+    .label { color: #a9e4ca; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1>Marder Grid</h1>
+  <p>Two flexible columns and one fixed column, arranged in rows.</p>
+  <div class="grid">
+    <div class="card"><p class="label">Pages</p><p>Document layout</p></div>
+    <div class="card"><p class="label">Paint</p><p>Text and boxes</p></div>
+    <div class="card">Fixed</div>
+    <div class="card">Next row</div>
+    <div class="card">Second cell</div>
+    <div class="card">Third cell</div>
+  </div>
+</body>
+</html>

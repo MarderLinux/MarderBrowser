@@ -1,13 +1,15 @@
 //! A bounded CSS subset for the Marder engine.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Block, Inline, Flex, None }
+pub enum Display { Block, Inline, Flex, Grid, None }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { Row, Column }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align { Start, Center, End, SpaceBetween }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Width { Pixels(f32), Percent(f32) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Track { Pixels(f32), Percent(f32), Fraction(f32) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family { Sans, Serif, Mono }
 
@@ -32,13 +34,16 @@ pub struct Style {
     pub margin: Edges, pub padding: Edges, pub border: f32, pub border_color: u32,
     pub width: Option<Width>, pub gap: f32, pub direction: Direction,
     pub justify: Align, pub align: Align,
+    pub columns: [Track; 12], pub column_count: usize,
+    pub row_gap: Option<f32>, pub column_gap: Option<f32>,
 }
 impl Default for Style {
     fn default() -> Self {
         Self { display: Display::Inline, color: 0xf2e9e3, background: None, size: 19.0,
             family: Family::Sans, bold: false, line_height: 1.45, margin: Edges::default(),
             padding: Edges::default(), border: 0.0, border_color: 0xf2e9e3,
-            width: None, gap: 0.0, direction: Direction::Row, justify: Align::Start, align: Align::Start }
+            width: None, gap: 0.0, direction: Direction::Row, justify: Align::Start, align: Align::Start,
+            columns: [Track::Fraction(1.0); 12], column_count: 0, row_gap: None, column_gap: None }
     }
 }
 
@@ -232,6 +237,44 @@ fn alignment(value: &str) -> Option<Align> {
     })
 }
 
+fn grid_tracks(value: &str, em: f32) -> Option<([Track; 12], usize)> {
+    fn track(value: &str, em: f32) -> Option<Track> {
+        let number = |s: &str| s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0);
+        if let Some(n) = value.strip_suffix("fr").and_then(number) {
+            return Some(Track::Fraction(n.min(100.0)));
+        }
+        if let Some(n) = value.strip_suffix('%').and_then(number) {
+            return Some(Track::Percent(n.min(100.0)));
+        }
+        let (n, factor) = if let Some(n) = value.strip_suffix("rem") { (n, 19.0) }
+            else if let Some(n) = value.strip_suffix("em") { (n, em) }
+            else if let Some(n) = value.strip_suffix("px") { (n, 1.0) } else { return None; };
+        Some(Track::Pixels((number(n)? * factor).min(4096.0)))
+    }
+    let mut tracks = [Track::Fraction(1.0); 12];
+    let mut count = 0;
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("repeat(") {
+            let end = after.find(')')?;
+            let (n, item) = after[..end].split_once(',')?;
+            let n: usize = n.trim().parse().ok()?;
+            let item = track(item.trim(), em)?;
+            if n == 0 || n > tracks.len() - count { return None; }
+            for slot in &mut tracks[count..count+n] { *slot = item; }
+            count += n;
+            rest = after[end+1..].trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if count == tracks.len() { return None; }
+            tracks[count] = track(&rest[..end], em)?;
+            count += 1;
+            rest = rest[end..].trim_start();
+        }
+    }
+    (count > 0).then_some((tracks, count))
+}
+
 fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
     let v = value.trim().to_ascii_lowercase();
     if v == "inherit" {
@@ -255,6 +298,7 @@ fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
         "display" => match v.as_str() {
             "block" => s.display = Display::Block, "inline" => s.display = Display::Inline,
             "flex" => s.display = Display::Flex,
+            "grid" => s.display = Display::Grid,
             "none" => s.display = Display::None, _ => {}
         },
         "width" => {
@@ -263,7 +307,14 @@ fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
                 s.width = Some(Width::Percent(n.clamp(0.0, 100.0)));
             } else if let Some(n) = length(&v, s.size) { s.width = Some(Width::Pixels(n)); }
         }
-        "gap" | "column-gap" | "row-gap" => if let Some(n) = length(&v, s.size) { s.gap = n; },
+        "gap" => if let Some(n) = length(&v, s.size) { s.gap = n; s.row_gap = None; s.column_gap = None; },
+        "column-gap" => if let Some(n) = length(&v, s.size) { s.column_gap = Some(n); },
+        "row-gap" => if let Some(n) = length(&v, s.size) { s.row_gap = Some(n); },
+        "grid-template-columns" => {
+            if let Some((tracks, count)) = grid_tracks(&v, s.size) {
+                s.columns = tracks; s.column_count = count;
+            }
+        }
         "flex-direction" => match v.as_str() {
             "row" => s.direction = Direction::Row, "column" => s.direction = Direction::Column, _ => {}
         },

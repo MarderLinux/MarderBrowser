@@ -40,7 +40,7 @@ The current response from example.org contains its title in the document head an
 
 The engine reads style elements, inline declarations and up to eight same-origin HTTPS stylesheets. Linked stylesheets in local files are skipped. The combined stylesheet limit is 64 KiB. Type, class, ID and descendant selectors support source order, specificity and `!important`. Text color, font size, generic font families, weight and line height inherit. Block and inline layout support margins, padding, solid borders, background colors and visibility through `display: none`.
 
-Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, positioning, margin collapsing, flexbox, grid or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
+Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, positioning, margin collapsing or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
 
 The home background photographs are user-provided Marder images. They are selected by local time. The home snapshot uses the same software renderer as the window. Screen capture does not verify the native window itself.
 
@@ -49,3 +49,9 @@ The home background photographs are user-provided Marder images. They are select
 The engine supports block flex containers with row or column direction, a single gap, and start, center or end alignment. Row justification also supports space-between. Item widths can be specified in pixels or percentages. Remaining space is divided equally between auto-width items. The implementation is limited to 128 visible items per container. Wrapping, flex grow and shrink factors, ordering and intrinsic sizing are still missing. Oversized rows can overflow.
 
 Open `flex-example.html` with `--file` to see the sample. Use `--snapshot-file flex-example.html PATH.ppm` to render it without opening a window. The same renderer handles both paths.
+
+## Grid
+
+Grid containers support automatic row placement with up to 12 explicit columns and 512 visible items. Column tracks accept pixels, em, rem, percentages, fractions and simple `repeat(n, track)`. Row and column gaps can be set independently. Item alignment supports start, center and end. Row spans, explicit placement, intrinsic sizing, implicit column tracks and subgrid are not implemented.
+
+Open `grid-example.html` with `--file` or use `--snapshot-file grid-example.html PATH.png` to render it. Snapshot paths ending in `.png` use PNG encoding. Other paths use binary PPM.
