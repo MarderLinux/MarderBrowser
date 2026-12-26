@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 
 mod flow;
 mod spare;
-pub use flow::{layout, layout_page, layout_with_images, BoxPaint, Clip, ImageRun, Layout, Run};
+pub use flow::{layout, layout_page, layout_with_images, Backdrop, BoxPaint, Clip, ImageRun, Layout, Run};
 
 type Letter = (char, usize, Family, bool);
 #[derive(Default)]
@@ -153,12 +153,19 @@ impl Layout {
                 let (w, h) = ((b.x + b.width).round() as i32 - b.x.round() as i32, (b.y + b.height).round() as i32 - b.y.round() as i32);
                 let radius = b.radius.min(b.width / 2.0).min(b.height / 2.0).round() as i32;
                 let border = b.border.ceil() as i32;
-                if border > 0 && radius > 0 && b.background.is_some() {
+                let edge = border > 0 && radius > 0 && b.background.is_some();
+                if edge {
                     c.round_rect(left, top, w, h, radius, b.border_color, 255);
                     c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
-                    continue;
+                } else if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
+                if let Some(d) = (b.picture as usize).checked_sub(1).and_then(|i| self.backdrops.get(i)) {
+                    let before = [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom];
+                    (c.clip_left, c.clip_top) = (before[0].max(left), before[1].max(top));
+                    (c.clip_right, c.clip_bottom) = (before[2].min(left + w), before[3].min(top + h));
+                    d.tiles(b.width, b.height, [c.clip_left - left, c.clip_top - top, c.clip_right - left, c.clip_bottom - top], |i| picture(i, c, left + i.x.round() as i32, top + i.y.round() as i32));
+                    [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom] = before;
                 }
-                if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
+                if edge { continue; }
                 let sides = if border > 0 { [border; 4] } else { b.borders.map(|n| n.ceil() as i32) };
                 for (n, (dx, dy, w, h)) in sides.into_iter().zip([(0, 0, w, sides[0]), (w - sides[1], 0, sides[1], h), (0, h - sides[2], w, sides[2]), (0, 0, sides[3], h)]) {
                     if n > 0 && w > 0 && h > 0 { c.round_rect(left + dx, top + dy, w, h, 0, b.border_color, 255); }

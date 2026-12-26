@@ -9,7 +9,14 @@ use value::{color, over, pixels, plain, split, Units};
 pub use value::Media;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Block, Inline, InlineBlock, Flex, Grid, Table, None }
+pub enum Display {
+    Block, Inline, InlineBlock, Flex, Grid, Table, None,
+    /// Only the content is there, the box itself is not
+    Contents,
+}
+/// The size of a background picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit { Natural, Cover, Contain, Size(Option<Width>, Option<Width>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { Row, Column }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +77,11 @@ pub struct Style {
     /// `z-index`
     pub level: i16,
     pub min_height: Option<f32>,
+    /// The number of the background picture for `Stylesheet::picture`, 0 for none
+    pub picture: u16,
+    /// The number of the picture whose shape the background color has
+    pub shape: u16,
+    pub fit: Fit, pub tile: [bool; 2], pub spot: [Width; 2],
     /// The place of this element in its row when it differs from the others
     pub own_align: Option<Align>,
 }
@@ -84,7 +96,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0, min_height: None, own_align: None }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
     }
 }
 impl Style {
@@ -132,6 +144,7 @@ pub struct Stylesheet {
     variables: RefCell<Vec<(u64, Variables)>>,
     seen: RefCell<HashMap<u64, (Style, Style)>>,
     areas: RefCell<Vec<Areas>>,
+    pictures: RefCell<Vec<Rc<str>>>,
 }
 
 fn place(p: &Place<'_>, hasher: &mut impl Hasher) {
@@ -212,6 +225,8 @@ impl Stylesheet {
         self.compute_at(&path, inline, parent)
     }
 
+    /// The address of a background picture or a shape.
+    pub fn picture(&self, number: u16) -> Option<Rc<str>> { self.pictures.borrow().get((number as usize).checked_sub(1)?).cloned() }
     pub fn areas(&self, style: &Style) -> Option<Areas> { self.areas.borrow().get((style.grid_areas as usize).checked_sub(1)?).cloned() }
 
     /// The style of the last element of the path that begins at the root of the page.
@@ -252,12 +267,10 @@ impl Stylesheet {
         let mut hidden = Hidden::default();
         let root = self.root.get().unwrap_or(parent.size);
         // Relative box lengths use the final font size regardless of declaration order.
-        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas };
+        let mut set = Setter { media: self.media, root, parent, first, hidden: &mut hidden, areas: &self.areas, pictures: &self.pictures };
         for (_, d) in matching.iter().filter(|(_, d)| matches!(d.name.as_str(), "font-size" | "font" | "color")) { set.apply(&mut style, &d.name, &d.value); }
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, d) in matching.iter().filter(|(_, d)| !matches!(d.name.as_str(), "font-size" | "color")) { set.apply(&mut style, &d.name, &d.value); }
-        // The background is only the color of a symbol that is cut out of it
-        if hidden.masked { style.background = None; }
         style.cut = hidden.cut;
         if hidden.is(&style) { style.display = Display::None; }
         style
@@ -289,7 +302,7 @@ fn substitute(text: &str, variables: &HashMap<String, String>, depth: usize) -> 
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, masked: bool, fixed: bool, moved: bool }
+struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
         self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
@@ -394,7 +407,7 @@ fn lines(from: &str, to: &str) -> (u8, u8) {
     }
 }
 
-struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>> }
+struct Setter<'a> { media: Media, root: f32, parent: Style, first: Style, hidden: &'a mut Hidden, areas: &'a RefCell<Vec<Areas>>, pictures: &'a RefCell<Vec<Rc<str>>> }
 
 impl Setter<'_> {
     fn units(&self, em: f32, percent: Option<f32>) -> Units { Units { em, root: self.root, media: self.media, percent } }
@@ -486,7 +499,7 @@ impl Setter<'_> {
     /// Takes one property over from another style, for `inherit`, `initial` and their relatives.
     fn copy(s: &mut Style, from: &Style, name: &str) {
         match name {
-            "color" => s.color = from.color, "background" | "background-color" => s.background = from.background,
+            "color" => s.color = from.color, "background-image" => s.picture = from.picture, "background" => { s.background = from.background; s.picture = from.picture; } "background-color" => s.background = from.background,
             "font-size" => s.size = from.size, "font-family" => s.family = from.family, "font-weight" => s.bold = from.bold,
             "font-style" => s.italic = from.italic, "line-height" => s.line_height = from.line_height,
             "font" => { s.size = from.size; s.family = from.family; s.bold = from.bold; s.italic = from.italic; s.line_height = from.line_height; }
@@ -499,6 +512,55 @@ impl Setter<'_> {
             "border-radius" => s.radius = from.radius, "width" => s.width = from.width, "max-width" => s.max_width = from.max_width,
             "min-width" => s.min_width = from.min_width, "min-height" => s.min_height = from.min_height, "height" => s.height = from.height, "float" => s.float = from.float,
             "list-style" | "list-style-type" => s.list_marker = from.list_marker,
+            _ => {}
+        }
+    }
+
+    /// Remembers the first address of a value and returns its number, 0 when there is none.
+    fn address(&self, value: &str) -> u16 {
+        let Some(start) = value.to_ascii_lowercase().find("url(").map(|i| i + 4) else { return 0; };
+        let rest = value[start..].trim_start();
+        let address = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next(),
+            _ => rest.split(')').next().map(str::trim),
+        }.unwrap_or("");
+        if address.is_empty() || address.starts_with('#') || address.len() > if address.starts_with("data:") { 262_144 } else { 2048 } { return 0; }
+        let mut all = self.pictures.borrow_mut();
+        let i = all.iter().position(|a| **a == *address).unwrap_or_else(|| { all.push(address.into()); all.len() - 1 });
+        if i < 60_000 { i as u16 + 1 } else { 0 }
+    }
+    fn fit(&self, v: &str, em: f32) -> Option<Fit> {
+        let all = split(v, Some(','));
+        let first = all.first()?.trim();
+        Some(match first {
+            "cover" => Fit::Cover, "contain" => Fit::Contain, "auto" | "auto auto" => Fit::Natural,
+            _ => { let p = split(first, None); Fit::Size(self.extent(p.first()?, em)?, p.get(1).and_then(|p| self.extent(p, em)).flatten()) }
+        })
+    }
+    fn spot(&self, v: &str, em: f32) -> Option<Width> {
+        Some(match v { "left" | "top" => Width::Percent(0.0), "center" => Width::Percent(50.0), "right" | "bottom" => Width::Percent(100.0), "auto" => return None, _ => self.extent(v, em)?? })
+    }
+    /// Reads repeat, position and size, which can stand together.
+    fn placing(&self, s: &mut Style, v: &str) {
+        let Some(layer) = split(v, Some(',')).first().copied() else { return; };
+        let parts = split(layer, Some('/'));
+        if let Some(fit) = parts.get(1) {
+            let size: Vec<&str> = split(fit, None).into_iter().filter(|p| matches!(*p, "cover" | "contain" | "auto") || p.starts_with(|c: char| c.is_ascii_digit() || c == '.')).take(2).collect();
+            if let Some(fit) = self.fit(&size.join(" "), s.size) { s.fit = fit; }
+            if fit.contains("no-repeat") { s.tile = [false; 2]; }
+        }
+        let mut spots = Vec::new();
+        for word in parts.first().map(|p| split(p, None)).unwrap_or_default() {
+            match word {
+                "repeat" => s.tile = [true; 2], "no-repeat" => s.tile = [false; 2], "repeat-x" => s.tile = [true, false], "repeat-y" => s.tile = [false, true],
+                _ => if let Some(w) = self.spot(word, s.size) { spots.push((word, w)); }
+            }
+        }
+        match spots[..] {
+            [("top" | "bottom", y)] => s.spot = [Width::Percent(50.0), y],
+            [(_, x)] => s.spot = [x, Width::Percent(50.0)],
+            [("top" | "bottom", y), (_, x)] | [(_, x), (_, y)] => s.spot = [x, y],
+            [("left", _), (_, x), (_, _), (_, y)] => s.spot = [x, y],
             _ => {}
         }
     }
@@ -518,6 +580,8 @@ impl Setter<'_> {
             "color" => if let Some((c, alpha)) = color(v, self.parent.color) { s.color = over(c, alpha.max(0.35), if c >> 8 & 255 > 128 { 0 } else { 0xffffff }); s.border_color = s.color; },
             "background-color" => if let Some(c) = self.paint(v, s) { s.background = c; },
             "background" | "background-image" => {
+                s.picture = self.address(value);
+                if name == "background" { (s.fit, s.tile, s.spot) = (Fit::Natural, [true; 2], [Width::Percent(0.0); 2]); if s.picture > 0 { self.placing(s, v); } }
                 let layer = split(v, Some(',')).last().copied().unwrap_or(v);
                 let plain = split(layer, None).iter().find_map(|p| self.paint(p, s));
                 // The first color of a gradient stands for all of it
@@ -528,8 +592,9 @@ impl Setter<'_> {
                 if let Some(c) = plain.or_else(gradient) { s.background = c; } else if name == "background" { s.background = None; }
             }
             "display" => match v {
-                "block" | "flow-root" | "list-item" | "contents" | "table-row" | "table-cell" | "table-caption" | "table-row-group" | "-webkit-box" => s.display = Display::Block,
+                "block" | "flow-root" | "list-item" | "table-row" | "table-cell" | "table-caption" | "table-row-group" | "-webkit-box" => s.display = Display::Block,
                 "inline" => s.display = Display::Inline,
+                "contents" => s.display = Display::Contents,
                 "inline-block" | "inline-table" | "inline-flex" | "inline-grid" => s.display = Display::InlineBlock,
                 "flex" | "-webkit-flex" => s.display = Display::Flex,
                 "grid" => s.display = Display::Grid,
@@ -543,7 +608,15 @@ impl Setter<'_> {
                 self.hidden.clipped = matches!(v.as_str(), "rect(0,0,0,0)" | "rect(0000)" | "rect(1px,1px,1px,1px)" | "rect(1px1px1px1px)" | "rect(0px,0px,0px,0px)" | "inset(50%)" | "inset(100%)" | "circle(0)");
             }
             "overflow" | "overflow-x" | "overflow-y" => self.hidden.cut = matches!(v, "hidden" | "clip" | "hidden hidden"),
-            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => self.hidden.masked = v.contains("url("),
+            "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+                s.shape = self.address(value);
+                if !name.ends_with("image") { self.placing(s, v); }
+            }
+            "background-size" | "mask-size" | "-webkit-mask-size" => if let Some(fit) = self.fit(v, em) { s.fit = fit; },
+            "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => self.placing(s, v),
+            "background-position" | "mask-position" | "-webkit-mask-position" => self.placing(s, v),
+            "background-position-x" => if let Some(w) = self.spot(v, em) { s.spot[0] = w; },
+            "background-position-y" => if let Some(w) = self.spot(v, em) { s.spot[1] = w; },
             "text-indent" => self.hidden.indented = self.length(v, em).is_some_and(|n| n.abs() > 900.0),
             "width" | "inline-size" => if let Some(n) = self.extent(v, em) { s.width = n; self.hidden.small[0] = matches!(n, Some(Width::Pixels(n)) if n <= 1.0); },
             "max-width" | "max-inline-size" => if let Some(n) = self.extent(v, em) { s.max_width = n; },
@@ -766,7 +839,8 @@ mod tests {
         for css in ["width:1px;height:1px", "opacity:.5", "max-height:0", "position:fixed;top:0", "transform:translate(100%)", "position:absolute;transform:translate(-50%,-50%)", "position:absolute;transform:translate(100%);transform:none"] { assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::Block, "{css}"); }
     }
     #[test] fn symbols_are_not_boxes() {
-        assert_eq!(style("p{background:red;mask-image:url(a.svg)}", "p", "").background, None);
+        let p = style("p{background:red;mask-image:url(a.svg)}", "p", "");
+        assert!(p.background == Some(0xff0000) && p.shape == 1 && p.picture == 0);
         assert_eq!(style("p{background:red;mask-image:none}", "p", "").background, Some(0xff0000));
     }
     #[test] fn wide_keywords() {
@@ -780,5 +854,14 @@ mod tests {
         let sheet = Stylesheet::parse(&[css]);
         for i in 0..20_000 { let class = format!("d{i} x"); sheet.compute(&e("div", None, Some(&class)), &[e("div", None, Some("c5"))], None, Style::page()); }
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+    #[test] fn background_pictures() {
+        let sheet = Stylesheet::parse(&["p{background:#fff url('Img/A.png') no-repeat center/cover}q{background-image:url(B.svg);background-size:20px;background-position:right 5px;background-repeat:repeat-x}i{background:url(A.png) red;background:none}b{background:url()}".into()]);
+        let get = |tag| sheet.compute(&e(tag, None, None), &[], None, Style::page());
+        let p = get("p");
+        assert_eq!((sheet.picture(p.picture).as_deref(), p.background, p.fit, p.tile, p.spot), (Some("Img/A.png"), Some(0xffffff), Fit::Cover, [false; 2], [Width::Percent(50.0); 2]));
+        let q = get("q");
+        assert_eq!((sheet.picture(q.picture).as_deref(), q.fit, q.tile, q.spot), (Some("B.svg"), Fit::Size(Some(Width::Pixels(20.0)), None), [true, false], [Width::Percent(100.0), Width::Pixels(5.0)]));
+        assert_eq!((get("i").picture, get("b").picture), (0, 0));
     }
 }

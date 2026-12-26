@@ -1,7 +1,7 @@
 //! From the document to boxes, lines and columns. First every element gets its
 //! style, then its content is measured, then it gets its place.
 use crate::Typeface;
-use marder_css::{Align, Areas, Direction, Display, Element, Family, Float, Media, Place, Position, Style, Stylesheet, TextAlign, Track, Width};
+use marder_css::{Align, Areas, Direction, Display, Element, Family, Fit, Float, Media, Place, Position, Style, Stylesheet, TextAlign, Track, Width};
 use marder_html::{Document, FormData, ImageInfo, Node, StyleSource};
 use std::{cell::Cell, collections::HashMap};
 
@@ -25,6 +25,44 @@ pub struct BoxPaint {
     /// Widths of the borders when they differ: top, right, bottom, left
     pub borders: [f32; 4], pub radius: f32,
     pub layer: i64, pub clip: u32,
+    /// The number of the picture in `Layout::backdrops`, counted from 1
+    pub picture: u32,
+}
+
+/// A picture behind the content of a box.
+#[derive(Clone, Debug)]
+pub struct Backdrop {
+    pub src: String, pub size: (u32, u32), pub fit: Fit, pub tile: [bool; 2], pub spot: [Width; 2],
+    /// The picture is only a shape for this color
+    pub tint: Option<u32>,
+}
+impl Backdrop {
+    /// Calls `draw` for every repetition that is to be seen in a box of this size.
+    pub fn tiles(&self, width: f32, height: f32, seen: [i32; 4], mut draw: impl FnMut(&ImageRun)) {
+        let (iw, ih) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
+        let of = |w: Width, all: f32| match w { Width::Pixels(n) => n, Width::Percent(n) => all * n / 100.0 };
+        let (w, h) = match self.fit {
+            Fit::Natural => (iw, ih),
+            Fit::Cover => { let k = (width / iw).max(height / ih); (iw * k, ih * k) }
+            Fit::Contain => { let k = (width / iw).min(height / ih); (iw * k, ih * k) }
+            Fit::Size(Some(w), Some(h)) => (of(w, width), of(h, height)),
+            Fit::Size(Some(w), None) => { let w = of(w, width); (w, w * ih / iw) }
+            Fit::Size(None, Some(h)) => { let h = of(h, height); (h * iw / ih, h) }
+            Fit::Size(None, None) => (iw, ih),
+        };
+        if !(w >= 1.0 && h >= 1.0 && w < 20_000.0 && h < 20_000.0) || seen[0] >= seen[2] || seen[1] >= seen[3] { return; }
+        let place = |spot: Width, all: f32, own: f32| match spot { Width::Pixels(n) => n, Width::Percent(n) => (all - own) * n / 100.0 };
+        let (x, y) = (place(self.spot[0], width, w), place(self.spot[1], height, h));
+        let steps = |tile: bool, at: f32, own: f32, from: i32, to: i32| if tile { (((from as f32 - at) / own).floor() as i32, ((to as f32 - at) / own).ceil() as i32) } else { (0, 1) };
+        let (columns, rows) = (steps(self.tile[0], x, w, seen[0], seen[2]), steps(self.tile[1], y, h, seen[1], seen[3]));
+        // Thousands of tiny pictures would only be slow
+        if (columns.1 - columns.0) as i64 * (rows.1 - rows.0) as i64 > 4000 { return; }
+        let mut run = ImageRun { src: self.src.clone(), x, y, width: w, height: h, href: None, layer: 0, clip: 0, tint: self.tint };
+        for row in rows.0..rows.1 { for column in columns.0..columns.1 {
+            (run.x, run.y) = (x + column as f32 * w, y + row as f32 * h);
+            draw(&run);
+        }}
+    }
 }
 
 /// A box that hides what does not fit into it.
@@ -43,6 +81,9 @@ pub struct Layout {
     /// The background of the page itself
     pub background: Option<u32>,
     pub clips: Vec<Clip>,
+    pub backdrops: Vec<Backdrop>,
+    /// Background pictures that were not among the images
+    pub wanted: Vec<String>,
     /// All layers from the lowest to the highest
     pub layers: Vec<i64>,
 }
@@ -51,6 +92,8 @@ pub struct Layout {
 pub struct ImageRun {
     pub src: String, pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub href: Option<String>,
     pub layer: i64, pub clip: u32,
+    /// The image is only a shape for this color
+    pub tint: Option<u32>,
 }
 
 type Mark = (usize, usize, usize, usize, usize);
@@ -133,7 +176,9 @@ impl<'a> Builder<'_, 'a> {
                     path.push(Place { siblings: &elements, index });
                     index += 1;
                     let mut s = self.sheet.compute_at(&path, style.as_deref(), parent);
-                    if s.display != Display::None {
+                    if s.display == Display::Contents {
+                        out.extend(self.nodes(children, &path, Style { display: parent.display, ..s }, href));
+                    } else if s.display != Display::None {
                         let href = if tag == "a" { link.as_deref().filter(|v| !v.starts_with("marder:field/") && !v.starts_with("marder:details/")) } else { href };
                         let get = |name: &str| attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
                         // The title of a part that can be folded opens and closes it
@@ -263,7 +308,7 @@ impl Floats {
 #[derive(Clone, Copy)]
 struct Holder { x: f32, y: f32, width: f32 }
 
-struct Flow<'f> { font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout, layer: i64, clip: u32 }
+struct Flow<'f> { font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout, layer: i64, clip: u32, sheet: &'f Stylesheet }
 
 type Waiting<'i, 'a> = Vec<(&'i Item<'a>, f32, f32)>;
 
@@ -283,6 +328,19 @@ impl Flow<'_> {
         for i in &mut self.result.images[start.2..end.2] { i.x += dx; i.y += dy; }
         for a in &mut self.result.anchors[start.3..end.3] { a.1 += dy; }
         for c in &mut self.result.clips[start.4..end.4] { c.x += dx; c.y += dy; }
+    }
+
+    /// The number of the picture behind this element.
+    fn backdrop(&mut self, s: &Style) -> u32 {
+        let shape = s.shape > 0;
+        let Some(src) = self.sheet.picture(if shape { s.shape } else { s.picture }) else { return 0; };
+        let Some(&size) = self.images.get(&*src) else {
+            if self.result.wanted.len() < 64 && !self.result.wanted.iter().any(|w| **w == *src) { self.result.wanted.push(src.to_string()); }
+            return 0;
+        };
+        if shape && s.background.is_none() { return 0; }
+        self.result.backdrops.push(Backdrop { src: src.to_string(), size, fit: s.fit, tile: s.tile, spot: s.spot, tint: s.background.filter(|_| shape) });
+        self.result.backdrops.len() as u32
     }
 
     /// Everything that is added by `work` belongs to this layer and is cut by this clip.
@@ -416,7 +474,7 @@ impl Flow<'_> {
                 Some((w, _)) => add(Bit::Box { item, width: w, margin: s.margin.left + s.margin.right }),
                 None => if !info.alt.is_empty() { self.words(&format!("[{}]", info.alt), item, decoration, out); }
             },
-            Kind::Field(..) => { let (_, w) = self.sizes(item); add(Bit::Box { item, width: w.min(room), margin: 0.0 }); }
+            Kind::Field(..) => { let w = if let Some(Width::Percent(n)) = s.width { room * n / 100.0 } else { self.sizes(item).1 }; add(Bit::Box { item, width: w.min(room), margin: 0.0 }); }
             Kind::Text(text) => self.words(text, item, decoration, out),
             Kind::Element if s.display == Display::Inline => {
                 if let Some(id) = item.id { add(Bit::Anchor(id)); }
@@ -605,7 +663,7 @@ impl Flow<'_> {
             let frame = if s.border > 0.0 { [s.border; 4] } else { s.borders };
             let top = base - size - s.padding.top - frame[0];
             self.result.boxes.push(BoxPaint { x: from, y: top, width: to - from, height: size * s.line_height.min(1.4) + s.padding.top + s.padding.bottom + frame[0] + frame[2],
-                background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip });
+                background: if s.shape > 0 { None } else { s.background }, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 });
         }
         above + below
     }
@@ -617,7 +675,7 @@ impl Flow<'_> {
             Kind::Image(info) => {
                 let height = self.image_size(info, &Style { max_width: None, width: Some(Width::Pixels(width)), ..*s }, width).map_or(0.0, |z| z.1);
                 let height = if let (Some(h), Some(_)) = (s.height.filter(|h| *h > 0.0), s.width) { h } else { height };
-                self.result.images.push(ImageRun { src: info.src.clone(), x: 0.0, y: s.margin.top, width, height, href: item.href.map(str::to_owned), layer: self.layer, clip: self.clip });
+                self.result.images.push(ImageRun { src: info.src.clone(), x: 0.0, y: s.margin.top, width, height, href: item.href.map(str::to_owned), layer: self.layer, clip: self.clip, tint: None });
                 let all = height + s.margin.top + s.margin.bottom;
                 (all, all)
             }
@@ -628,7 +686,7 @@ impl Flow<'_> {
                 let height = (inner + frame[0] + frame[2]).max(least(s.height)).max(least(s.min_height));
                 let down = s.margin.top + (height - inner + frame[0] - frame[2]) / 2.0 + rise(s) - s.size;
                 let outer = (width - s.margin.left - s.margin.right).max(1.0);
-                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip }); }
+                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 }); }
                 let room = (outer - frame[1] - frame[3]).max(1.0);
                 let mut text = label.clone();
                 while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
@@ -675,7 +733,7 @@ impl Flow<'_> {
         let start = self.mark();
         let (wide, height, left) = match &item.kind {
             Kind::Image(info) => match self.image_size(info, s, (width - sides).max(1.0)) { Some((w, _)) => (w + sides, self.atom(item, w).0, s.margin.left), None => return 0.0 },
-            _ => { let w = self.sizes(item).1.min(width); (w, self.atom(item, w).0, 0.0) }
+            _ => { let w = if let Some(Width::Percent(n)) = s.width { width * n / 100.0 } else { self.sizes(item).1 }.min(width); (w, self.atom(item, w).0, 0.0) }
         };
         let free = (width - wide).max(0.0);
         let dx = match s.auto_margins { [true, true] => free / 2.0, [true, false] => free, _ => 0.0 };
@@ -709,9 +767,11 @@ impl Flow<'_> {
         let by = y + s.margin.top;
         let start = self.mark();
         if let Some(id) = item.id { self.result.anchors.push((id.to_owned(), by)); }
-        let paint = s.background.is_some() || s.border > 0.0 || s.borders != [0.0; 4];
+        let picture = if s.picture > 0 || s.shape > 0 { self.backdrop(s) } else { 0 };
+        let background = if s.shape > 0 { None } else { s.background };
+        let paint = background.is_some() || s.border > 0.0 || s.borders != [0.0; 4] || picture > 0;
         let index = self.result.boxes.len();
-        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip }); }
+        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture }); }
         let (ix, iy, iw) = (bx + frame[3], by + frame[0], (outer - sides).max(1.0));
         let holder = s.position != Position::Static;
         let mut own = Vec::new();
@@ -1111,7 +1171,7 @@ fn arrange(doc: &Document, width: f32, font: &Typeface, images: &HashMap<String,
         let work = move || {
             let sheet = Stylesheet::parse_for(&sheets, media);
             let items = Builder { sheet: &sheet, budget: 400_000, addresses: HashMap::new() }.nodes(&doc.children, &[], first, None);
-            let mut flow = Flow { font, images, result: Layout::default(), layer: 0, clip: 0 };
+            let mut flow = Flow { font, images, result: Layout::default(), layer: 0, clip: 0, sheet: &sheet };
             let width = width.max(40.0);
             let (mut floats, mut waiting) = (Floats::default(), Vec::new());
             let bottom = flow.children(&items, TextAlign::Left, 0.0, 0.0, width, &mut floats, &mut waiting).max(floats.bottom());
@@ -1365,5 +1425,21 @@ mod tests {
         let l = page("<style>p{margin:20px 0}</style><div style='margin:12px 0;background:red'><div><p>X</p></div></div><p>Y</p>", 400.0);
         assert_eq!((l.boxes[0].y, l.boxes[0].height), (20.0, 16.0 * 1.45));
         assert!((at(&l, "Y").y - at(&l, "X").y - 20.0 - 16.0 * 1.45).abs() < 0.1);
+    }
+    #[test] fn backgrounds_have_pictures() {
+        let doc = marder_html::parse("<style>div{width:50px;height:20px;background:url(a.png) no-repeat 10px 5px}i{display:block;width:8px;height:8px;background:red;mask-image:url(a.png)}</style><div></div><i></i><p style='background:url(b.png)'>x</p>").unwrap();
+        let images = HashMap::from([("a.png".to_owned(), (4, 4))]);
+        let l = layout_page(&doc, Media { width: 100.0, ..Media::default() }, &Typeface::fallback(), &images);
+        assert_eq!(l.wanted, ["b.png"]);
+        let mut seen = Vec::new();
+        let mut pixels = vec![0xffffff; 100 * 60];
+        l.paint(&mut crate::Canvas::new(&mut pixels, 100, 60, 0, 60), &Typeface::fallback(), 0, 0, |i, c, x, y| seen.push((x, y, i.width, i.tint, c.clip_right)));
+        // The picture is once in the box, the shape twice in both directions
+        assert_eq!(seen, [(10, 5, 4.0, None, 50), (0, 20, 4.0, Some(0xff0000), 8), (4, 20, 4.0, Some(0xff0000), 8), (0, 24, 4.0, Some(0xff0000), 8), (4, 24, 4.0, Some(0xff0000), 8)]);
+        assert!(!pixels[20 * 100..21 * 100].contains(&0xff0000));
+    }
+    #[test] fn contents_belong_to_the_element_around() {
+        let l = page("<div style='display:flex'><section style='display:contents'><p style='margin:0'>A</p><p style='margin:0'>B</p></section></div>", 300.0);
+        assert!(at(&l, "B").x > at(&l, "A").x && at(&l, "A").y == at(&l, "B").y);
     }
 }

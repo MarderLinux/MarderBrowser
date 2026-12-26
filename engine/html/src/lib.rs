@@ -220,6 +220,20 @@ fn ends_paragraph(tag: &str) -> bool {
 
 /// The place where a closing tag is, ignoring its case.
 fn find_end(text: &str, tag: &str) -> Option<usize> {
+    let end = find_first_end(text, tag)?;
+    if tag != "template" { return Some(end); }
+    // Templates can be inside of each other
+    let (mut at, mut open, mut end) = (0, 0usize, end);
+    loop {
+        open += text[at..end].to_ascii_lowercase().matches("<template").count();
+        if open == 0 { return Some(end); }
+        open -= 1;
+        at = end + 2;
+        end = at + find_first_end(&text[at..], tag)?;
+    }
+}
+
+fn find_first_end(text: &str, tag: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut from = 0;
     while let Some(i) = text[from..].find("</") {
@@ -604,5 +618,9 @@ mod tests {
         let page = "<div class='a b'><p>Text <a href='/x'>Link</a><ul><li>1<li>2</ul></div>".repeat(20_000);
         assert!(parse(&page).is_ok() && parse(&"</x".repeat(100_000)).is_ok() && parse(&"<svg>".repeat(50_000)).is_ok());
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+    #[test] fn templates_end_with_the_outer_one() {
+        let d = parse("a<template><template><i>x</i></template><b>y</b></template>c<template>").unwrap();
+        assert_eq!(d.children.iter().map(|n| match n { Node::Text(t) => t.as_str(), _ => "?" }).collect::<String>(), "ac");
     }
 }

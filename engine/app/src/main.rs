@@ -192,8 +192,8 @@ fn inside(data: &str) -> Option<Vec<u8>> {
 fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i32) {
     let Some(picture) = page.images.get(&image.src) else { return; };
     let (width, height) = ((image.width.round() as i32).max(1), (image.height.round() as i32).max(1));
-    for dy in 0.max(CHROME - y)..height.min(c.height as i32 - y) {
-        for dx in 0.max(-x)..width.min(c.width as i32 - x) {
+    for dy in 0.max(c.clip_top - y)..height.min(c.clip_bottom - y) {
+        for dx in 0.max(c.clip_left - x)..width.min(c.clip_right - x) {
             // The middle of the pixels that become one, so that small images stay readable
             let (sx, sy) = (dx as u32 * picture.width / width as u32, dy as u32 * picture.height / height as u32);
             let (ex, ey) = (((dx as u32 + 1) * picture.width / width as u32).clamp(sx + 1, sx + 4), ((dy as u32 + 1) * picture.height / height as u32).clamp(sy + 1, sy + 4));
@@ -205,6 +205,7 @@ fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i3
                 sum[3] += p[3] as u32; count += 1;
             }}
             if count == 0 || sum[3] == 0 { continue; }
+            if let Some(color) = image.tint { c.pixel(x + dx, y + dy, color, (sum[3] / count) as u8); continue; }
             c.pixel(x + dx, y + dy, (sum[0] / sum[3]) << 16 | (sum[1] / sum[3]) << 8 | sum[2] / sum[3], (sum[3] / count) as u8);
         }
     }
@@ -253,6 +254,66 @@ fn image_sources(nodes: &[Node], out: &mut Vec<String>) {
     }
 }
 
+/// Makes the addresses of a stylesheet complete, they count from the place of the sheet.
+fn complete_addresses(css: &str, base: &Url) -> String {
+    let (mut out, mut rest) = (String::with_capacity(css.len()), css);
+    while let Some(i) = rest.find("url(") {
+        let (before, after) = rest.split_at(i + 4);
+        out.push_str(before);
+        let trimmed = after.trim_start();
+        let quote = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let start = after.len() - trimmed.len() + usize::from(quote.is_some());
+        let Some(end) = after[start..].find(|c| quote.map_or(c == ')', |q| c == q)) else { rest = after; continue; };
+        let address = after[start..start + end].trim();
+        let whole = if address.is_empty() || address.starts_with('#') || address.starts_with("data:") { None } else { base.join(address).ok() };
+        let mark = quote.unwrap_or('"');
+        out.push(mark);
+        out.push_str(whole.as_ref().map_or(address, |u| u.as_str()));
+        out.push(mark);
+        rest = &after[start + end + usize::from(quote.is_some())..];
+    }
+    out + rest
+}
+
+/// The sheets that a sheet names at its beginning, and the rest of it.
+fn imports(css: &str) -> (Vec<String>, &str) {
+    let (mut found, mut rest) = (Vec::new(), css);
+    loop {
+        rest = rest.trim_start_matches('\u{feff}').trim_start();
+        if let Some(comment) = rest.strip_prefix("/*") { let Some(i) = comment.find("*/") else { return (found, ""); }; rest = &comment[i + 2..]; continue; }
+        let start = rest.chars().take(8).collect::<String>().to_ascii_lowercase();
+        if !start.starts_with("@import") && start != "@charset" { return (found, rest); }
+        // A semicolon inside of quotes does not end it
+        let mut quote = None;
+        let end = rest.char_indices().find_map(|(i, c)| match quote {
+            Some(q) => { if c == q { quote = None; } None }
+            None if c == ';' => Some(i),
+            None => { if matches!(c, '"' | '\'') { quote = Some(c); } None }
+        });
+        let line = &rest[..end.unwrap_or(rest.len())];
+        if start.starts_with("@import") {
+            let value = line[7..].trim();
+            let inner = if value.to_ascii_lowercase().starts_with("url(") { value[4..].trim_start() } else { value };
+            let (address, more) = match inner.chars().next() {
+                Some(q @ ('"' | '\'')) => inner[1..].split_once(q).unwrap_or(("", "")),
+                _ => inner.split_once(')').unwrap_or((inner, "")),
+            };
+            if !address.trim().is_empty() && !more.contains("print") && found.len() < 16 { found.push(address.trim().to_owned()); }
+        }
+        rest = end.map_or("", |i| &rest[i + 1..]);
+    }
+}
+
+/// A sheet with the ones that it names. Those come first.
+fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Option<String> + Sync)) -> String {
+    let (names, rest) = imports(css);
+    let mut out = String::new();
+    if depth < 3 {
+        for part in parallel(&names, |name| base.join(name).ok().and_then(|u| Some(whole_sheet(&load(&u)?, &u, depth + 1, load)))) { out.push_str(&part.unwrap_or_default()); out.push('\n'); }
+    }
+    out + &complete_addresses(rest, base)
+}
+
 struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
@@ -269,19 +330,30 @@ impl Page {
         let part = |link: &str, limit: usize| base.as_ref().and_then(|b| fetch_part(b.join(link).ok()?.as_str(), b, limit, deadline));
         let mut left = MAX_SHEETS;
         doc.styles.retain(|s| match s { StyleSource::Inline(_) => true, StyleSource::Link(_) if left > 0 => { left -= 1; true } _ => false });
-        doc.styles = parallel(&doc.styles, |source| match source {
-            StyleSource::Inline(css) => css.clone(),
-            StyleSource::Link(link) => part(link, MAX_SHEET_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+        let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned());
+        doc.styles = parallel(&doc.styles, |source| match (source, &base) {
+            (StyleSource::Inline(css), Some(base)) => whole_sheet(css, base, 0, &sheet),
+            (StyleSource::Inline(css), None) => css.clone(),
+            (StyleSource::Link(link), Some(base)) => base.join(link).ok().and_then(|u| Some(whole_sheet(&sheet(&u)?, &u, 0, &sheet))).unwrap_or_default(),
+            _ => String::new(),
         }).into_iter().map(StyleSource::Inline).collect();
+        let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
+        let mut load = |sources: Vec<String>, images: &mut HashMap<String, Picture>, dimensions: &mut HashMap<String, (u32, u32)>| {
+            let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
+            for (src, picture) in sources.into_iter().zip(pictures) {
+                let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
+                decoded_bytes += picture.rgba.len();
+                dimensions.insert(src.clone(), (picture.width, picture.height));
+                images.insert(src, picture);
+            }
+        };
         let mut sources = Vec::new();
         image_sources(&doc.children, &mut sources);
-        let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
-        let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
-        for (src, picture) in sources.into_iter().zip(pictures) {
-            let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
-            decoded_bytes += picture.rgba.len();
-            dimensions.insert(src.clone(), (picture.width, picture.height));
-            images.insert(src, picture);
+        load(sources, &mut images, &mut dimensions);
+        // Which pictures are behind the content is only known after the styles were used
+        if !home && doc.styles.iter().any(|s| matches!(s, StyleSource::Inline(css) if css.contains("url("))) {
+            let wanted = layout_page(&doc, Media { width: 1280.0, height: 800.0, dark: false }, &Typeface::fallback(), &dimensions).wanted;
+            load(wanted, &mut images, &mut dimensions);
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -727,5 +799,14 @@ mod tests {
         assert_eq!(parallel(&items, |n| { std::thread::sleep(Duration::from_millis(50 - n)); n * 2 }), items.iter().map(|n| n * 2).collect::<Vec<_>>());
         assert_eq!(parallel(&[] as &[u8], |n| *n), []);
         assert_eq!((decode("a%20b%C3%BC%"), decode("%zz%4")), ("a bü%".into(), "%zz%4".into()));
+    }
+    #[test] fn sheets_name_other_sheets_and_pictures() {
+        let (names, rest) = imports("/* a */ @charset 'utf-8'; @import url(\"a;b.css\") screen;\n@import 'c.css';@import url(d.css) print; p{color:red} @import 'x.css';");
+        assert_eq!((names, rest), (vec!["a;b.css".to_owned(), "c.css".to_owned()], "p{color:red} @import 'x.css';"));
+        assert_eq!(imports("/* never ends"), (vec![], ""));
+        assert_eq!(imports("@import"), (vec![], ""));
+        let base = https("https://example.org/css/main.css").unwrap();
+        assert_eq!(complete_addresses("a{b:url(x.png)}c{d:url( '/y.png' ) no-repeat}e{f:url(data:a,b)}g{h:url(", &base),
+            "a{b:url(\"https://example.org/css/x.png\")}c{d:url('https://example.org/y.png' ) no-repeat}e{f:url(\"data:a,b\")}g{h:url(");
     }
 }
