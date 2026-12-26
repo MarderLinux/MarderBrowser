@@ -181,7 +181,16 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
     Err("Too many redirects".into())
 }
 
-fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT / 2, SCRIPT_TIME * 2).map(|p| p.0) }
+fn load_url(address: &str) -> Result<Page, String> {
+    let (mut page, mut later) = load_page(address, PARTS_TIMEOUT / 2, SCRIPT_TIME * 2)?;
+    // Command-line captures should include updates that arrive after the first frame.
+    for _ in 0..4 {
+        let Some((updated, next)) = later.take().and_then(|work| work.0(page.images.clone())) else { break; };
+        page = updated;
+        later = next;
+    }
+    Ok(page)
+}
 
 /// Submit a bounded form to its own HTTPS origin. Never replay a POST on redirect.
 fn post_page(address: &str, body: &str) -> Result<Done, String> {
