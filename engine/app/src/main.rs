@@ -494,6 +494,8 @@ struct Scene {
     /// The page and the state of its fields that the layout is for
     laid: Option<(u64, u64)>,
     hover: Option<String>,
+    find_query: String, find_hits: Vec<usize>, find_index: usize, find_page: u64,
+    selection: Option<(usize, usize)>,
 }
 fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, browser: &Browser, x: i32, y: i32) {
     let Some(id) = browser.form_edit else { return; };
@@ -515,7 +517,41 @@ fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, brows
 impl Scene {
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, laid: None, hover: None }
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, laid: None, hover: None,
+            find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None }
+    }
+    fn run_at(&self, x: f32, y: f32) -> Option<usize> {
+        let y = y - CHROME as f32 + self.scroll;
+        self.layout.runs.iter().enumerate().find(|(_, r)| x >= r.x && x <= r.x + r.width &&
+            y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45).map(|(i, _)| i)
+    }
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        let start = a.min(b); let end = a.max(b).min(self.layout.runs.len().saturating_sub(1));
+        if start > end { return None; }
+        Some(self.layout.runs[start..=end].iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" "))
+    }
+    fn find(&mut self, query: &str, browser: &mut Browser) {
+        let query = query.trim().to_lowercase();
+        if query != self.find_query || self.find_page != browser.tab().entry().page.id {
+            self.find_query = query.clone(); self.find_page = browser.tab().entry().page.id;
+            self.find_hits.clear(); self.find_index = 0;
+            if !query.is_empty() {
+                let mut text = String::new();
+                let mut starts = Vec::new();
+                for run in &self.layout.runs {
+                    starts.push(text.len()); text.push_str(&run.text.to_lowercase()); text.push(' ');
+                }
+                for (offset, _) in text.match_indices(&query).take(10000) {
+                    let index = starts.partition_point(|&start| start <= offset).saturating_sub(1);
+                    self.find_hits.push(index);
+                }
+            }
+        } else if !self.find_hits.is_empty() { self.find_index = (self.find_index + 1) % self.find_hits.len(); }
+        if let Some(run) = self.find_hits.get(self.find_index).and_then(|&i| self.layout.runs.get(i)) {
+            browser.tab_mut().entry_mut().scroll = (run.y - 60.0).max(0.0);
+            browser.notice = format!("Treffer {} von {}", self.find_index + 1, self.find_hits.len());
+        } else { browser.notice = "Keine Treffer".into(); }
     }
     fn draw(&mut self, browser: &mut Browser, font: &Typeface) {
         let page = browser.tab().entry().page.clone();
@@ -577,6 +613,20 @@ impl Scene {
         let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
         self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
+        if self.find_page == page.id {
+            if let Some((a, b)) = self.selection {
+                for r in self.layout.runs.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
+                    c.round_rect(r.x as i32, CHROME + r.y as i32 - self.scroll as i32,
+                        r.width as i32, r.size as i32 + 3, 2, 0x996c8d, 90);
+                }
+            }
+        } else { self.selection = None; }
+        if self.find_page == page.id {
+            if let Some(run) = self.find_hits.get(self.find_index).and_then(|&i| self.layout.runs.get(i)) {
+                c.round_rect(run.x as i32, CHROME + run.y as i32 - self.scroll as i32,
+                    run.width as i32, run.size as i32 + 3, 2, 0xffc46b, 85);
+            }
+        }
         draw_field_editor(&mut c, font, &self.layout, browser, 0, CHROME - self.scroll as i32);
         if self.layout.height + 24.0 > view {
             c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
@@ -716,6 +766,8 @@ fn run() -> Result<(), String> {
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
+    let mut middle_pressed = false;
+    let mut last_progress = 0;
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
     let mut dirty = true;
@@ -725,6 +777,9 @@ fn run() -> Result<(), String> {
     while window.is_open() {
         if smoke && started.elapsed() > Duration::from_secs(2) { break; }
         let now = Local::now();
+        let progress = now.timestamp_millis() / 100;
+        if browser.tab().pending.is_some() && progress != last_progress { dirty = true; }
+        last_progress = progress;
         if now.timestamp() / 60 != last_minute {
             last_minute = now.timestamp() / 60;
             if now.hour() != last_hour {
@@ -741,8 +796,12 @@ fn run() -> Result<(), String> {
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
         if pressed_key(Key::Escape) {
-            if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; dirty = true; } else { break; }
+            if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
         } else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
+        else if ctrl && pressed_key(Key::F) {
+            browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
+            browser.notice = "Seitensuche: Enter für nächsten Treffer".into(); dirty = true;
+        }
         else if ctrl && pressed_key(Key::T) { browser.new_tab(); dirty = true; }
         else if ctrl && pressed_key(Key::W) { browser.close(browser.active); dirty = true; }
         else if ctrl && pressed_key(Key::Tab) { browser.select((browser.active + 1) % browser.tabs.len()); dirty = true; }
@@ -751,7 +810,10 @@ fn run() -> Result<(), String> {
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
-                if !browser.enter_form() {
+                if browser.find_edit {
+                    let query = browser.editor.value(); browser.find_edit = false; browser.editor.focused = false;
+                    scene.find(&query, &mut browser);
+                } else if !browser.enter_form() {
                     let address = browser.editor.value(); browser.navigate(&address, false);
                 }
                 dirty = true;
@@ -777,6 +839,18 @@ fn run() -> Result<(), String> {
             else if pressed_key(Key::End) { browser.editor.move_to(2); dirty = true; }
             else if !ctrl && !alt && !typed.is_empty() { browser.editor.insert(&typed); dirty = true; }
         } else {
+            if ctrl && pressed_key(Key::A) && !scene.layout.runs.is_empty() {
+                if scene.find_page != browser.tab().entry().page.id { scene.find_hits.clear(); }
+                scene.find_page = browser.tab().entry().page.id;
+                scene.selection = Some((0, scene.layout.runs.len() - 1)); dirty = true;
+            } else if ctrl && pressed_key(Key::C) {
+                if let Some(text) = scene.selected_text() {
+                    if clipboard.is_none() { clipboard = arboard::Clipboard::new().ok(); }
+                    if !clipboard.as_mut().is_some_and(|c| c.set_text(text).is_ok()) {
+                        browser.notice = "Zwischenablage nicht erreichbar".into(); dirty = true;
+                    }
+                }
+            }
             let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0);
             let again = |key| window.is_key_pressed(key, KeyRepeat::Yes);
             let way = if again(Key::PageDown) || again(Key::Space) { view } else if again(Key::PageUp) { -view }
@@ -806,7 +880,30 @@ fn run() -> Result<(), String> {
         let down = window.get_mouse_down(MouseButton::Left);
         let home = browser.tab().entry().page.home;
         let mouse = window.get_mouse_pos(MouseMode::Discard);
+        if down && !home && !dragging {
+            if let Some((x, y)) = mouse {
+                if !pressed && scene.link_at(x, y, false).is_none() {
+                    scene.selection = scene.run_at(x, y).map(|i| (i, i)); dirty = true;
+                } else if pressed {
+                    if let (Some((a, b)), Some(i)) = (scene.selection, scene.run_at(x, y)) {
+                        if b != i { scene.selection = Some((a, i)); dirty = true; }
+                    }
+                }
+                if scene.selection.is_some() && scene.find_page != browser.tab().entry().page.id {
+                    scene.find_page = browser.tab().entry().page.id;
+                }
+            }
+        }
         let over = mouse.filter(|_| !dirty && !changed).map(|(x, y)| scene.link_at(x, y, home));
+        let middle = window.get_mouse_down(MouseButton::Middle);
+        if middle && !middle_pressed {
+            if let Some((x, y)) = mouse {
+                if let Some(link) = scene.link_at(x, y, home) {
+                    browser.open_link_tab(&link); dirty = true;
+                }
+            }
+        }
+        middle_pressed = middle;
         if let Some(over) = &over {
             if *over != scene.hover {
                 window.set_cursor_style(if over.is_some() { CursorStyle::OpenHand } else { CursorStyle::Arrow });
@@ -847,6 +944,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn page_search_cycles_and_selection_copies() {
+        let page = Page::new("<p>Red marder</p><p>Blue marder</p>", "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        let mut scene = Scene::new(500, 300);
+        scene.draw(&mut browser, &Typeface::fallback());
+        scene.find("marder", &mut browser);
+        assert_eq!(scene.find_hits.len(), 2);
+        scene.find("marder", &mut browser);
+        assert_eq!(scene.find_index, 1);
+        scene.selection = Some((0, scene.layout.runs.len() - 1));
+        assert!(scene.selected_text().unwrap().contains("Red"));
+    }
     #[test] fn only_https_without_credentials() {
         assert!(https("https://example.org/").is_ok());
         for url in ["http://example.org", "file:///etc/passwd", "https://user@example.org", "javascript:alert(1)"] {

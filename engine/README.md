@@ -80,6 +80,8 @@ Use `--snapshot-url HTTPS_URL PATH.png [WIDTH]` to capture a live page. Mouse-wh
 
 Text and search fields can be edited over the page. Enter saves the field and submits the form if it has a submit button. The address bar remains visible while editing.
 
+Use Ctrl+F to search the current page. Enter advances to the next match. Drag over text to select words, then press Ctrl+C to copy. Ctrl+A selects the page text. Middle-click a link to open it in a new tab.
+
 ## Session cookies
 
 HTTPS responses can set host-only cookies in memory. Cookies are scoped to the exact origin and path and are discarded when the process exits. Domain cookies are rejected. Expires and Max-Age are supported, with Max-Age taking precedence and a 30-day limit. SameSite and persistent storage are not implemented. Cookie values are never written to disk or logs.
