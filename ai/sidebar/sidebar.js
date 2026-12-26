@@ -17,6 +17,8 @@ let pageTab;
 let activeTab;
 let draftNeedsKey = false;
 let captureSequence = 0;
+let draftSequence = 0;
+let targetOrigin;
 
 async function refreshTab() {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
@@ -24,9 +26,13 @@ async function refreshTab() {
 }
 
 function clearDraft() {
+  draftSequence++;
   draft?.cancel();
   draft = undefined;
   draftNeedsKey = false;
+  const previous = targetOrigin;
+  targetOrigin = undefined;
+  releaseUnused(previous);
   review.hidden = true;
   request.textContent = "";
 }
@@ -34,6 +40,13 @@ function clearDraft() {
 function releaseOrigin(origin) {
   if (!origin) return;
   browser.permissions.remove({ origins: [hostPattern(origin)] }).catch(() => {});
+}
+
+function releaseUnused(origin) {
+  if (!origin) return;
+  const pattern = hostPattern(origin);
+  if ([source.dataset.origin, targetOrigin].some(value => value && hostPattern(value) === pattern)) return;
+  releaseOrigin(origin);
 }
 
 function clearReply() {
@@ -136,6 +149,7 @@ prompt.addEventListener("input", clearDraft);
 
 $("preview").addEventListener("click", async () => {
   clearDraft();
+  const sequence = draftSequence;
   try {
     if (!page) throw new Error(t("readFirst"));
     const snapshot = {
@@ -150,6 +164,11 @@ $("preview").addEventListener("click", async () => {
     if (!await browser.permissions.request({ origins: [grantPattern(target)] })) {
       throw new Error(t("targetDenied"));
     }
+    if (sequence !== draftSequence) {
+      releaseUnused(target);
+      throw new Error(t("cancelled"));
+    }
+    targetOrigin = target;
     const tab = await selectedTab();
     if (tab.id !== snapshot.tab || tab.url !== snapshot.url) throw new Error(t("changed"));
     const options = { endpoint: target, model: "", task: snapshot.task, prompt: snapshot.prompt };
@@ -159,12 +178,12 @@ $("preview").addEventListener("click", async () => {
     if (!configured?.model) throw new Error(t("configure"));
     options.page = snapshot.page;
     const result = preview(options);
-    if (task.value !== snapshot.task || prompt.value !== snapshot.prompt || endpoint.value !== snapshot.endpoint) {
+    if (sequence !== draftSequence || task.value !== snapshot.task || prompt.value !== snapshot.prompt || endpoint.value !== snapshot.endpoint) {
       result.cancel();
       throw new Error(t("optionsChanged"));
     }
     const check = await message(tab, { kind: "capture" });
-    if (check.error || check.url !== snapshot.url || (check.selection || check.text) !== snapshot.page) {
+    if (sequence !== draftSequence || check.error || check.url !== snapshot.url || (check.selection || check.text) !== snapshot.page) {
       result.cancel();
       throw new Error(t("changed"));
     }
@@ -176,7 +195,10 @@ $("preview").addEventListener("click", async () => {
     status.textContent = t("reviewHint");
     $("reply").hidden = true;
   } catch (error) {
-    status.textContent = displayError(error);
+    if (sequence === draftSequence) {
+      clearDraft();
+      status.textContent = displayError(error);
+    }
   }
 });
 

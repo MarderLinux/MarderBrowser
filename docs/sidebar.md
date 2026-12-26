@@ -34,6 +34,10 @@ selected page's full origin and the exact configured endpoint separately.
 Permissions are requested on user interaction. Removing a page also requests
 removal of its host permission. Switching tabs, navigating away or failing
 to read a page clears the captured text and releases its permission.
+Provider permissions are released after a request, a discarded preview or
+a failed preview. If the provider and page share a host permission, it stays
+until the page is cleared. Firefox may revoke the same host permission for
+other sidebar windows as well, so those windows check it again before sending.
 
 The helper is not yet bundled in the browser. Native sidebar integration,
 automatic installation and Linux verification remain pending. The development
