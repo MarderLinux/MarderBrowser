@@ -441,7 +441,7 @@ fn run() -> Result<(), String> {
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
         if pressed_key(Key::Escape) {
-            if browser.editor.focused { browser.editor.focused = false; dirty = true; } else { break; }
+            if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; dirty = true; } else { break; }
         } else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
         else if ctrl && pressed_key(Key::T) { browser.new_tab(); dirty = true; }
         else if ctrl && pressed_key(Key::W) { browser.close(browser.active); dirty = true; }
@@ -451,7 +451,10 @@ fn run() -> Result<(), String> {
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
-                let address = browser.editor.value(); browser.navigate(&address, false); dirty = true;
+                if !browser.save_form_edit() {
+                    let address = browser.editor.value(); browser.navigate(&address, false);
+                }
+                dirty = true;
             } else if ctrl && pressed_key(Key::A) { browser.editor.select_all(); dirty = true; }
             else if ctrl && (pressed_key(Key::C) || pressed_key(Key::X)) {
                 if browser.editor.selected() {

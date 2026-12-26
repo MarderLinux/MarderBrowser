@@ -88,6 +88,7 @@ impl Editor {
 
 pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
+    pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
     sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
 }
@@ -95,12 +96,13 @@ impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
+            form_edit: None, form_values: std::collections::HashMap::new(),
             next_id: 1, next_token: 1, inflight: None, sender, receiver }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     pub fn select(&mut self, index: usize) {
-        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.notice.clear(); }
+        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.form_edit = None; self.form_values.clear(); self.notice.clear(); }
     }
     pub fn new_tab(&mut self) {
         if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
@@ -116,10 +118,12 @@ impl Browser {
         self.editor.focused = false;
     }
     pub fn focus(&mut self) {
+        self.form_edit = None;
         let address = self.tab().entry().page.address.clone();
         self.editor.focus(&address);
     }
     pub fn history(&mut self, forward: bool) {
+        self.form_edit = None; self.form_values.clear();
         let tab = self.tab_mut();
         if forward && tab.can_forward() { tab.index += 1; tab.pending = None; }
         else if !forward && tab.can_back() { tab.index -= 1; tab.pending = None; }
@@ -151,6 +155,7 @@ impl Browser {
         let address = url.to_string();
         self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
             deadline: Instant::now() + LOAD_TIMEOUT, timed_out: false });
+        self.form_edit = None; self.form_values.clear();
         self.editor.focused = false; self.notice.clear();
         let sender = self.sender.clone();
         std::thread::spawn(move || {
@@ -195,6 +200,9 @@ impl Browser {
         true
     }
     pub fn link(&mut self, href: &str) {
+        if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
+            self.form_control(id); return;
+        }
         if href == "marder:home" { self.navigate(href, false); return; }
         let base = &self.tab().entry().page.address;
         let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| u.to_string())
@@ -202,11 +210,64 @@ impl Browser {
         if https(&target).is_ok() { self.navigate(&target, false); }
         else { self.notice = "Only HTTPS links are supported".into(); }
     }
+    fn form_control(&mut self, id: usize) {
+        let forms = self.tab().entry().page.doc.forms();
+        let Some((form, index)) = forms.iter().find_map(|f|
+            f.fields.iter().position(|c| c.id == id).map(|i| (f, i))) else { return; };
+        let field = &form.fields[index];
+        match field.kind.as_str() {
+            "text" | "search" => {
+                let value = self.form_values.get(&id).unwrap_or(&field.value).clone();
+                self.form_edit = Some(id); self.editor.focus(&value);
+                self.notice = "Edit field above, then press Enter".into();
+            }
+            "submit" => {
+                let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
+                    self.form_values.get(&f.id).map(|v| (i, v.clone()))).collect();
+                let Some(query) = form.get_query(&edits, Some(index)) else {
+                    self.notice = "Only bounded GET forms are supported".into(); return;
+                };
+                let base = &self.tab().entry().page.address;
+                let target = Url::parse(base).ok().and_then(|u| {
+                    let mut target = u.join(&form.action).ok()?;
+                    if target.origin() != u.origin() || target.scheme() != "https" { return None; }
+                    target.set_query(Some(&query)); Some(target)
+                });
+                if let Some(target) = target { self.navigate(target.as_str(), false); }
+                else { self.notice = "Only same-origin HTTPS forms are supported".into(); }
+            }
+            _ => {}
+        }
+    }
+    pub fn save_form_edit(&mut self) -> bool {
+        let Some(id) = self.form_edit.take() else { return false; };
+        let value = self.editor.value();
+        if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
+            page.doc.set_field_value(id, &value);
+        }
+        self.form_values.insert(id, value);
+        self.editor.focused = false;
+        self.notice = "Field saved. Select the submit button to continue.".into();
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn form_fields_edit_and_reject_cross_origin_submission() {
+        let page = Page::new("<form action='https://other.example/search'><input name='q'><button>Go</button></form>",
+            "https://example.org/".into(), false).unwrap();
+        let fields = page.doc.forms().remove(0).fields;
+        let mut b = Browser::new(page);
+        b.form_control(fields[0].id);
+        b.editor.insert("hello");
+        assert!(b.save_form_edit());
+        assert_eq!(b.form_values.get(&fields[0].id).map(String::as_str), Some("hello"));
+        b.form_control(fields[1].id);
+        assert!(b.inflight.is_none());
+        assert!(b.notice.contains("same-origin"));
+    }
     #[test] fn searches_encode_queries_and_preserve_addresses() {
         let url = search_address("Marder & Wald").unwrap();
         assert_eq!(url.host_str(), Some("duckduckgo.com"));

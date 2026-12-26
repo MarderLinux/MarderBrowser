@@ -345,10 +345,25 @@ impl Flow<'_> {
         href: Option<&'a str>, decoration: Option<Style>, flex_item: bool, placed: bool) {
         match node {
             Node::Text(text) => self.text(text, parent, href, decoration),
-            Node::Element { tag, id, class, style, href: link, image, children, .. } => {
+            Node::Element { tag, id, class, style, href: link, image, control, children } => {
                 let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
                 let mut s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
                 if s.display == Display::None { return; }
+                if matches!(tag.as_str(), "input" | "button") {
+                    if let Some(c) = control {
+                        if matches!(c.kind.as_str(), "text" | "search" | "submit") {
+                            let label = if tag == "button" {
+                                children.iter().filter_map(|n| if let Node::Text(t) = n { Some(t.as_str()) } else { None }).collect::<String>()
+                            } else if c.kind == "submit" { if c.value.is_empty() { "Submit".into() } else { c.value.clone() } }
+                            else if c.value.is_empty() { "Edit field".into() } else { c.value.clone() };
+                            let target = format!("marder:field/{}", c.id);
+                            s.background = Some(0x59405a); s.border = 1.0; s.border_color = 0xb77c48;
+                            s.padding = marder_css::Edges { left: 6.0, right: 6.0, top: 3.0, bottom: 3.0 };
+                            self.text(&format!(" {label} "), s, Some(&target), Some(s));
+                        }
+                    }
+                    return;
+                }
                 if s.position == Position::Absolute && !placed {
                     self.absolute(node, ancestors, parent, href, s);
                     return;
@@ -370,7 +385,9 @@ impl Flow<'_> {
                     self.containing = (self.x, self.y, (self.right - self.x).max(1.0));
                 }
                 if flex_item && s.display == Display::Inline { s.display = Display::Block; }
-                let href = if tag == "a" { link.as_deref() } else { href };
+                let href = if tag == "a" {
+                    link.as_deref().filter(|v| !v.starts_with("marder:field/"))
+                } else { href };
                 ancestors.push(element);
                 if matches!(s.display, Display::Block | Display::Flex | Display::Grid | Display::Table) {
                     self.newline();

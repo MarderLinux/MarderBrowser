@@ -26,6 +26,7 @@ pub struct ImageInfo {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormData {
+    pub id: usize,
     pub action: String, pub method: String, pub name: String, pub value: String, pub kind: String,
 }
 
@@ -50,6 +51,7 @@ impl Form {
         }
         let mut pairs = Vec::new();
         for (i, field) in self.fields.iter().enumerate() {
+            if field.name.is_empty() { continue; }
             if field.kind == "submit" && submit != Some(i) { continue; }
             let value = if matches!(field.kind.as_str(), "text" | "search") {
                 edits.iter().find(|(index, _)| *index == i).map(|(_, v)| v.as_str()).unwrap_or(&field.value)
@@ -63,6 +65,24 @@ impl Form {
 }
 
 impl Document {
+    pub fn set_field_value(&mut self, id: usize, value: &str) -> bool {
+        fn update(nodes: &mut [Node], id: usize, value: &str) -> bool {
+            for node in nodes {
+                if let Node::Element { control, children, .. } = node {
+                    if let Some(c) = control {
+                        if c.id == id && matches!(c.kind.as_str(), "text" | "search") {
+                            c.value = value.chars().take(2048).collect();
+                            return true;
+                        }
+                    }
+                    if update(children, id, value) { return true; }
+                }
+            }
+            false
+        }
+        update(&mut self.children, id, value)
+    }
+
     pub fn forms(&self) -> Vec<Form> {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
             for node in nodes {
@@ -71,7 +91,7 @@ impl Document {
                     if tag == "form" { continue; }
                     if matches!(tag.as_str(), "input" | "button") {
                         if let Some(c) = control {
-                            if !c.name.is_empty() && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
+                            if (!c.name.is_empty() || c.kind == "submit") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
                                 out.push(c.clone());
                             }
                         }
@@ -260,6 +280,7 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         } else { None };
         let control = if matches!(tag.as_str(), "form" | "input" | "button") {
             Some(FormData {
+                id: count,
                 action: attribute(attrs, "action").unwrap_or_default(),
                 method: attribute(attrs, "method").unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
                 name: attribute(attrs, "name").unwrap_or_default(),
