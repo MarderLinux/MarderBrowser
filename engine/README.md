@@ -70,4 +70,8 @@ The address field accepts search terms. Submitting a search opens DuckDuckGo's H
 
 ## Form controls
 
-Select a text or search field to edit it in the address bar. Press Enter to save the field, then select the submit button. GET forms submit only to the same HTTPS origin. Hidden fields are included. Password fields, POST, cookies and other control types are unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
+Select a text or search field to edit it in the address bar. Press Enter to save the field, then select the submit button. GET forms submit only to the same HTTPS origin. Hidden fields are included. Password fields, POST and other control types are unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
+
+## Session cookies
+
+HTTPS responses can set host-only cookies in memory. Cookies are scoped to the exact origin and path and are discarded when the process exits. Domain cookies are rejected. Max-Age is limited to 30 days. Expires, SameSite and persistent storage are not implemented. Cookie values are never written to disk or logs.

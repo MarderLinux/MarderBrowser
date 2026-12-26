@@ -8,6 +8,7 @@ use url::Url;
 
 mod browser;
 mod chrome;
+mod cookies;
 use browser::Browser;
 const CHROME: i32 = 112;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,12 +61,20 @@ fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Insta
 }
 
 fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
+    static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
+    let jar = COOKIES.get_or_init(Default::default);
     let mut url = https(input)?;
     for _ in 0..6 {
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
         let timeout = remaining(deadline)?.min(if origin.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
-        let response = agent.get(url.as_str()).call().map_err(|_| "HTTPS request failed".to_string())?;
+        let cookie = jar.lock().ok().and_then(|mut j| j.header(&url));
+        let mut request = agent.get(url.as_str());
+        if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
+        let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
+        if let Ok(mut jar) = jar.lock() {
+            for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
+        }
         remaining(deadline)?;
         if (300..400).contains(&response.status()) {
             let location = response.header("Location").ok_or("Missing redirect address")?;
