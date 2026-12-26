@@ -162,7 +162,7 @@ fn others(attrs: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     each_attribute(attrs, |name, value| {
         let name = name.to_ascii_lowercase();
-        if !matches!(name.as_str(), "id" | "class" | "style" | "href" | "src" | "srcset" | "data-src" | "data-srcset") && !name.starts_with("on")
+        if !matches!(name.as_str(), "id" | "class" | "style" | "srcset" | "data-src" | "data-srcset") && !name.starts_with("on") && !(matches!(name.as_str(), "href" | "src") && value.len() > 300)
             && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value).chars().take(256).collect())); }
         out.len() >= 32
     });

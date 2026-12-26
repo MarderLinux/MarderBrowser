@@ -651,6 +651,7 @@ mod tests {
         shows("say(location.pathname + location.search); say(new URL('../b?c=1#d', location).href); say(new URLSearchParams('a=1&b=x+y').get('b')); history.pushState({}, '', '/new'); say(location.href)", "/dir/page.html?x=1|https://example.org/b?c=1#d|x y|https://example.org/new");
         shows("fetch('/data.json').then(r => r.json()).then(d => say(d.name)); fetch('/none').catch(e => say(e.name)); const x = new XMLHttpRequest(); x.onload = () => say(x.status); x.open('GET', '/data.json'); x.send()", "Marder|TypeError|200");
         shows("say(document.querySelector('li').offsetParent.tagName); say(document.body.offsetParent)", "BODY|null");
+        shows("const a = document.createElement('a'); a.href = '#x'; out.after(a); say(document.querySelectorAll('a[href^=\"#\"]').length); say(document.querySelector('a[href]:not([href^=http])') === a); a.remove()", "1|true");
         shows("say('abcd'.substr(1, 2)); say(escape('a b')); say(({}).__proto__ === Object.prototype)", "bc|a%20b|true");
         shows("say(btoa('Marder')); say(atob('TWFyZGVy')); localStorage.setItem('k', 1); say(localStorage.k); say(localStorage.getItem('none')); say(matchMedia('(min-width: 600px)').matches)", "TWFyZGVy|Marder|1|null|true");
         assert_eq!(page("<script>location.href = '/other'</script>").go.unwrap().as_str(), "https://example.org/other");

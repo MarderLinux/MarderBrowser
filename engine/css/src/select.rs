@@ -69,15 +69,14 @@ fn attribute(text: &str) -> Option<Test> {
     let (key, rest) = name(text)?;
     let key = key.to_ascii_lowercase();
     let rest = rest.trim_start();
-    if rest.is_empty() { return Some(if key == "href" { Test::Link } else { Test::Attribute(key, Compare::There, String::new()) }); }
+    if rest.is_empty() { return Some(Test::Attribute(key, Compare::There, String::new())); }
     let (compare, value) = match rest.split_once('=')? {
         ("", v) => (Compare::Same, v), ("~", v) => (Compare::Word, v), ("|", v) => (Compare::Language, v),
         ("^", v) => (Compare::Begin, v), ("$", v) => (Compare::End, v), ("*", v) => (Compare::Part, v), _ => return None,
     };
     let value = value.trim();
     let value = match value.chars().next()? { q @ ('"' | '\'') => value[1..].split(q).next()?, _ => value.split_whitespace().next()? };
-    // Addresses are not kept here
-    Some(if matches!(key.as_str(), "href" | "src" | "style") { Test::Never } else { Test::Attribute(key, compare, value.to_owned()) })
+    Some(Test::Attribute(key, compare, value.to_owned()))
 }
 
 fn compare(kind: Compare, have: &str, want: &str) -> bool {
