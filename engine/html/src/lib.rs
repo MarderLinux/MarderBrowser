@@ -7,7 +7,7 @@ const MAX_DEPTH: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Element { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
-        style: Option<String>, image: Option<ImageInfo>, children: Vec<Node> },
+        style: Option<String>, image: Option<ImageInfo>, control: Option<FormData>, children: Vec<Node> },
     Text(String),
 }
 
@@ -24,18 +24,65 @@ pub enum StyleSource { Inline(String), Link(String) }
 pub struct ImageInfo {
     pub src: String, pub alt: String, pub width: Option<u32>, pub height: Option<u32>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormData {
+    pub action: String, pub method: String, pub name: String, pub value: String, pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub action: String, pub method: String, pub fields: Vec<FormData>,
+}
+
+impl Document {
+    pub fn forms(&self) -> Vec<Form> {
+        fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
+            for node in nodes {
+                if out.len() >= 128 { break; }
+                if let Node::Element { tag, control, children, .. } = node {
+                    if tag == "form" { continue; }
+                    if matches!(tag.as_str(), "input" | "button") {
+                        if let Some(c) = control {
+                            if !c.name.is_empty() && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
+                                out.push(c.clone());
+                            }
+                        }
+                    }
+                    fields(children, out);
+                }
+            }
+        }
+        fn visit(nodes: &[Node], out: &mut Vec<Form>) {
+            for node in nodes {
+                if out.len() >= 64 { break; }
+                if let Node::Element { tag, control, children, .. } = node {
+                    if tag == "form" {
+                        if let Some(c) = control {
+                            let mut values = Vec::new();
+                            fields(children, &mut values);
+                            out.push(Form { action: c.action.clone(), method: c.method.clone(), fields: values });
+                        }
+                    } else { visit(children, out); }
+                }
+            }
+        }
+        let mut result = Vec::new();
+        visit(&self.children, &mut result);
+        result
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { TooLarge, TooDeep, TooManyNodes }
 
 struct Frame { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
-    style: Option<String>, children: Vec<Node> }
+    style: Option<String>, control: Option<FormData>, children: Vec<Node> }
 
 fn close(stack: &mut Vec<Frame>) {
     if stack.len() <= 1 { return; }
     let f = stack.pop().unwrap();
     stack.last_mut().unwrap().children.push(Node::Element {
-        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, image: None, children: f.children,
+        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, image: None, control: f.control, children: f.children,
     });
 }
 
@@ -95,7 +142,7 @@ fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
 
 pub fn parse(input: &str) -> Result<Document, Error> {
     if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
-    let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, children: vec![] }];
+    let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, control: None, children: vec![] }];
     let mut styles = Vec::new();
     let mut style_bytes = 0;
     let mut rest = input;
@@ -183,12 +230,23 @@ pub fn parse(input: &str) -> Result<Document, Error> {
                 height: attribute(attrs, "height").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0),
             })
         } else { None };
+        let control = if matches!(tag.as_str(), "form" | "input" | "button") {
+            Some(FormData {
+                action: attribute(attrs, "action").unwrap_or_default(),
+                method: attribute(attrs, "method").unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
+                name: attribute(attrs, "name").unwrap_or_default(),
+                value: attribute(attrs, "value").unwrap_or_default(),
+                kind: if attribute(attrs, "disabled").is_some() { "disabled".into() } else {
+                    attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase()
+                },
+            })
+        } else { None };
         let void = matches!(tag.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr");
         if void || raw.ends_with('/') {
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, children: vec![] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, children: vec![] });
         } else {
             if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
-            stack.push(Frame { tag, href, id, class, style, children: vec![] });
+            stack.push(Frame { tag, href, id, class, style, control, children: vec![] });
         }
     }
     while stack.len() > 1 { close(&mut stack); }
@@ -198,6 +256,14 @@ pub fn parse(input: &str) -> Result<Document, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn reads_form_controls_without_passwords_or_disabled_fields() {
+        let d = parse("<form action='/search' method='GET'><input name='q' value='hello'><input type='hidden' name='lang' value='de'><input type='password' name='secret'><input disabled name='off'><button name='go' value='1'>Go</button></form>").unwrap();
+        let forms = d.forms();
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0].action, "/search");
+        assert_eq!(forms[0].method, "get");
+        assert_eq!(forms[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["q", "lang", "go"]);
+    }
     #[test] fn parses_links_and_entities() {
         let d = parse("<P>A &amp; B <a HREF='https://x/?a=1&amp;b=2'>go</a></P>").unwrap();
         let Node::Element { tag, children, .. } = &d.children[0] else { panic!() };

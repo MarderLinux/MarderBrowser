@@ -345,7 +345,7 @@ impl Flow<'_> {
         href: Option<&'a str>, decoration: Option<Style>, flex_item: bool, placed: bool) {
         match node {
             Node::Text(text) => self.text(text, parent, href, decoration),
-            Node::Element { tag, id, class, style, href: link, image, children } => {
+            Node::Element { tag, id, class, style, href: link, image, children, .. } => {
                 let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
                 let mut s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
                 if s.display == Display::None { return; }
