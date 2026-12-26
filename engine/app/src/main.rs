@@ -15,7 +15,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Stylesheets and images may take this long, then the page is shown without the rest
 const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a page waits for its pictures before it is shown without the late ones
-const PICTURE_WAIT: Duration = Duration::from_millis(1500);
+const PICTURE_WAIT: Duration = Duration::from_millis(700);
 type Pictures = HashMap<String, std::sync::Arc<Picture>>;
 const MAX_SHEETS: usize = 64;
 const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
@@ -164,17 +164,19 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
         std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url, deadline)); });
-        match hear.recv_timeout(patience.min(remaining(deadline)?)) {
+        // The page as it came, while its scripts are at work
+        let start = Instant::now();
+        let first = finish(html.clone(), address.clone(), None, wait, None)?;
+        match hear.recv_timeout(patience.saturating_sub(start.elapsed()).min(remaining(deadline)?)) {
             Ok(Some((done, scripts))) => {
                 // Some pages only send the visitor on
                 if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
-                if done.html.is_empty() { return finish(html, address, None, wait, None); }
-                return finish(done.html, done.address.into(), Some(scripts), wait, None);
+                if done.html.is_empty() { return Ok(first); }
+                return finish(done.html, done.address.into(), Some(scripts), wait, Some(&first.0.images));
             }
-            Ok(None) => return finish(html, address, None, wait, None),
+            Ok(None) => return Ok(first),
             Err(_) => {
-                let (page, _) = finish(html.clone(), address.clone(), None, wait, None)?;
-                return Ok((page, Some(Later(Box::new(move |had| match hear.recv_timeout(LOAD_TIMEOUT).ok().flatten() {
+                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(LOAD_TIMEOUT).ok().flatten() {
                     Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_page(done.go?.as_str(), wait, patience).ok(),
                     Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
                     _ => late_pictures(&html, address, had),
