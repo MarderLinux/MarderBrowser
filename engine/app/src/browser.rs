@@ -45,7 +45,8 @@ fn carry(old: &Page, new: &mut Page, values: &mut Values, passwords: &mut Values
     let (was, now) = (old.doc.forms(), new.doc.forms());
     let place = |id: usize| -> Option<usize> {
         let (n, i) = was.iter().enumerate().find_map(|(n, f)| Some((n, f.fields.iter().position(|c| c.id == id)?)))?;
-        let (one, two) = (&was[n], now.get(n)?);
+        let one = &was[n];
+        let two = if one.method.is_empty() { now.iter().find(|f| f.method.is_empty())? } else { now.get(n)? };
         if one.action != two.action || one.method != two.method { return None; }
         let field = &one.fields[i];
         let before = one.fields[..i].iter().filter(|c| c.name == field.name).count();
@@ -79,7 +80,7 @@ impl Tab {
 #[derive(Clone, Copy)]
 enum Mode { Push, Replace, Keep }
 /// Without a page nothing has changed
-struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page> }
+struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page>, go: Option<(String, Option<String>)> }
 /// The page with the number `of` once more, now with all of its pictures
 struct Late { of: u64, page: Page }
 struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant }
@@ -287,7 +288,7 @@ impl Browser {
             };
             let (page, mut later) = result.unwrap_or_else(|_| (Page::error(&address), None));
             let (mut of, mut had) = (page.id, page.images.clone());
-            let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
+            let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page), go: None });
             while let Some((page, next)) = later.take().and_then(|work| work.0(std::mem::take(&mut had))) {
                 let old = std::mem::replace(&mut of, page.id);
                 had = page.images.clone();
@@ -296,14 +297,14 @@ impl Browser {
             }
         });
     }
-    fn click(&mut self, node: usize) {
+    fn click(&mut self, node: usize, enter: bool) {
         if self.inflight.is_some() { return; }
         if self.save_form_edit() { self.notice.clear(); }
         let Some(slot) = WorkerSlot::acquire() else { self.notice = "Es laufen noch zu viele Anfragen, bitte kurz warten".into(); return; };
         let page = self.tab().entry().page.clone();
         // A page from the history has to be loaded again before it can do something
         let Some(session) = page.session.lock().ok().and_then(|mut s| s.take()) else { self.reload(); return; };
-        let fields = page.doc.forms().iter().flat_map(|f| &f.fields).filter_map(|f| Some((f.name.clone(), self.form_values.get(&f.id)?.clone()))).collect();
+        let fields = page.doc.forms().iter().flat_map(|f| &f.fields).filter_map(|f| Some((f.node?, self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id))?.clone()))).collect();
         let (tab, token) = (self.tab().id, self.next_token);
         self.next_token += 1;
         self.tab_mut().pending = Some(token);
@@ -312,8 +313,8 @@ impl Browser {
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            let (page, mode) = match crate::click_page(&page, session, node, fields) { Some((page, true)) => (Some(page), Mode::Push), Some((page, false)) => (Some(page), Mode::Keep), None => (None, Mode::Keep) };
-            let _ = sender.send(ResultMessage { tab, token, mode, page });
+            let (page, go) = match crate::click_page(&page, session, node, fields, enter) { crate::Clicked::Same => (None, None), crate::Clicked::Changed(page) => (Some(page), None), crate::Clicked::Go(to, body) => (None, Some((to, body))) };
+            let _ = sender.send(ResultMessage { tab, token, mode: Mode::Keep, page, go });
         });
     }
     pub fn reload(&mut self) {
@@ -374,6 +375,13 @@ impl Browser {
         let (active, typing) = (self.tab().id == message.tab, self.form_edit.is_some());
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == message.tab && t.pending == Some(message.token)) else { return false; };
         tab.pending = None;
+        if let Some((address, body)) = message.go {
+            let was = self.active;
+            self.active = self.tabs.iter().position(|t| t.id == message.tab).unwrap_or(was);
+            self.navigate_request(&address, false, body);
+            self.active = was;
+            return true;
+        }
         let Some(mut page) = message.page else { return true; };
         match message.mode {
             Mode::Push => tab.push(page),
@@ -394,7 +402,7 @@ impl Browser {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
             self.form_control(id); return;
         }
-        if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node); return; }
+        if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node, false); return; }
         if href.starts_with("marder:details/") {
             if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
                 if page.doc.toggle_details(href) { self.folds = self.folds.wrapping_add(1 << 32); }
@@ -475,6 +483,13 @@ impl Browser {
     }
     pub fn enter_form(&mut self) -> bool {
         let Some(id) = self.form_edit else { return false; };
+        let page = self.tab().entry().page.clone();
+        let node = page.doc.forms().iter().flat_map(|f| &f.fields).find(|c| c.id == id).and_then(|c| c.node);
+        if let Some(node) = node.filter(|_| page.session.lock().is_ok_and(|s| s.is_some())) {
+            drop(page);
+            self.click(node, true);
+            return true;
+        }
         let submit = self.tab().entry().page.doc.forms().iter()
             .find(|f| f.fields.iter().any(|c| c.id == id))
             .and_then(|f| f.fields.iter().find(|c| c.kind == "submit")).map(|c| c.id);

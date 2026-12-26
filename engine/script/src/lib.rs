@@ -23,6 +23,8 @@ pub struct Outcome {
     pub html: String, pub address: Url,
     /// The page wants to go there
     pub go: Option<Url>,
+    /// What a form sends there, None is for a normal visit
+    pub post: Option<String>,
     pub log: Vec<String>,
 }
 
@@ -31,7 +33,7 @@ struct Item { tag: String, text: String, attrs: Vec<(String, String)>, parent: O
 
 struct Tree {
     items: Vec<Item>, address: Url, agent: String, media: Media, loader: Loader,
-    waiting: VecDeque<usize>, current: Option<usize>, go: Option<Url>, log: Vec<String>, loads: usize, text: usize,
+    waiting: VecDeque<usize>, current: Option<usize>, go: Option<Url>, post: Option<String>, log: Vec<String>, loads: usize, text: usize,
     /// Elements with a function for clicks, and forms with one for sending
     clicks: HashSet<usize>, sends: HashSet<usize>,
 }
@@ -112,6 +114,7 @@ impl Tree {
                 if element {
                     out.push('<'); out.push_str(tag);
                     if clean && self.clickable(id) { out.push_str(&format!(" marder-click=\"marder:click/{id}\"")); }
+                    if clean && tag == "input" { out.push_str(&format!(" marder-node=\"{id}\"")); }
                     for (name, value) in &item.attrs {
                         if clean && name.starts_with("marder-") { continue; }
                         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '/' | '=' | '<')) { continue; }
@@ -350,7 +353,15 @@ fn go(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
         // Another place on the same page is no other page
         let (mut one, mut two) = (to.clone(), t.address.clone());
         one.set_fragment(None); two.set_fragment(None);
-        if one == two && to.fragment().is_some() { t.address = to; } else { t.go = Some(to); }
+        if one == two && to.fragment().is_some() { t.address = to; } else { t.go = Some(to); t.post = None; }
+    });
+    Ok(JsValue::undefined())
+}
+fn post(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
+    let (to, body) = (text(a, 0, c)?, text(a, 1, c)?);
+    tree(|t| match Url::parse(&to).ok().filter(|u| u.scheme() == "https" && u.origin() == t.address.origin()) {
+        Some(to) => { t.go = Some(to); t.post = Some(body); }
+        None => t.say("a form for another server is not sent".into()),
     });
     Ok(JsValue::undefined())
 }
@@ -387,7 +398,7 @@ type Call = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 const CALLS: &[(&str, Call)] = &[
     ("$log", log), ("$tag", tag), ("$data", content), ("$content", content), ("$setData", set_data), ("$clear", clear), ("$text", new_text), ("$create", create), ("$insert", insert), ("$remove", remove), ("$clone", clone),
     ("$parent", parent), ("$kids", kids), ("$beside", beside), ("$connected", connected), ("$order", order), ("$outer", outer), ("$inner", inner), ("$setInner", set_inner), ("$attr", attr), ("$setAttr", set_attr), ("$delAttr", del_attr),
-    ("$attrs", attrs), ("$find", find), ("$matches", matches), ("$id", by_id), ("$declarations", parts), ("$url", address_parts), ("$setUrl", change_address), ("$address", address), ("$setAddress", set_address), ("$go", go),
+    ("$attrs", attrs), ("$find", find), ("$matches", matches), ("$id", by_id), ("$declarations", parts), ("$url", address_parts), ("$setUrl", change_address), ("$address", address), ("$setAddress", set_address), ("$go", go), ("$post", post),
     ("$current", current), ("$script", script), ("$fetch", fetch), ("$media", media), ("$size", size), ("$agent", agent), ("$computed", computed), ("$listens", listens), ("$random", random),
 ];
 
@@ -455,11 +466,11 @@ impl Machine {
         }
     }
     fn press(&mut self, click: &Click) {
-        if click.node >= tree(|t| { t.loads = 0; t.go = None; t.items.len() }) { return; }
-        let fields: Vec<JsValue> = click.fields.iter().map(|(n, v)| array([string(n), string(v)], &mut self.context)).collect();
+        if click.node >= tree(|t| { t.loads = 0; t.go = None; t.post = None; t.items.len() }) { return; }
+        let fields: Vec<JsValue> = click.fields.iter().filter(|(n, _)| tree(|t| *n < t.items.len())).map(|(n, v)| array([id_of(Some(*n)), string(v)], &mut self.context)).collect();
         let fields = array(fields, &mut self.context);
         let call = self.click.clone();
-        if let Err(e) = call.call(&JsValue::undefined(), &[id_of(Some(click.node)), fields], &mut self.context) { self.note("a click", e); }
+        if let Err(e) = call.call(&JsValue::undefined(), &[id_of(Some(click.node)), fields, click.enter.into()], &mut self.context) { self.note("a click", e); }
         self.jobs();
         self.added();
         self.settle();
@@ -470,13 +481,13 @@ impl Machine {
         let marks = self.marks.clone();
         if let Err(e) = marks.call(&JsValue::undefined(), &[], &mut self.context) { self.note("the marks", e); }
         let (body, before) = (self.body, self.before);
-        let (mut html, address, go, log) = tree(|t| {
+        let (mut html, address, go, post, log) = tree(|t| {
             // A script that only removed the page has not done its work
             let html = if before > 200 && words(t, body) < before / 4 { t.say("the scripts removed the content, the page stays as it came".into()); String::new() } else { let mut out = String::new(); t.write(0, &mut out, true); out };
-            (html, t.address.clone(), t.go.take(), std::mem::take(&mut t.log))
+            (html, t.address.clone(), t.go.take(), t.post.take(), std::mem::take(&mut t.log))
         });
         if html == self.last { html.clear(); } else { self.last.clone_from(&html); }
-        Outcome { html, address, go, log }
+        Outcome { html, address, go, post, log }
     }
     fn state(&mut self, name: &str) {
         let ready = self.ready.clone();
@@ -558,14 +569,15 @@ fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, en
     Some((machine, outcome))
 }
 
-struct Click { node: usize, fields: Vec<(String, String)> }
+struct Click { node: usize, fields: Vec<(usize, String)>, enter: bool }
 /// The scripts of a page that is shown. They end when this is dropped.
 pub struct Session { ask: mpsc::Sender<Click>, answers: mpsc::Receiver<Outcome> }
 impl Session {
-    /// Clicks the element behind an address like `marder:click/7`. `fields` are the names and values
-    /// of the fields that were edited. None is for scripts that never end, the session is of no use then.
-    pub fn click(&self, node: usize, fields: Vec<(String, String)>) -> Option<Outcome> {
-        self.ask.send(Click { node, fields }).ok()?;
+    /// Clicks the element behind an address like `marder:click/7`, or presses Enter in it. `fields` are the
+    /// numbers and values of the fields that were edited. None is for scripts that never end, the session
+    /// is of no use then.
+    pub fn click(&self, node: usize, fields: Vec<(usize, String)>, enter: bool) -> Option<Outcome> {
+        self.ask.send(Click { node, fields, enter }).ok()?;
         self.answers.recv_timeout(CLICK_TIME + Duration::from_secs(2)).ok()
     }
 }
@@ -645,21 +657,45 @@ mod tests {
     #[test] fn clicks() {
         let (o, s) = open("<button type=button id=b>More</button><div id=m class=closed>Menu</div><p>Text</p><button onclick='this.textContent = 1 + 1'>Two</button><a id=l href=/there>Link</a><script>b.addEventListener('click', () => { m.classList.toggle('closed'); setTimeout(() => m.append('!'), 100); }); l.onclick = e => { if (m.className) e.preventDefault(); };</script>");
         assert_eq!(o.html.matches("marder-click").count(), 3, "{}", o.html);
-        let p = s.click(mark(&o.html, "Link"), vec![]).unwrap();
+        let p = s.click(mark(&o.html, "Link"), vec![], false).unwrap();
         assert!(p.html.is_empty() && p.go.is_none());
-        let p = s.click(mark(&o.html, "More"), vec![]).unwrap();
+        let p = s.click(mark(&o.html, "More"), vec![], false).unwrap();
         assert!(p.html.contains("class=\"\">Menu!</div>"), "{} {:#?}", p.html, p.log);
-        assert_eq!(s.click(mark(&o.html, "Link"), vec![]).unwrap().go.unwrap().path(), "/there");
-        assert!(s.click(mark(&o.html, "Two"), vec![]).unwrap().html.contains(">2</button>"));
+        assert_eq!(s.click(mark(&o.html, "Link"), vec![], false).unwrap().go.unwrap().path(), "/there");
+        assert!(s.click(mark(&o.html, "Two"), vec![], false).unwrap().html.contains(">2</button>"));
+    }
+    /// The number of the first field after a text
+    fn field(html: &str, after: &str) -> usize {
+        let rest = &html[html.find(after).expect(after)..];
+        let rest = &rest[rest.find("marder-node=\"").expect("a field") + 13..];
+        rest[..rest.find('"').unwrap()].parse().unwrap()
+    }
+    #[test] fn typed_text_reaches_scripts() {
+        // Some libraries put a property of their own over the value and only believe the real one
+        let (o, s) = open("<p id=one></p><input id=a><p id=out></p><script>let own = a.value; Object.defineProperty(a, 'value', { configurable: true, get() { return own; }, set(v) { own = v; } });\
+            const real = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'); a.addEventListener('input', () => { out.append(real.get.call(a) === own ? 'same ' : 'new ' + real.get.call(a) + ' '); });\
+            a.addEventListener('keydown', e => out.append(e.key + e.keyCode));</script>");
+        let p = s.click(field(&o.html, "id=\"one\""), vec![(field(&o.html, "id=\"one\""), "marten".into())], true).unwrap();
+        assert!(p.html.contains(">new marten Enter13</p>"), "{} {:#?}", p.html, p.log);
+    }
+    #[test] fn forms_with_scripts_can_post() {
+        let html = |to: &str| format!("<form id=f method=post action={to}><input name=u><input type=password name=p><button name=go value=1>Send</button></form><script>f.addEventListener('submit', () => {{ f.elements.u.value += '!'; }});</script>");
+        let (o, s) = open(&html("/login"));
+        let first = field(&o.html, "action=");
+        let p = s.click(first, vec![(first, "me".into()), (first + 1, "a b".into())], true).unwrap();
+        assert_eq!((p.go.unwrap().as_str(), p.post.as_deref()), ("https://example.org/login", Some("u=me%21&p=a+b&go=1")));
+        let (o, s) = open(&html("https://other.example/login"));
+        let p = s.click(mark(&o.html, "Send"), vec![], false).unwrap();
+        assert!(p.go.is_none() && p.post.is_none() && p.log.iter().any(|l| l.contains("another server")));
     }
     #[test] fn forms() {
         let (o, s) = open("<form action=/plain><input name=q><button>Plain</button></form><form id=f action=/find><input name=q><input type=checkbox name=c id=c><label for=c>Label</label><button name=go value=1>Send</button></form><p id=out></p><script>f.addEventListener('submit', e => { if (!c.checked) { e.preventDefault(); out.textContent = f.elements.q.value; } }); c.onchange = () => { out.textContent = 'changed'; }</script>");
         assert!(!o.html[..o.html.find("Plain").unwrap()].contains("marder-click"));
-        let p = s.click(mark(&o.html, "Send"), vec![("q".into(), "marten".into())]).unwrap();
+        let p = s.click(mark(&o.html, "Send"), vec![(field(&o.html, "action=\"/find\""), "marten".into())], false).unwrap();
         assert!(p.go.is_none() && p.html.contains(">marten</p>"), "{} {:#?}", p.html, p.log);
-        let p = s.click(mark(&o.html, "Label"), vec![]).unwrap();
+        let p = s.click(mark(&o.html, "Label"), vec![], false).unwrap();
         assert!(p.html.contains(">changed</p>") && p.html.contains("checked"), "{} {:#?}", p.html, p.log);
-        assert_eq!(s.click(mark(&o.html, "Send"), vec![]).unwrap().go.unwrap().as_str(), "https://example.org/find?q=marten&c=on&go=1");
+        assert_eq!(s.click(mark(&o.html, "Send"), vec![], false).unwrap().go.unwrap().as_str(), "https://example.org/find?q=marten&c=on&go=1");
     }
     #[test] fn events_and_time() {
         shows("document.addEventListener('DOMContentLoaded', () => say('dom')); window.addEventListener('load', () => say('load')); setTimeout(() => say('later'), 50); setTimeout(say, 10, 'soon'); Promise.resolve().then(() => say('job')); say('now')", "now|job|dom|load|soon|later");

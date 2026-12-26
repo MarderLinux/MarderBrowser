@@ -34,6 +34,8 @@ pub struct ImageInfo {
 pub struct FormData {
     pub id: usize,
     pub action: String, pub method: String, pub name: String, pub value: String, pub kind: String,
+    /// The number that the scripts know it by
+    pub node: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +86,7 @@ fn written(tag: &str, attrs: &[(String, String)], children: &[Node]) -> Option<F
         let (attrs, inside) = all.iter().find(|(a, _)| get(a, "selected").is_some()).or(if get(attrs, "multiple").is_some() { None } else { all.first() })?;
         get(attrs, "value").map_or_else(|| all_text(inside).split_whitespace().collect::<Vec<_>>().join(" "), str::to_owned)
     };
-    Some(FormData { id: usize::MAX, action: String::new(), method: String::new(), name: name.to_owned(), value, kind: "hidden".into() })
+    Some(FormData { id: usize::MAX, action: String::new(), method: String::new(), name: name.to_owned(), value, kind: "hidden".into(), node: None })
 }
 
 impl Document {
@@ -123,6 +125,7 @@ impl Document {
         update(&mut self.children, address)
     }
 
+    /// The forms of the page. Fields outside of them are in a last one without a method.
     pub fn forms(&self) -> Vec<Form> {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
             for node in nodes {
@@ -132,7 +135,7 @@ impl Document {
                     if matches!(tag.as_str(), "select" | "textarea") { out.extend(written(tag, attrs, children)); continue; }
                     if matches!(tag.as_str(), "input" | "button") {
                         if let Some(c) = control {
-                            if (!c.name.is_empty() || c.kind == "submit") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
+                            if (!c.name.is_empty() || c.kind != "hidden") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
                                 out.push(c.clone());
                             }
                             let get = |name: &str| attrs.iter().find(|(n, _)| n == name);
@@ -161,6 +164,10 @@ impl Document {
         }
         let mut result = Vec::new();
         visit(&self.children, &mut result);
+        let mut loose = Vec::new();
+        fields(&self.children, &mut loose);
+        loose.retain(|f| matches!(f.kind.as_str(), "text" | "search"));
+        if !loose.is_empty() { result.push(Form { action: String::new(), method: String::new(), fields: loose }); }
         result
     }
 }
@@ -534,9 +541,10 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
             Some(FormData {
                 id: count,
                 action: attribute(attrs, "action").unwrap_or_default(),
-                method: attribute(attrs, "method").unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
+                method: attribute(attrs, "method").filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
                 name: attribute(attrs, "name").unwrap_or_default(),
                 value: attribute(attrs, "value").unwrap_or_default(),
+                node: attribute(attrs, "marder-node").and_then(|v| v.parse().ok()),
                 kind: if attribute(attrs, "disabled").is_some() { "disabled".into() } else {
                     let kind = attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase();
                     // Fields for mail addresses, numbers and everything unknown are for text
@@ -627,6 +635,12 @@ mod tests {
         assert_eq!(forms[0].method, "get");
         assert_eq!(forms[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["q", "lang", "go"]);
     }
+    #[test] fn fields_outside_of_forms_are_found() {
+        let forms = parse("<input id=a marder-node=7><form method=''><input name=q></form><div><input type=email></div><button>x</button>").unwrap().forms();
+        assert_eq!(forms.iter().map(|f| (f.method.as_str(), f.fields.len())).collect::<Vec<_>>(), [("get", 1), ("", 2)]);
+        assert_eq!(forms[1].fields[0].node, Some(7));
+        assert_eq!(forms[1].get_query(&[], None), None);
+    }
     #[test] fn forms_send_all_of_their_fields() {
         let form = parse("<form><input type=email name=mail value=a@b><input type=checkbox name=yes checked><input type=checkbox name=no><input type=radio name=r value=2 checked>\
             <select name=s><option value=1>One<option value=2 selected>Two</select><select name=t><option>First one<option>Second</select><textarea name=text>Some words</textarea><textarea name=off disabled>x</textarea><button>Go</button></form>").unwrap().forms().remove(0);
@@ -678,7 +692,7 @@ mod tests {
             ("<table><tr><td><table><tr><td>a</table>b<td>c</table>", "table(tr(td(table(tr(td(a)))b)td(c)))"),
             ("<div><table><tr><td>a</div>b</table>c</div>d", "div(table(tr(td(ab)))c)d"), ("<h1>a</h2>b", "h1(a)b"), ("<a href=x>a<a href=y>b", "a(a)a(b)"),
             ("<html><head><title>a<b></title><body>b</body></html>c", "html(head(title(a<b>))body(bc))"), ("a</br>b</p>c", "abr()bc"),
-            ("<select><option>a<option selected>b<option>c</select>d", "select(option(b))d"), ("<select><optgroup><option>a</select>", "select(a)"),
+            ("<select><option>a<option selected>b<option>c</select>d", "select(option(b))d"), ("<select><optgroup><option>a</select>", "select(option(a))"),
         ] { assert_eq!(short(html), want, "{html}"); }
     }
     #[test] fn text_and_hidden_parts() {

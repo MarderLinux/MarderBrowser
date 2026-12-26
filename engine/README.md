@@ -33,7 +33,7 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 - Block, inline, flex, grid, table and floating layout, media queries, variables, gradients and round corners
 - JPEG, PNG, WebP, GIF and SVG
 - Scripts, with clicks, promises, `fetch` and custom elements
-- Forms with GET and POST to the same server, text and password fields
+- Forms with GET and POST to the same server, text and password fields, also for scripts
 - Tabs, history, bookmarks, cookies for the session
 
 ## What is missing
@@ -46,7 +46,7 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 
 ## Safety
 
-Only HTTPS is loaded, and certificates are always checked. Only HTML can run scripts, everything else is shown as text or offered as a file. Other servers get no cookies, and scripts only read their data if they agree. Scripts stop after 12 seconds. Passwords are only sent with POST and are forgotten when you leave the page.
+Only HTTPS is loaded, and certificates are always checked. Only HTML can run scripts, everything else is shown as text or offered as a file. Other servers get no cookies, and scripts only read their data if they agree. Scripts stop after 12 seconds. Passwords only go to the scripts of their page and to its server with POST, and they are forgotten when you leave the page.
 
 ## Tools
 

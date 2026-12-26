@@ -317,7 +317,7 @@ fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) ->
 /// Styles and pictures for a page, and what is still to come.
 fn finish(html: String, address: String, scripts: Option<marder_script::Session>, wait: Duration, old: Option<&Pictures>) -> Result<Done, String> {
     let (mut page, late) = Page::new_until(&html, address.clone(), false, Instant::now() + LOAD_TIMEOUT, wait, old)?;
-    page.session = std::sync::Mutex::new(scripts.filter(|_| html.contains(" marder-click=")));
+    page.session = std::sync::Mutex::new(scripts.filter(|_| html.contains(" marder-click=") || html.contains(" marder-node=")));
     Ok((page, late.then(|| Later(Box::new(move |had| late_pictures(&html, address, had))))))
 }
 
@@ -327,15 +327,19 @@ fn late_pictures(html: &str, address: String, had: Pictures) -> Option<Done> {
     (page.images.len() > had.len()).then_some((page, None))
 }
 
-/// Gives a click to the scripts of a page. Returns the new page and whether it has another address.
-fn click_page(old: &Page, session: marder_script::Session, node: usize, fields: Vec<(String, String)>) -> Option<(Page, bool)> {
-    let done = session.click(node, fields)?;
+enum Clicked { Same, Changed(Page), Go(String, Option<String>) }
+
+/// Gives a click, or Enter in a field, to the scripts of a page.
+fn click_page(old: &Page, session: marder_script::Session, node: usize, fields: Vec<(usize, String)>, enter: bool) -> Clicked {
+    let Some(done) = session.click(node, fields, enter) else { return Clicked::Same; };
     show_log(&done);
-    if let Some(go) = done.go { return Some((load_url(go.as_str()).unwrap_or_else(|_| Page::error(go.as_str())), true)); }
-    if done.html.is_empty() { if let Ok(mut place) = old.session.lock() { *place = Some(session); } return None; }
-    let mut page = Page::new_until(&done.html, done.address.into(), false, Instant::now() + LOAD_TIMEOUT, PICTURE_WAIT, Some(&old.images)).ok()?.0;
+    if done.go.is_some() || done.html.is_empty() {
+        if let Ok(mut place) = old.session.lock() { *place = Some(session); }
+        return done.go.map_or(Clicked::Same, |go| Clicked::Go(go.into(), done.post));
+    }
+    let Ok((mut page, _)) = Page::new_until(&done.html, done.address.into(), false, Instant::now() + LOAD_TIMEOUT, PICTURE_WAIT, Some(&old.images)) else { return Clicked::Same; };
     page.session = std::sync::Mutex::new(Some(session));
-    Some((page, false))
+    Clicked::Changed(page)
 }
 /// `MARDER_LOG=1` shows what scripts write. With a directory instead, the page they made is also kept there.
 fn show_log(done: &marder_script::Outcome) {
@@ -367,8 +371,12 @@ fn run_scripts(html: &str, address: &Url) -> Option<(marder_script::Outcome, mar
             Some((200, kind.into(), text))
         }),
     };
-    let done = marder_script::run(html, address, user_agent(), Media { width: 1280.0, height: 800.0, dark: false }, loader, SCRIPT_TIME);
-    if let Some((done, _)) = &done { show_log(done); }
+    let mut done = marder_script::run(html, address, user_agent(), Media { width: 1280.0, height: 800.0, dark: false }, loader, SCRIPT_TIME);
+    if let Some((done, _)) = &mut done {
+        show_log(done);
+        // Nobody has clicked yet, so nothing is sent
+        if done.post.is_some() { done.go = None; }
+    }
     done
 }
 
