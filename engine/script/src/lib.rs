@@ -3,10 +3,12 @@
 use boa_engine::{native_function::NativeFunction, object::builtins::JsArray, object::JsObject, property::PropertyKey, Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, Source};
 use marder_css::{style_parts, Element, Media, Place, Query};
 use marder_html::{is_opaque, is_void, parse_whole, Node};
-use std::{cell::RefCell, collections::{HashMap, HashSet, VecDeque}, sync::{mpsc, Arc}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet, VecDeque}, sync::{mpsc, Arc}, time::{Duration, Instant}};
 use url::Url;
 
 const NONE: usize = usize::MAX;
+/// What a script may still finish when the time is over
+const SPARE_TIME: Duration = Duration::from_millis(300);
 const MAX_NODES: usize = 400_000;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 
@@ -34,10 +36,17 @@ struct Tree {
     /// Elements with a function for clicks, and forms with one for sending
     clicks: HashSet<usize>, sends: HashSet<usize>,
 }
-thread_local! { static TREE: RefCell<Option<Tree>> = const { RefCell::new(None) }; }
+thread_local! { static TREE: RefCell<Option<Tree>> = const { RefCell::new(None) }; static END: Cell<Option<Instant>> = const { Cell::new(None) }; }
 fn tree<T>(work: impl FnOnce(&mut Tree) -> T) -> T { TREE.with_borrow_mut(|t| work(t.as_mut().expect("scripts only run inside of a page"))) }
 
+/// Shows what scripts write at once.
+pub static LOUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Tree {
+    fn say(&mut self, line: String) {
+        if LOUD.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("{line}"); }
+        if self.log.len() < 200 { self.log.push(line); }
+    }
     fn add(&mut self, tag: &str, text: &str) -> usize {
         self.text += text.len();
         self.items.push(Item { tag: tag.into(), text: text.into(), ..Item::default() });
@@ -193,7 +202,7 @@ fn room() -> JsResult<()> { if tree(|t| t.items.len() < MAX_NODES && t.text < MA
 
 fn log(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
     let line = format!("{}: {}", text(a, 0, c)?, text(a, 1, c)?.chars().take(400).collect::<String>());
-    tree(|t| if t.log.len() < 200 { t.log.push(line); });
+    tree(|t| { t.say(line); });
     Ok(JsValue::undefined())
 }
 fn tag(_: &JsValue, a: Args<'_>, _: &mut Context) -> Answer { let id = node(a, 0)?; Ok(tree(|t| string(&t.items[id].tag))) }
@@ -374,9 +383,14 @@ impl Machine {
     fn new(end: Instant, body: usize, before: usize) -> JsResult<Self> {
         let mut context = Context::default();
         let limits = context.runtime_limits_mut();
-        limits.set_loop_iteration_limit(3_000_000);
+        limits.set_loop_iteration_limit(1_000_000);
         limits.set_recursion_limit(400);
-        for (name, call) in CALLS { context.register_global_callable(JsString::from(*name), 0, NativeFunction::from_fn_ptr(*call))?; }
+        for (name, call) in CALLS { context.register_global_callable(JsString::from(*name), 0, NativeFunction::from_copy_closure({ let (call, free) = (*call, *name == "$log"); move |this, args, context| {
+            // Work that never ends has to stop, whatever the script does
+            if !free && END.get().is_some_and(|end| Instant::now() > end + SPARE_TIME) { return Err(error("the time is over")); }
+            call(this, args, context)
+        } }))?; }
+        END.set(Some(end));
         // Only the library knows these names, pages use some of them for other things
         let own = CALLS.iter().map(|(n, _)| format!("{n} = globalThis.{n}")).collect::<Vec<_>>().join(", ");
         let library = include_str!("page.js").replacen("'use strict';", &format!("'use strict'; const {own};"), 1);
@@ -388,12 +402,18 @@ impl Machine {
         Ok(Self { context, tick, ready, click, marks, end, body, before, last: String::new() })
     }
     fn over(&self) -> bool { Instant::now() >= self.end }
-    fn note(&mut self, place: &str, e: JsError) { let line = format!("error in {place}: {e}").chars().take(500).collect(); tree(|t| if t.log.len() < 200 { t.log.push(line); }); }
+    fn note(&mut self, place: &str, e: JsError) { let line = format!("error in {place}: {e}").chars().take(500).collect(); tree(|t| { t.say(line); }); }
     fn jobs(&mut self) { if let Err(e) = self.context.run_jobs() { self.note("a promise", e); } }
     fn run(&mut self, id: usize, code: &str, place: &str) {
         tree(|t| t.current = Some(id));
         let name = place.rsplit('/').next().unwrap_or(place).split('?').next().unwrap_or(place).to_owned();
-        if let Err(e) = self.context.eval(Source::from_bytes(code.as_bytes()).with_path(std::path::Path::new(&name))) { self.note(place, e); }
+        // A mistake in the engine itself only costs this one script
+        let context = &mut self.context;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.eval(Source::from_bytes(code.as_bytes()).with_path(std::path::Path::new(&name))))) {
+            Ok(Err(e)) => self.note(place, e),
+            Ok(Ok(_)) => {}
+            Err(_) => self.note(place, error("the engine cannot run this script")),
+        }
         tree(|t| t.current = None);
         self.jobs();
     }
@@ -431,12 +451,13 @@ impl Machine {
     }
     /// The page as it is now. The HTML is empty when nothing has changed.
     fn outcome(&mut self) -> Outcome {
+        END.set(None);
         let marks = self.marks.clone();
         if let Err(e) = marks.call(&JsValue::undefined(), &[], &mut self.context) { self.note("the marks", e); }
         let (body, before) = (self.body, self.before);
         let (mut html, address, go, log) = tree(|t| {
             // A script that only removed the page has not done its work
-            let html = if before > 200 && words(t, body) < before / 4 { t.log.push("the scripts removed the content, the page stays as it came".into()); String::new() } else { let mut out = String::new(); t.write(0, &mut out, true); out };
+            let html = if before > 200 && words(t, body) < before / 4 { t.say("the scripts removed the content, the page stays as it came".into()); String::new() } else { let mut out = String::new(); t.write(0, &mut out, true); out };
             (html, t.address.clone(), t.go.take(), std::mem::take(&mut t.log))
         });
         if html == self.last { html.clear(); } else { self.last.clone_from(&html); }
@@ -554,6 +575,7 @@ pub fn run(html: &str, address: &Url, agent: &str, size: Media, loader: Loader, 
         let Some(mut machine) = machine else { return; };
         for click in asked {
             machine.end = Instant::now() + CLICK_TIME;
+            END.set(Some(machine.end));
             machine.press(&click);
             if tell.send(machine.outcome()).is_err() { return; }
         }
@@ -628,12 +650,19 @@ mod tests {
     #[test] fn addresses_and_data() {
         shows("say(location.pathname + location.search); say(new URL('../b?c=1#d', location).href); say(new URLSearchParams('a=1&b=x+y').get('b')); history.pushState({}, '', '/new'); say(location.href)", "/dir/page.html?x=1|https://example.org/b?c=1#d|x y|https://example.org/new");
         shows("fetch('/data.json').then(r => r.json()).then(d => say(d.name)); fetch('/none').catch(e => say(e.name)); const x = new XMLHttpRequest(); x.onload = () => say(x.status); x.open('GET', '/data.json'); x.send()", "Marder|TypeError|200");
+        shows("say(document.querySelector('li').offsetParent.tagName); say(document.body.offsetParent)", "BODY|null");
+        shows("say('abcd'.substr(1, 2)); say(escape('a b')); say(({}).__proto__ === Object.prototype)", "bc|a%20b|true");
         shows("say(btoa('Marder')); say(atob('TWFyZGVy')); localStorage.setItem('k', 1); say(localStorage.k); say(localStorage.getItem('none')); say(matchMedia('(min-width: 600px)').matches)", "TWFyZGVy|Marder|1|null|true");
         assert_eq!(page("<script>location.href = '/other'</script>").go.unwrap().as_str(), "https://example.org/other");
     }
     #[test] fn scripts_of_the_page_and_of_scripts() {
         let o = page("<head><script src=/a.js></script><script defer src=/late.js></script><script type=module>nothing(</script></head><p id=p></p><noscript>no</noscript><script>p.textContent = a; const s = document.createElement('script'); s.src = '/late.js'; s.onload = () => { document.title = 'T'; }; document.head.append(s);</script>");
         assert!(o.html.contains("<p id=\"p\">loaded</p>") && o.html.contains(" late late") && o.html.contains("<title>T</title>") && !o.html.contains("noscript"), "{} {:#?}", o.html, o.log);
+    }
+    #[test] fn work_without_an_end_stops() {
+        let start = Instant::now();
+        let o = page("<p>A</p><script>document.querySelector('p').textContent = 'B'; const go = () => { while (true) { try { document.querySelector('p').className; } catch { } } }; for (let i = 0; i < 50; i++) setTimeout(go, i);</script>");
+        assert!(o.html.contains("B</p>") && start.elapsed() < Duration::from_secs(12), "{:?} {:#?}", start.elapsed(), o.log);
     }
     #[test] fn mistakes_do_not_stop_the_page() {
         let o = page("<p>A</p><script>nothing.here()</script><script>while (true) {}</script><script>(function f() { f() })()</script><script>document.querySelector('p').textContent = 'B'</script>");

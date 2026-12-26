@@ -220,7 +220,7 @@ class HTMLElement extends Element {
   get style() { return this._style || (hide(this, { _style: styleOf(this) }), this._style); } set style(v) { this.setAttribute('style', v); }
   get dataset() { return this._data || (hide(this, { _data: dataOf(this) }), this._data); }
   get innerText() { return this.textContent; } set innerText(v) { this.textContent = v; } get outerText() { return this.textContent; }
-  get offsetParent() { return this.isConnected ? document.body : null; }
+  get offsetParent() { if (this === document.body || this === document.documentElement || !this.isConnected) return null; for (let n = this.parentElement; n; n = n.parentElement) if (n === document.body || $computed(n._, 'position') !== 'static') return n; return null; }
   focus() { focused = this; this.dispatchEvent(new Event('focus')); } blur() { focused = null; this.dispatchEvent(new Event('blur')); }
   click() { press(this); }
   attachInternals() { return { setFormValue() {}, setValidity() {}, states: new Set(), form: null }; }

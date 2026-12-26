@@ -8,4 +8,4 @@ license.workspace = true
 marder-html = { path = "../html" }
 marder-css = { path = "../css" }
 url = "2"
-boa_engine = { version = "0.22", default-features = false }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }

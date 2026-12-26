@@ -174,7 +174,14 @@ fn click_page(old: &Page, session: marder_script::Session, node: usize, fields: 
     page.session = std::sync::Mutex::new(Some(session));
     Some((page, false))
 }
-fn show_log(done: &marder_script::Outcome) { if env::var_os("MARDER_LOG").is_some() { for line in &done.log { eprintln!("{line}"); } } }
+/// `MARDER_LOG=1` shows what scripts write. With a directory instead, the page they made is also kept there.
+fn show_log(done: &marder_script::Outcome) {
+    let Some(place) = env::var_os("MARDER_LOG") else { return; };
+    if Path::new(&place).is_dir() && !done.html.is_empty() {
+        let name = format!("{}-{}.html", done.address.host_str().unwrap_or("page"), Local::now().format("%H%M%S%3f"));
+        let _ = fs::write(Path::new(&place).join(name), &done.html);
+    }
+}
 
 /// Whether pages may run scripts. `--no-scripts` turns them off.
 static SCRIPTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -185,6 +192,7 @@ const SCRIPT_TIME: Duration = Duration::from_secs(4);
 fn run_scripts(html: &str, address: &Url, deadline: Instant) -> Option<(marder_script::Outcome, marder_script::Session)> {
     if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
     let time = SCRIPT_TIME.min(remaining(deadline).ok()?);
+    marder_script::LOUD.store(env::var_os("MARDER_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
     let end = || Instant::now() + SCRIPT_TIME;
     let (one, two) = (address.clone(), address.clone());
     let loader = marder_script::Loader {
@@ -685,6 +693,21 @@ fn run() -> Result<(), String> {
         [flag, url, path, width] if flag == "--snapshot-url" => {
             let mut scene = Scene::new(width.parse::<usize>().unwrap_or(1000).clamp(200, 4000), 900);
             scene.draw(&mut Browser::new(bounded_load(url.clone())?), &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
+        // Clicks what has these words, one after the other, and paints the page after that
+        [flag, url, path, width, words @ ..] if flag == "--snapshot-url" => {
+            let (font, mut scene) = (font(), Scene::new(width.parse::<usize>().unwrap_or(1000).clamp(200, 4000), 900));
+            let mut browser = Browser::new(bounded_load(url.clone())?);
+            for word in words {
+                scene.draw(&mut browser, &font);
+                let at = scene.layout.runs.iter().find(|r| r.text.contains(word.as_str())).map(|r| (r.x + 2.0, r.y + r.size as f32 / 2.0)).ok_or(format!("{word} is not on the page"))?;
+                let link = scene.layout.link_at(at.0, at.1).ok_or(format!("{word} cannot be clicked"))?.to_owned();
+                eprintln!("{word}: {link}");
+                browser.link(&link);
+                while browser.tab().pending.is_some() { browser.poll(); std::thread::sleep(Duration::from_millis(10)); }
+            }
+            scene.draw(&mut browser, &font);
             return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
         [flag, path] if flag == "--snapshot-browser" => {
