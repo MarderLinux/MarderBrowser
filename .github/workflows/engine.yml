@@ -27,7 +27,7 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          cargo +1.101.0 test --color never --workspace --locked -- --test-threads=2 2>&1 | tee test.log | grep -v '^ *Compiling' && exit "${PIPESTATUS[0]}"
+          cargo +1.101.0 test --color never --workspace --locked --no-fail-fast -- --test-threads=2 2>&1 | tee test.log | grep -v '^ *Compiling' && exit "${PIPESTATUS[0]}"
           # Shows the reason next to the run
           grep -A 9 -E '^(error|failures:)|panicked at' test.log | head -c 9000 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' | sed 's/^/::error title=Tests::/'
           exit 1

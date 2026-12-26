@@ -331,9 +331,8 @@ fn picture(attrs: &str) -> Option<String> {
 fn only_chosen(children: Vec<Node>, chosen: Option<usize>) -> Vec<Node> {
     fn lines(nodes: Vec<Node>, out: &mut Vec<Vec<Node>>) {
         for node in nodes {
-            if let Node::Element { tag, children, .. } = node {
-                if tag == "option" { out.push(children); } else { lines(children, out); }
-            }
+            if matches!(&node, Node::Element { tag, .. } if tag == "option") { out.push(vec![node]); }
+            else if let Node::Element { children, .. } = node { lines(children, out); }
         }
     }
     let mut all = Vec::new();
