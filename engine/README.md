@@ -12,7 +12,9 @@ Install a Rust toolchain or use the portable toolchain described below. From thi
     cargo run -p marder-browser -- --snapshot home.ppm
     cargo test --workspace --locked
 
-The window requires a desktop and a display server. Linux uses X11. Scroll with the mouse wheel and press Escape to close. HTTPS uses the certificate verification provided by rustls. The explicit file option reads only the file selected at startup.
+The window requires a desktop and a display server. Linux uses X11. Scroll with the mouse wheel. Escape dismisses the address editor or closes the window. HTTPS uses the certificate verification provided by rustls. The explicit file option reads only the file selected at startup.
+
+Click the address field or press Ctrl+L to edit an address. Enter opens it. Ctrl+T opens a tab, Ctrl+W closes it, and Ctrl+Tab switches tabs. Alt+Left and Alt+Right navigate history. F5 or Ctrl+R reloads. Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V work in the address field. Clipboard access occurs only after a shortcut.
 
 On this Windows workspace, run `./run-windows.ps1` from the engine directory. Use `-Action test`, `-File example.html`, or `-Url https://example.org/` as needed. For a snapshot, use `-Action snapshot -File PATH.ppm`. The conversion script in `tools/` converts that snapshot to PNG.
 
@@ -24,7 +26,9 @@ The script supplies the Rust distribution's GCC runtime libraries to LLVM-MinGW.
 
 ## Current limits
 
-The reader supports a small subset of HTML. Headings, paragraphs, lists and links are displayed. Scripts, images within pages, forms, cookies, tabs and an editable address bar are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
+The reader supports a small subset of HTML. Headings, paragraphs, lists, links and JPEG/PNG images are displayed. Images are limited to the page's HTTPS origin, eight sources and 8 MiB of decoded pixels per page. Missing images show alternative text when supplied. Scripts, forms and cookies are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
+
+Tabs are limited to eight and each tab retains up to sixteen history entries. Navigation runs in a background worker, with one network navigation at a time. Failed HTTPS requests show a Marder error page. Use `--snapshot-browser PATH.ppm` to render the browser example with two tabs.
 
 ## CSS
 

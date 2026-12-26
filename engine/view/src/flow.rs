@@ -1,6 +1,7 @@
 use crate::Typeface;
 use marder_css::{Display, Element, Family, Style, Stylesheet};
-use marder_html::{Document, Node, StyleSource};
+use marder_html::{Document, ImageInfo, Node, StyleSource};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct Run {
@@ -15,10 +16,16 @@ pub struct BoxPaint {
 }
 
 #[derive(Default)]
-pub struct Layout { pub runs: Vec<Run>, pub boxes: Vec<BoxPaint>, pub height: f32 }
+pub struct Layout { pub runs: Vec<Run>, pub boxes: Vec<BoxPaint>, pub images: Vec<ImageRun>, pub height: f32 }
+
+#[derive(Clone, Debug)]
+pub struct ImageRun {
+    pub src: String, pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub href: Option<String>,
+}
 
 struct Flow<'a> {
     font: &'a Typeface, sheet: Stylesheet, left: f32, right: f32,
+    images: &'a HashMap<String, (u32, u32)>,
     x: f32, y: f32, line: f32, space: bool, result: Layout,
 }
 
@@ -82,15 +89,39 @@ impl Flow<'_> {
         if text.ends_with(char::is_whitespace) { self.space = true; }
     }
 
+    fn image(&mut self, image: Option<&ImageInfo>, s: Style, href: Option<&str>) {
+        let Some(info) = image else { return; };
+        let Some(&(iw, ih)) = self.images.get(&info.src).filter(|(w,h)| *w > 0 && *h > 0) else {
+            if !info.alt.is_empty() { self.text(&format!("[{}]", info.alt), s, href, None); }
+            return;
+        };
+        let mut w = info.width.unwrap_or(iw) as f32;
+        let mut h = info.height.unwrap_or(ih) as f32;
+        if info.width.is_some() && info.height.is_none() { h = w * ih as f32 / iw as f32; }
+        if info.height.is_some() && info.width.is_none() { w = h * iw as f32 / ih as f32; }
+        let scale = (self.right - self.left).max(1.0) / w;
+        let scale = scale.min(1000.0 / h).min(1.0);
+        w *= scale; h *= scale;
+        let gap = if self.space && self.x > self.left { self.measure(" ", s) } else { 0.0 };
+        if self.x > self.left && self.x + gap + w > self.right { self.newline(); }
+        else { self.x += gap; }
+        self.result.images.push(ImageRun { src: info.src.clone(), x: self.x, y: self.y,
+            width: w, height: h, href: href.map(str::to_owned) });
+        self.x += w;
+        self.line = self.line.max(h);
+        self.space = false;
+    }
+
     fn visit<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
         href: Option<&'a str>, decoration: Option<Style>) {
         match node {
             Node::Text(text) => self.text(text, parent, href, decoration),
-            Node::Element { tag, id, class, style, href: link, children } => {
+            Node::Element { tag, id, class, style, href: link, image, children } => {
                 let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
                 let s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
                 if s.display == Display::None { return; }
                 if tag == "br" { self.newline(); return; }
+                if tag == "img" { self.image(image.as_ref(), s, href); return; }
                 let href = if tag == "a" { link.as_deref() } else { href };
                 ancestors.push(element);
                 if s.display == Display::Block {
@@ -135,10 +166,14 @@ impl Flow<'_> {
 }
 
 pub fn layout(doc: &Document, width: f32, font: &Typeface) -> Layout {
+    layout_with_images(doc, width, font, &HashMap::new())
+}
+
+pub fn layout_with_images(doc: &Document, width: f32, font: &Typeface, images: &HashMap<String, (u32, u32)>) -> Layout {
     let sheets: Vec<String> = doc.styles.iter().filter_map(|s| match s {
         StyleSource::Inline(css) => Some(css.clone()), StyleSource::Link(_) => None,
     }).collect();
-    let mut flow = Flow { font, sheet: Stylesheet::parse(&sheets), left: 0.0, right: width.max(40.0),
+    let mut flow = Flow { font, images, sheet: Stylesheet::parse(&sheets), left: 0.0, right: width.max(40.0),
         x: 0.0, y: 0.0, line: 0.0, space: false, result: Layout::default() };
     for node in &doc.children { flow.visit(node, &mut Vec::new(), Style::default(), None, None); }
     flow.result.height = flow.y + flow.line;
@@ -167,5 +202,13 @@ mod tests {
         assert_eq!(hello.family, Family::Serif);
         assert!(l.runs.iter().any(|r| r.text == "world" && r.bold));
         assert!(!l.runs.iter().any(|r| r.text == "secret"));
+    }
+    #[test] fn images_keep_aspect_ratio_and_link_target() {
+        let doc = marder_html::parse("<a href='https://example.org/'><img src='logo' width='40'></a>").unwrap();
+        let dims = HashMap::from([("logo".to_owned(), (80, 40))]);
+        let result = layout_with_images(&doc, 200.0, &Typeface::fallback(), &dims);
+        assert_eq!(result.images.len(), 1);
+        assert_eq!((result.images[0].width, result.images[0].height), (40.0, 20.0));
+        assert_eq!(result.images[0].href.as_deref(), Some("https://example.org/"));
     }
 }

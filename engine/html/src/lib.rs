@@ -7,7 +7,7 @@ const MAX_DEPTH: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Element { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
-        style: Option<String>, children: Vec<Node> },
+        style: Option<String>, image: Option<ImageInfo>, children: Vec<Node> },
     Text(String),
 }
 
@@ -20,6 +20,11 @@ pub struct Document {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StyleSource { Inline(String), Link(String) }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub src: String, pub alt: String, pub width: Option<u32>, pub height: Option<u32>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { TooLarge, TooDeep, TooManyNodes }
 
@@ -30,7 +35,7 @@ fn close(stack: &mut Vec<Frame>) {
     if stack.len() <= 1 { return; }
     let f = stack.pop().unwrap();
     stack.last_mut().unwrap().children.push(Node::Element {
-        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, children: f.children,
+        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, image: None, children: f.children,
     });
 }
 
@@ -161,9 +166,16 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         let id = attribute(attrs, "id");
         let class = attribute(attrs, "class");
         let style = attribute(attrs, "style");
+        let image = if tag == "img" {
+            attribute(attrs, "src").filter(|src| src.len() <= 2048).map(|src| ImageInfo {
+                src, alt: attribute(attrs, "alt").unwrap_or_default().chars().take(256).collect(),
+                width: attribute(attrs, "width").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0),
+                height: attribute(attrs, "height").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0),
+            })
+        } else { None };
         let void = matches!(tag.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr");
         if void || raw.ends_with('/') {
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, children: vec![] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, children: vec![] });
         } else {
             if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
             stack.push(Frame { tag, href, id, class, style, children: vec![] });

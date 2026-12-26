@@ -4,7 +4,7 @@ use fontdue::{Font, FontSettings};
 pub use marder_css::Family;
 
 mod flow;
-pub use flow::{layout, BoxPaint, Layout, Run};
+pub use flow::{layout, layout_with_images, BoxPaint, ImageRun, Layout, Run};
 
 pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>);
 impl Typeface {

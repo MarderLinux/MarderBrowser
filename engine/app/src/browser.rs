@@ -1,0 +1,207 @@
+use crate::{fetch, https, read_file, Page};
+use std::sync::{mpsc, Arc};
+use url::Url;
+
+const MAX_TABS: usize = 8;
+const MAX_HISTORY: usize = 16;
+
+pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
+pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
+impl Tab {
+    fn new(id: u64, page: Page) -> Self {
+        Self { id, entries: vec![Entry { page: Arc::new(page), scroll: 0.0 }], index: 0, pending: None }
+    }
+    pub fn entry(&self) -> &Entry { &self.entries[self.index] }
+    pub fn entry_mut(&mut self) -> &mut Entry { &mut self.entries[self.index] }
+    pub fn can_back(&self) -> bool { self.index > 0 }
+    pub fn can_forward(&self) -> bool { self.index + 1 < self.entries.len() }
+    pub fn push(&mut self, page: Page) {
+        self.entries.truncate(self.index + 1);
+        self.entries.push(Entry { page: Arc::new(page), scroll: 0.0 });
+        if self.entries.len() > MAX_HISTORY { self.entries.remove(0); }
+        self.index = self.entries.len() - 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode { Push, Replace }
+struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Page }
+
+#[derive(Default)]
+pub struct Editor { pub focused: bool, chars: Vec<char>, caret: usize, anchor: usize }
+impl Editor {
+    pub fn focus(&mut self, value: &str) {
+        self.focused = true;
+        self.chars = value.chars().take(2048).collect();
+        self.caret = self.chars.len();
+        self.anchor = 0;
+    }
+    pub fn value(&self) -> String { self.chars.iter().collect() }
+    pub fn before_caret(&self) -> String { self.chars[..self.caret].iter().collect() }
+    pub fn selection(&self) -> String { self.chars[self.caret.min(self.anchor)..self.caret.max(self.anchor)].iter().collect() }
+    pub fn selected(&self) -> bool { self.caret != self.anchor }
+    pub fn select_all(&mut self) { self.anchor = 0; self.caret = self.chars.len(); }
+    fn erase_selection(&mut self) -> bool {
+        if !self.selected() { return false; }
+        let start = self.caret.min(self.anchor);
+        self.chars.drain(start..self.caret.max(self.anchor));
+        self.caret = start; self.anchor = start;
+        true
+    }
+    pub fn insert(&mut self, text: &str) {
+        self.erase_selection();
+        for c in text.chars().filter(|c| !c.is_control()).take(2048 - self.chars.len()) {
+            self.chars.insert(self.caret, c); self.caret += 1;
+        }
+        self.anchor = self.caret;
+    }
+    pub fn backspace(&mut self) {
+        if !self.erase_selection() && self.caret > 0 {
+            self.caret -= 1; self.chars.remove(self.caret); self.anchor = self.caret;
+        }
+    }
+    pub fn delete(&mut self) {
+        if !self.erase_selection() && self.caret < self.chars.len() { self.chars.remove(self.caret); }
+        self.anchor = self.caret;
+    }
+    pub fn move_to(&mut self, position: i32) {
+        self.caret = match position { -2 => 0, 2 => self.chars.len(),
+            -1 if self.selected() => self.caret.min(self.anchor),
+            1 if self.selected() => self.caret.max(self.anchor),
+            -1 => self.caret.saturating_sub(1), _ => (self.caret + 1).min(self.chars.len()) };
+        self.anchor = self.caret;
+    }
+}
+
+pub struct Browser {
+    pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
+    next_id: u64, next_token: u64, busy: bool,
+    sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
+}
+impl Browser {
+    pub fn new(page: Page) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
+            next_id: 1, next_token: 1, busy: false, sender, receiver }
+    }
+    pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
+    pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
+    pub fn select(&mut self, index: usize) {
+        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.notice.clear(); }
+    }
+    pub fn new_tab(&mut self) {
+        if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
+        self.tabs.push(Tab::new(self.next_id, Page::home())); self.next_id += 1;
+        self.select(self.tabs.len() - 1);
+        self.focus();
+    }
+    pub fn close(&mut self, index: usize) {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() { return; }
+        self.tabs.remove(index);
+        if self.active > index { self.active -= 1; }
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.editor.focused = false;
+    }
+    pub fn focus(&mut self) {
+        let address = self.tab().entry().page.address.clone();
+        self.editor.focus(&address);
+    }
+    pub fn history(&mut self, forward: bool) {
+        let tab = self.tab_mut();
+        if forward && tab.can_forward() { tab.index += 1; tab.pending = None; }
+        else if !forward && tab.can_back() { tab.index -= 1; tab.pending = None; }
+        self.editor.focused = false; self.notice.clear();
+    }
+    pub fn navigate(&mut self, input: &str, reload: bool) {
+        let input = input.trim();
+        if input == "marder:home" {
+            let tab = self.tab_mut();
+            if reload { tab.entries[tab.index] = Entry { page: Arc::new(Page::home()), scroll: 0.0 }; }
+            else { tab.push(Page::home()); }
+            tab.pending = None; self.editor.focused = false; self.notice.clear(); return;
+        }
+        if input.contains(':') && !input.contains("://") { self.notice = "Enter an HTTPS address".into(); return; }
+        let candidate = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
+        let Ok(url) = https(&candidate) else { self.notice = "Enter an HTTPS address".into(); return; };
+        if input.is_empty() || input.chars().any(char::is_whitespace) {
+            self.notice = "Enter an HTTPS address".into(); return;
+        }
+        if self.busy { self.notice = "A page is already loading".into(); return; }
+        let id = self.tab().id;
+        let token = self.next_token; self.next_token += 1;
+        self.tab_mut().pending = Some(token);
+        self.busy = true; self.editor.focused = false; self.notice.clear();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let address = url.to_string();
+            let result = fetch(&address).and_then(|(html, final_url)| Page::new(&html, final_url, false));
+            let page = result.unwrap_or_else(|_| Page::error(&address));
+            let _ = sender.send(ResultMessage { tab: id, token, mode: if reload { Mode::Replace } else { Mode::Push }, page });
+        });
+    }
+    pub fn reload(&mut self) {
+        let address = self.tab().entry().page.address.clone();
+        if address == "marder:home" || https(&address).is_ok() { self.navigate(&address, true); return; }
+        // Only startup arguments can create a local file page.
+        if let Ok(html) = read_file(std::path::Path::new(&address)) {
+            if let Ok(page) = Page::new(&html, address, false) {
+                let tab = self.tab_mut();
+                tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 };
+            }
+        } else { self.notice = "The file could not be reloaded".into(); }
+    }
+    pub fn poll(&mut self) -> bool {
+        let Ok(message) = self.receiver.try_recv() else { return false; };
+        self.busy = false;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == message.tab && t.pending == Some(message.token)) else { return false; };
+        tab.pending = None;
+        match message.mode {
+            Mode::Push => tab.push(message.page),
+            Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(message.page), scroll: 0.0 },
+        }
+        true
+    }
+    pub fn link(&mut self, href: &str) {
+        if href == "marder:home" { self.navigate(href, false); return; }
+        let base = &self.tab().entry().page.address;
+        let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| u.to_string())
+            .unwrap_or_else(|| href.to_owned());
+        if https(&target).is_ok() { self.navigate(&target, false); }
+        else { self.notice = "Only HTTPS links are supported".into(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn editor_handles_unicode_and_selection() {
+        let mut e = Editor::default(); e.focus("äbc"); e.insert("https://x");
+        assert_eq!(e.value(), "https://x");
+        e.move_to(-2); e.delete(); assert_eq!(e.value(), "ttps://x");
+        e.select_all(); e.backspace(); assert_eq!(e.value(), "");
+        e.insert("é"); e.backspace(); assert_eq!(e.value(), "");
+    }
+    #[test] fn tabs_and_history_are_independent() {
+        let mut b = Browser::new(Page::home());
+        b.tab_mut().push(Page::home()); b.tab_mut().entry_mut().scroll = 42.0;
+        b.history(false); assert!(b.tab().can_forward());
+        b.history(true); assert_eq!(b.tab().entry().scroll, 42.0);
+        b.new_tab(); assert_eq!(b.tabs.len(), 2); assert!(b.editor.focused);
+        b.close(1); assert_eq!(b.active, 0); assert_eq!(b.tab().entry().scroll, 42.0);
+    }
+    #[test] fn stale_results_do_not_replace_a_tab() {
+        let mut b = Browser::new(Page::home());
+        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Page::home() }).unwrap();
+        assert!(!b.poll()); assert_eq!(b.tab().entry().page.address, "marder:home");
+    }
+    #[test] fn home_navigation_truncates_forward_history() {
+        let mut b = Browser::new(Page::home());
+        b.navigate("marder:home", false);
+        b.history(false);
+        assert!(b.tab().can_forward());
+        b.navigate("marder:home", false);
+        assert!(!b.tab().can_forward());
+        b.navigate("file:/private", false);
+        assert!(!b.notice.is_empty());
+    }
+}
