@@ -523,7 +523,7 @@ fn words(t: &Tree, body: usize) -> usize { let mut out = String::new(); t.write(
 
 fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, end: Instant) -> Option<(Option<Machine>, Outcome)> {
     let page = parse_whole(html).ok()?;
-    let mut t = Tree { items: Vec::new(), address: address.clone(), agent, media: size, loader, waiting: VecDeque::new(), current: None, go: None, log: Vec::new(), loads: 0, text: 0, clicks: HashSet::new(), sends: HashSet::new() };
+    let mut t = Tree { items: Vec::new(), address: address.clone(), agent, media: size, loader, waiting: VecDeque::new(), current: None, go: None, post: None, log: Vec::new(), loads: 0, text: 0, clicks: HashSet::new(), sends: HashSet::new() };
     t.add("#document", "");
     t.take_in(&page.children, 0);
     // Scripts rely on a root, a head and a body
@@ -555,7 +555,7 @@ fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, en
     let load = t.loader.scripts.clone();
     TREE.set(Some(t));
     let loaded: HashMap<Url, String> = addresses.iter().cloned().zip(load(&addresses)).filter_map(|(u, c)| Some((u, c?))).collect();
-    let mut machine = match Machine::new(end, body, before) { Ok(m) => m, Err(e) => { return Some((None, Outcome { html: String::new(), address, go: None, log: vec![format!("error in the library: {e}")] })); } };
+    let mut machine = match Machine::new(end, body, before) { Ok(m) => m, Err(e) => { return Some((None, Outcome { html: String::new(), address, go: None, post: None, log: vec![format!("error in the library: {e}")] })); } };
     for id in first.into_iter().chain(last) {
         if machine.over() { break; }
         if let Some((code, place)) = code_of(id, &loaded) { machine.run(id, &code, &place); machine.added(); }
