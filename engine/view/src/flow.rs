@@ -192,7 +192,7 @@ impl<'a> Builder<'_, 'a> {
                             "img" | "svg" => image.as_ref().map(Kind::Image),
                             "button" => Some(Kind::Element),
                             "input" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), get("checked").is_some(), children).map(|label| {
-                                let target = get("marder-click").map(str::to_owned).or_else(|| control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id)));
+                                let target = get("marder-click").map(str::to_owned).or_else(|| control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit" | "textarea" | "checkbox" | "radio")).map(|c| format!("marder:field/{}", c.id)));
                                 Kind::Field(label, target)
                             }),
                             "wbr" => None,
@@ -274,7 +274,7 @@ fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str
     let value = control.map_or("", |c| c.value.as_str());
     match (tag, kind) {
         ("select", _) => (!inside.is_empty()).then_some(inside),
-        ("textarea", _) => Some(if inside.is_empty() { placeholder.unwrap_or("").to_owned() } else { inside }),
+        ("textarea", _) => Some(if value.trim().is_empty() { placeholder.unwrap_or("").to_owned() } else { value.split_whitespace().collect::<Vec<_>>().join(" ") }),
         (_, "submit" | "button" | "reset") => Some(if value.is_empty() { "OK".into() } else { value.to_owned() }),
         (_, "checkbox") => Some(if checked { "☑" } else { "☐" }.into()),
         (_, "radio") => Some(if checked { "●" } else { "○" }.into()),

@@ -400,6 +400,9 @@ impl Browser {
     }
     pub fn link(&mut self, href: &str) {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
+            // Typed text goes back into the page first, or it would be lost
+            if self.form_edit.is_some_and(|edit| edit != id) { self.save_form_edit(); }
+            if Arc::get_mut(&mut self.tab_mut().entry_mut().page).is_some_and(|page| page.doc.click_box(id)) { self.folds = self.folds.wrapping_add(1 << 32); return; }
             self.form_control(id); return;
         }
         if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node, false); return; }
@@ -436,7 +439,7 @@ impl Browser {
             f.fields.iter().position(|c| c.id == id).map(|i| (f, i))) else { return; };
         let field = &form.fields[index];
         match field.kind.as_str() {
-            "text" | "search" => {
+            "text" | "search" | "textarea" => {
                 self.find_edit = false;
                 let value = if self.tab().entry().page.password_fields.contains(&id) { self.passwords.get(&id).cloned().unwrap_or_default() }
                     else { self.form_values.get(&id).unwrap_or(&field.value).clone() };
@@ -484,7 +487,10 @@ impl Browser {
     pub fn enter_form(&mut self) -> bool {
         let Some(id) = self.form_edit else { return false; };
         let page = self.tab().entry().page.clone();
-        let node = page.doc.forms().iter().flat_map(|f| &f.fields).find(|c| c.id == id).and_then(|c| c.node);
+        let field = page.doc.forms().iter().flat_map(|f| &f.fields).find(|c| c.id == id).cloned();
+        // Enter does not send a form from a large field
+        if field.as_ref().is_some_and(|c| c.kind == "textarea") { drop(page); self.save_form_edit(); return true; }
+        let node = field.and_then(|c| c.node);
         if let Some(node) = node.filter(|_| page.session.lock().is_ok_and(|s| s.is_some())) {
             drop(page);
             self.click(node, true);

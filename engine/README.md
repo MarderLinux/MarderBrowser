@@ -33,14 +33,14 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 - Block, inline, flex, grid, table and floating layout, media queries, variables, gradients and round corners
 - JPEG, PNG, WebP, GIF and SVG
 - Scripts, with clicks, promises, `fetch` and custom elements
-- Forms with GET and POST to the same server, text and password fields, also for scripts
+- Forms with GET and POST to the same server, text fields, passwords and check boxes, also for scripts
 - Tabs, history, bookmarks, cookies for the session
 
 ## What is missing
 
 - `position: fixed` and `sticky`, animations, video and sound
 - Module scripts, workers, canvas and WebGL
-- Changing check boxes, lists and large text fields without a script
+- Choosing from lists without a script, and line breaks in large text fields
 - Limits for the memory of scripts, and a process of their own for them
 - Saved cookies and passwords
 

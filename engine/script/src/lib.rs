@@ -114,7 +114,7 @@ impl Tree {
                 if element {
                     out.push('<'); out.push_str(tag);
                     if clean && self.clickable(id) { out.push_str(&format!(" marder-click=\"marder:click/{id}\"")); }
-                    if clean && tag == "input" { out.push_str(&format!(" marder-node=\"{id}\"")); }
+                    if clean && matches!(tag, "input" | "textarea") { out.push_str(&format!(" marder-node=\"{id}\"")); }
                     for (name, value) in &item.attrs {
                         if clean && name.starts_with("marder-") { continue; }
                         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | '/' | '=' | '<')) { continue; }
