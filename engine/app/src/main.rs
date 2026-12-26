@@ -578,7 +578,7 @@ const SHEET_BUDGET: usize = 64 * 1024 * 1024;
 fn spend(left: &std::sync::atomic::AtomicUsize, css: String) -> Option<String> {
     use std::sync::atomic::Ordering::Relaxed;
     // Even an empty one costs something, so there are never too many
-    left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(css.len().max(256 * 1024))).ok().map(|_| css)
+    left.try_update(Relaxed, Relaxed, |n| n.checked_sub(css.len().max(256 * 1024))).ok().map(|_| css)
 }
 
 /// The place that the addresses of a page count from.

@@ -603,7 +603,7 @@ mod tests {
     }
     #[test] fn stale_results_do_not_replace_a_tab() {
         let mut b = Browser::new(Page::home());
-        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Some(Page::home()) }).unwrap();
+        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Some(Page::home()), go: None }).unwrap();
         assert!(!b.poll()); assert_eq!(b.tab().entry().page.address, "marder:home");
     }
     #[test] fn home_navigation_truncates_forward_history() {
@@ -632,7 +632,7 @@ mod tests {
         b.tab_mut().pending = Some(2);
         b.inflight = Some(Inflight { tab: 0, token: 2, address: "https://example.org/".into(),
             mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
-        b.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()) }).unwrap();
+        b.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()), go: None }).unwrap();
         assert!(!b.poll());
         assert_eq!(b.inflight.as_ref().unwrap().token, 2);
         assert_eq!(b.tab().pending, Some(2));
