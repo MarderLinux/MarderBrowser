@@ -150,6 +150,15 @@ def check(driver, binary, profile, server):
             assert settings["tracking"] and settings["home"].endswith("/distribution/start.html")
             post("/url", url=settings["home"])
             assert post("/execute/sync", args=[], script="return document.title") == "Marder Browser"
+            assert post("/execute/async", args=[], script="""
+                const done = arguments[arguments.length - 1];
+                const icon = document.querySelector('link[rel="icon"]');
+                const image = new Image();
+                if (!icon || !icon.href.endsWith("/marder.svg")) return done(false);
+                image.onload = () => done(image.naturalWidth > 0);
+                image.onerror = () => done(false);
+                image.src = icon.href;
+            """)
             assert settings["chat"] == "blocked"
             for key in ("telemetry", "unified", "usage", "submission", "sponsored", "shortcuts", "discovery"):
                 assert settings[key] is False, key
