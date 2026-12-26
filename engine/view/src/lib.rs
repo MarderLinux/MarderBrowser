@@ -1,4 +1,5 @@
 //! Text layout and a software rasterizer. All coordinates are in pixels.
+use marder_css::{Shade, Way, Width};
 use font8x8::UnicodeFonts;
 use fontdue::{Font, FontSettings, Metrics};
 pub use marder_css::{Family, Media};
@@ -57,19 +58,28 @@ impl Typeface {
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32], pub width: usize, pub height: usize,
     pub clip_top: i32, pub clip_bottom: i32, pub clip_left: i32, pub clip_right: i32,
+    /// The box with round corners that everything stays in: left, top, right, bottom, radius
+    round: [i32; 5],
 }
+/// Whether a point is in one of the corners that a round box does not have: left, top, right, bottom, radius.
+fn outside(x: i32, y: i32, [l, t, r, b, q]: [i32; 5]) -> bool {
+    let far = |n: i32, from: i32, to: i32| if n < from + q { from + q - n } else if n >= to - q { n - (to - q - 1) } else { 0 };
+    far(x, l, r).pow(2) + far(y, t, b).pow(2) > q * q
+}
+
 /// How strong a color is when its highest byte lets some of the background through.
 fn through(color: u32, alpha: u8) -> u8 { (alpha as u32 * (255 - (color >> 24)) / 255) as u8 }
 
 impl<'a> Canvas<'a> {
     /// Only the rows from `top` to `bottom` can be changed.
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize, top: i32, bottom: i32) -> Self {
-        Self { pixels, width, height, clip_top: top, clip_bottom: bottom, clip_left: 0, clip_right: width as i32 }
+        Self { pixels, width, height, clip_top: top, clip_bottom: bottom, clip_left: 0, clip_right: width as i32, round: [0; 5] }
     }
 }
 impl Canvas<'_> {
     pub fn pixel(&mut self, x: i32, y: i32, color: u32, alpha: u8) {
         if x < self.clip_left.max(0) || x >= self.clip_right || y < self.clip_top || y >= self.clip_bottom || x >= self.width as i32 || y < 0 || y >= self.height as i32 { return; }
+        if self.round[4] > 0 && outside(x, y, self.round) { return; }
         let p = &mut self.pixels[y as usize * self.width + x as usize];
         let a = alpha as u32;
         let mut out = 0;
@@ -89,7 +99,8 @@ impl Canvas<'_> {
         let x_end = w.min(self.width as i32 - x).min(self.clip_right - x);
         for yy in y_start..y_end {
             // Most rows are filled from one side to the other
-            if alpha == 255 && x_start < x_end && yy >= r && yy < h - r {
+            let corner = self.round[4] > 0 && (y + yy < self.round[1] + self.round[4] || y + yy >= self.round[3] - self.round[4]);
+            if alpha == 255 && x_start < x_end && yy >= r && yy < h - r && !corner {
                 let row = (y + yy) as usize * self.width;
                 self.pixels[row + (x + x_start) as usize..row + (x + x_end) as usize].fill(color & 0xffffff);
                 continue;
@@ -154,6 +165,65 @@ impl Canvas<'_> {
     }
 }
 
+/// The colors of a gradient from its beginning to its end, `length` is in points.
+fn colors(shade: &Shade, length: f32) -> Vec<u32> {
+    let mut places: Vec<Option<f32>> = shade.stops.iter().map(|s| s.0.map(|w| match w { Width::Percent(n) => n / 100.0, Width::Pixels(n) => n / length.max(1.0) })).collect();
+    let last = places.len() - 1;
+    places[0].get_or_insert(0.0);
+    places[last].get_or_insert(1.0);
+    let mut at = Vec::with_capacity(places.len());
+    for i in 0..places.len() {
+        let n = places[i].unwrap_or_else(|| {
+            let next = (i..places.len()).find(|n| places[*n].is_some()).unwrap_or(last);
+            let before: f32 = at[i - 1];
+            before + (places[next].unwrap_or(1.0) - before) / (next - i + 1) as f32
+        });
+        at.push(at.last().map_or(n, |b: &f32| n.max(*b)));
+    }
+    (0..256).map(|n| {
+        let t = n as f32 / 255.0;
+        let i = at.iter().position(|a| *a > t).unwrap_or(at.len());
+        if i == 0 { return shade.stops[0].1; }
+        if i == at.len() { return shade.stops[last].1; }
+        let part = (t - at[i - 1]) / (at[i] - at[i - 1]).max(1e-6);
+        let (a, b) = (shade.stops[i - 1].1, shade.stops[i].1);
+        // Colors that are hardly there count less
+        let (x, y) = ((255 - (a >> 24)) as f32 * (1.0 - part), (255 - (b >> 24)) as f32 * part);
+        let all = x + y;
+        if all < 0.5 { return 0xff000000; }
+        let mix = |shift: u32| ((((a >> shift & 255) as f32 * x + (b >> shift & 255) as f32 * y) / all).round() as u32) << shift;
+        (255 - all.round().min(255.0) as u32) << 24 | mix(16) | mix(8) | mix(0)
+    }).collect()
+}
+
+impl Canvas<'_> {
+    /// Fills a box with round corners with a gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, shade: &Shade, veil: u8) {
+        if w <= 0 || h <= 0 { return; }
+        let (wide, high) = (w as f32, h as f32);
+        let (dx, dy) = match shade.way {
+            Way::Angle(n) => { let n = n.to_radians(); (n.sin(), -n.cos()) }
+            // The middle color goes from one corner to the other
+            Way::Side(a, b) if a != 0.0 && b != 0.0 => { let l = wide.hypot(high); (a * high / l, b * wide / l) }
+            Way::Side(a, b) => (a, b),
+        };
+        let length = if shade.radial { wide.hypot(high) / 2.0 } else { (wide * dx).abs() + (high * dy).abs() }.max(1.0);
+        let colors = colors(shade, length);
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        for yy in 0.max(self.clip_top - y).max(-y)..h.min(self.clip_bottom - y).min(self.height as i32 - y) {
+            for xx in 0.max(self.clip_left - x).max(-x)..w.min(self.clip_right - x).min(self.width as i32 - x) {
+                if r > 0 && outside(xx, yy, [0, 0, w, h, r]) { continue; }
+                let (px, py) = (xx as f32 + 0.5 - wide / 2.0, yy as f32 + 0.5 - high / 2.0);
+                let t = if shade.radial { px.hypot(py) / length } else { (px * dx + py * dy) / length + 0.5 };
+                let color = colors[(t * 255.0).clamp(0.0, 255.0) as usize];
+                let alpha = through(color, 255 - veil);
+                if alpha > 0 { self.pixel(x + xx, y + yy, color, alpha); }
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Draws the part of the page that is to be seen. The zero point of the page is at x and y.
     /// `picture` draws an image with its place on the canvas.
@@ -169,6 +239,7 @@ impl Layout {
                 let place = |n: f32, zero: i32| (n.clamp(-1e8, 1e8)).round() as i32 + zero;
                 (c.clip_left, c.clip_top) = (whole[0].max(place(l, x)), whole[1].max(place(t, y)));
                 (c.clip_right, c.clip_bottom) = (whole[2].min(place(r, x)), whole[3].min(place(b, y)));
+                c.round = self.round(clip).map_or([0; 5], |[l, t, r, b, q]| { let (l, t, r, b) = (place(l, x), place(t, y), place(r, x), place(b, y)); [l, t, r, b, (q.round() as i32).min((r - l) / 2).min((b - t) / 2)] });
             }
             c.clip_left < c.clip_right && c.clip_top < c.clip_bottom
         };
@@ -179,10 +250,11 @@ impl Layout {
                 let (w, h) = ((b.x + b.width).round() as i32 - b.x.round() as i32, (b.y + b.height).round() as i32 - b.y.round() as i32);
                 let radius = b.radius.min(b.width / 2.0).min(b.height / 2.0).round() as i32;
                 let border = b.border.ceil() as i32;
-                let edge = border > 0 && radius > 0 && b.background.is_some();
+                let shade = (b.shade as usize).checked_sub(1).and_then(|i| self.shades.get(i));
+                let edge = border > 0 && radius > 0 && (b.background.is_some() || shade.is_some());
                 if edge {
                     c.round_frame(left, top, w, h, radius, border, b.border_color);
-                    c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
+                    c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0xff000000), 255);
                 } else if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
                 if let Some(d) = (b.picture as usize).checked_sub(1).and_then(|i| self.backdrops.get(i)) {
                     let before = [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom];
@@ -190,6 +262,10 @@ impl Layout {
                     (c.clip_right, c.clip_bottom) = (before[2].min(left + w), before[3].min(top + h));
                     d.tiles(b.width, b.height, [c.clip_left - left, c.clip_top - top, c.clip_right - left, c.clip_bottom - top], |i| picture(i, c, left + i.x.round() as i32, top + i.y.round() as i32));
                     [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom] = before;
+                }
+                if let Some((shade, veil)) = shade {
+                    let n = if edge { border } else { 0 };
+                    c.shade(left + n, top + n, w - 2 * n, h - 2 * n, (radius - n).max(0), shade, *veil);
                 }
                 if edge { continue; }
                 let sides = if border > 0 { [border; 4] } else { b.borders.map(|n| n.ceil() as i32) };
@@ -207,6 +283,16 @@ impl Layout {
             }
         }
         [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom] = whole;
+        c.round = [0; 5];
+    }
+
+    /// The next box around with round corners that cuts what is inside: left, top, right, bottom, radius.
+    fn round(&self, mut clip: u32) -> Option<[f32; 5]> {
+        while let Some(c) = clip.checked_sub(1).and_then(|i| self.clips.get(i as usize)) {
+            if c.radius > 0.0 { return Some([c.x, c.y, c.x + c.width, c.y + c.height, c.radius]); }
+            clip = c.around;
+        }
+        None
     }
 
     /// The edges of what is to be seen inside of a box: left, top, right, bottom.
