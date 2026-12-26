@@ -48,12 +48,9 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
         let address_focused = browser.editor.focused && browser.form_edit.is_none();
         let value = if address_focused { browser.editor.value() } else { browser.tab().entry().page.address.clone() };
         let max = (w - 216 - shield_space).max(10) as f32;
-        let mut chars: Vec<char> = value.chars().collect();
-        let mut skipped = 0;
-        while !chars.is_empty() && font.measure(&chars.iter().collect::<String>(), 17) > max {
-            chars.remove(0); skipped += 1;
-        }
-        let shown: String = chars.iter().collect();
+        let fits = |text: &str| font.measure(text, 17) <= max;
+        let shown = if address_focused { tail(&value, fits) } else { address_line(&value, fits) };
+        let skipped = value.chars().count().saturating_sub(shown.chars().count());
         if address_focused && browser.editor.selected() {
             c.round_rect(192, 61, (font.measure(&shown, 17) as i32 + 2).min(max as i32), 27, 4, 0x996c8d, 255);
         }
@@ -108,4 +105,42 @@ pub fn click(browser: &mut Browser, x: i32, y: i32, width: usize) -> bool {
         }
     }
     true
+}
+
+/// As much of the end of a text as fits.
+fn tail(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let part = |from: usize| chars[from..].iter().collect::<String>();
+    let (mut low, mut high) = (0, chars.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        if fits(&part(middle)) { high = middle; } else { low = middle + 1; }
+    }
+    part(low)
+}
+
+/// The beginning of an address. A server name that is too long loses its own beginning,
+/// so nobody can hide who owns the page.
+fn address_line(address: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(address) { return address.to_owned(); }
+    let from = address.find("://").map_or(0, |i| i + 3);
+    let host = address[from..].find('/').map_or(address.len(), |i| from + i);
+    let cut = |end: usize| format!("{}...", &address[..end]);
+    if !fits(&cut(host)) { return tail(&address[from..host], fits); }
+    let ends: Vec<usize> = address[host..].char_indices().map(|(i, c)| host + i + c.len_utf8()).collect();
+    let n = ends.partition_point(|&end| fits(&cut(end)));
+    cut(n.checked_sub(1).map_or(host, |i| ends[i]))
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    #[test] fn a_long_address_shows_its_server() {
+        let fits = |text: &str| text.chars().count() <= 30;
+        assert_eq!(address_line("https://example.org/a", fits), "https://example.org/a");
+        assert_eq!(address_line("https://evil.example/aaaaaaaaaaaaaaaaaaaa/https://www.bank.example/login", fits), "https://evil.example/aaaaaa...");
+        assert_eq!(address_line("https://www.bank.example.aaaaaaaaaaaaaaaaaaaaaaaa.evil.example/login", fits), "aaaaaaaaaaaaaaaaa.evil.example");
+        assert_eq!(tail("0123456789", |t| t.len() <= 4), "6789");
+        assert_eq!(tail("", |_| true), "");
+    }
 }

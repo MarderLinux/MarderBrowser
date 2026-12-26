@@ -177,10 +177,9 @@ impl Tree {
         else if let Some(name) = text.strip_prefix('.').filter(|t| plain(t)) { self.sweep(id, &|t, k| t.attr(k, "class").is_some_and(|c| c.split_ascii_whitespace().any(|c| c == name)), all, &mut out); }
         else {
             // The element itself is only named inside of its own search
-            let text = text.replace(":scope >", "").replace(":scope", "*");
-            let direct = text.len() < 1024 && text.trim_start().starts_with('>');
-            let query = Query::parse(text.trim_start().trim_start_matches('>'))?;
-            self.with_path(&self.chain(id), &[], &mut |path| self.look(id, path, &query, all && !direct, &mut out));
+            let text = if text.starts_with('>') { format!(":scope {text}") } else { text.to_owned() };
+            let query = Query::parse(&text.replace(":scope", if self.is_element(id) { "[marder-scope]" } else { ":root" }))?;
+            self.with_path(&self.chain(id), &[], &mut |path| self.look(id, path, &query, all, &mut out));
         }
         Some(out)
     }
@@ -236,7 +235,10 @@ fn insert(_: &JsValue, a: Args<'_>, _: &mut Context) -> Answer {
         // No circles, and no trees that are too deep to be written
         let (mut at, mut depth) = (Some(parent), 0);
         while let Some(i) = at { if i == id { return false; } depth += 1; at = t.items[i].parent; }
-        if depth > 400 || before == Some(id) { return depth <= 400; }
+        if before == Some(id) { return depth <= 400; }
+        let (mut height, mut todo) = (0, vec![(id, 1)]);
+        while let Some((i, level)) = todo.pop() { height = height.max(level); todo.extend(t.items[i].kids.iter().map(|k| (*k, level + 1))); }
+        if depth + height > 401 { return false; }
         t.detach(id);
         let place = match before { Some(b) => match t.items[parent].kids.iter().position(|k| *k == b) { Some(p) => p, None => return false }, None => t.items[parent].kids.len() };
         t.items[parent].kids.insert(place, id);
@@ -250,7 +252,7 @@ fn clone(_: &JsValue, a: Args<'_>, _: &mut Context) -> Answer {
     room()?;
     fn copy(t: &mut Tree, id: usize, deep: bool) -> usize {
         let mut item = t.items[id].clone();
-        t.text += item.text.len();
+        t.text += item.text.len() + item.attrs.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>();
         let kids = std::mem::take(&mut item.kids);
         item.parent = None;
         t.items.push(item);
@@ -295,7 +297,13 @@ fn del_attr(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer { let (id, name
 fn attrs(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer { let id = node(a, 0)?; let all: Vec<JsValue> = tree(|t| t.items[id].attrs.iter().map(|(n, _)| string(n)).collect()); Ok(array(all, c)) }
 fn find(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
     let (id, query, all) = (node(a, 0)?, text(a, 1, c)?, a.get_or_undefined(2).to_boolean());
-    Ok(match tree(|t| t.find(id, &query, all)) { Some(found) => array(found.into_iter().map(|k| id_of(Some(k))), c), None => JsValue::null() })
+    let found = tree(|t| {
+        t.items[id].attrs.push(("marder-scope".into(), String::new()));
+        let found = t.find(id, &query, all);
+        t.items[id].attrs.pop();
+        found
+    });
+    Ok(match found { Some(found) => array(found.into_iter().map(|k| id_of(Some(k))), c), None => JsValue::null() })
 }
 fn matches(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
     let (id, query) = (node(a, 0)?, text(a, 1, c)?);
@@ -371,12 +379,19 @@ fn computed(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
     }))
 }
 
+/// Numbers that nobody can guess, from the system.
+fn random(_: &JsValue, a: Args<'_>, c: &mut Context) -> Answer {
+    let mut bytes = vec![0u8; number(a, 0).unwrap_or(0.0).clamp(0.0, 65536.0) as usize];
+    getrandom::getrandom(&mut bytes).map_err(|_| error("the system has no random numbers"))?;
+    Ok(array(bytes.into_iter().map(|b| JsValue::from(i32::from(b))), c))
+}
+
 type Call = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 const CALLS: &[(&str, Call)] = &[
     ("$log", log), ("$tag", tag), ("$data", content), ("$content", content), ("$setData", set_data), ("$clear", clear), ("$text", new_text), ("$create", create), ("$insert", insert), ("$remove", remove), ("$clone", clone),
     ("$parent", parent), ("$kids", kids), ("$beside", beside), ("$connected", connected), ("$order", order), ("$outer", outer), ("$inner", inner), ("$setInner", set_inner), ("$attr", attr), ("$setAttr", set_attr), ("$delAttr", del_attr),
     ("$attrs", attrs), ("$find", find), ("$matches", matches), ("$id", by_id), ("$declarations", parts), ("$url", address_parts), ("$setUrl", change_address), ("$address", address), ("$setAddress", set_address), ("$go", go),
-    ("$current", current), ("$script", script), ("$fetch", fetch), ("$media", media), ("$size", size), ("$agent", agent), ("$computed", computed), ("$listens", listens),
+    ("$current", current), ("$script", script), ("$fetch", fetch), ("$media", media), ("$size", size), ("$agent", agent), ("$computed", computed), ("$listens", listens), ("$random", random),
 ];
 
 struct Machine { context: Context, tick: JsObject, ready: JsObject, click: JsObject, marks: JsObject, end: Instant, body: usize, before: usize, last: String }
@@ -591,6 +606,13 @@ pub fn run(html: &str, address: &Url, agent: &str, size: Media, loader: Loader, 
 mod tests {
     use super::*;
     fn page(html: &str) -> Outcome { open(html).0 }
+    #[test] fn searches_know_their_own_element_and_random_numbers_differ() {
+        let html = page("<body><ul id=a><li>1<ul><li>2</ul><li>3</ul><p id=out></p><script>const a = document.getElementById('a'), b = new BigUint64Array(2), u = crypto.randomUUID();\
+            crypto.getRandomValues(b); let n = document.createElement('i'); try { for (let i = 0; i < 2000; i++) { const p = document.createElement('i'); p.append(n); n = p; } } catch (e) { n = 'deep'; }\
+            document.getElementById('out').textContent = [a.querySelectorAll(':scope > li').length, a.querySelectorAll('li').length, a.querySelectorAll(':scope>li>ul>li').length, a.hasAttribute('marder-scope'),\
+            b[0] !== b[1], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u), u !== crypto.randomUUID(), n].join(' ');</script>").html;
+        assert!(html.contains("2 3 1 false true true true deep"), "{html}");
+    }
     fn open(html: &str) -> (Outcome, Session) { open_for(html, 20) }
     fn open_for(html: &str, seconds: u64) -> (Outcome, Session) {
         let loader = Loader {

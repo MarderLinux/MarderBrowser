@@ -75,9 +75,45 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "Page load timed out".into())
 }
 
-fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(String, String), String> {
-    let (bytes, address, charset) = fetch_for(input, origin, None, false, limit, deadline)?;
-    Ok((document_text(&bytes, charset.as_deref()), address))
+/// What is asked for. Everything but pages and files belongs to a page.
+#[derive(Clone, Copy)]
+enum Want<'a> { Page, File, Part(&'a Url), Data(&'a Url) }
+
+fn read_body(response: ureq::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    response.into_reader().take((limit + 1) as u64).read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
+    if bytes.len() > limit { return Err("Response is too large".into()); }
+    Ok(bytes)
+}
+
+fn escaped(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
+
+#[derive(Debug, PartialEq, Eq)]
+enum Shown { Html, Text, Picture, File }
+fn shown_as(kind: &str, attached: bool) -> Shown {
+    match kind {
+        _ if attached => Shown::File,
+        "" | "text/html" | "application/xhtml+xml" => Shown::Html,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" => Shown::Picture,
+        "application/json" | "application/xml" | "application/javascript" => Shown::Text,
+        _ if kind.starts_with("text/") || kind.ends_with("+json") || kind.ends_with("+xml") => Shown::Text,
+        _ => Shown::File,
+    }
+}
+
+/// The answer of a server as a page. Only HTML may bring scripts.
+fn as_page(response: ureq::Response, url: &Url) -> Result<String, String> {
+    let header = response.header("Content-Type").unwrap_or("").to_owned();
+    let kind = header.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let attached = response.header("Content-Disposition").is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"));
+    let (shown, address, status) = (shown_as(&kind, attached), escaped(url.as_str()), response.status());
+    if shown == Shown::Picture { return Ok(format!("<img src=\"{address}\">")); }
+    if shown == Shown::File {
+        return Ok(format!("<h1>Das ist eine Datei</h1><p>Zum Herunterladen mit der rechten Maustaste auf den Namen klicken:</p><p><a href=\"{address}\">{}</a></p>", escaped(&downloads::filename(url))));
+    }
+    let text = document_text(&read_body(response, marder_html::MAX_BYTES)?, Some(&header));
+    if status >= 400 && text.trim().is_empty() { return Err(format!("The server answered with {status}")); }
+    Ok(if shown == Shown::Html { text } else { format!("<pre>{}</pre>", escaped(&text)) })
 }
 
 fn charset_label(value: &str) -> Option<String> {
@@ -109,12 +145,11 @@ fn document_text(bytes: &[u8], header: Option<&str>) -> String {
 
 /// Loads a part of a page. Other servers get no cookies and cannot set any.
 fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    fetch_for(input, None, Some(page), false, limit, deadline).ok().map(|(bytes, _, _)| bytes)
+    read_body(open(input, Want::Part(page), deadline).ok()?.0, limit).ok()
 }
 
 fn fetch_data(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
-    fetch_for(input, None, Some(page), true, limit, deadline).ok().map(|(bytes, _, _)| bytes)
+    read_body(open(input, Want::Data(page), deadline).ok()?.0, limit).ok()
 }
 
 fn agrees(header: Option<&str>, page: &Url) -> bool {
@@ -128,7 +163,6 @@ static PARTS: std::sync::Mutex<Parts> = std::sync::Mutex::new(Parts::new());
 const PARTS_AGE: Duration = Duration::from_secs(600);
 const PARTS_BYTES: usize = 64 * 1024 * 1024;
 fn fetch_kept(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
     let key = format!("{} {} {input}", page, blocked::status(page).0);
     if let Ok(parts) = PARTS.lock() {
         if let Some((_, _, bytes)) = parts.iter().find(|(k, at, b)| *k == key && at.elapsed() < PARTS_AGE && b.len() <= limit) { return Some(bytes.to_vec()); }
@@ -158,24 +192,33 @@ fn cookie_jar() -> &'static std::sync::Mutex<cookies::Jar> {
 
 fn http_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build())
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).user_agent(user_agent()).build())
 }
 
-fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String, Option<String>), String> {
+fn user_agent() -> &'static str {
+    if cfg!(windows) { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarderBrowser/0.1" } else { "Mozilla/5.0 (X11; Linux x86_64) MarderBrowser/0.1" }
+}
+
+/// Follows the way to an answer and returns it with its address.
+fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Response, Url), String> {
+    let page = match want { Want::Page | Want::File => None, Want::Part(p) | Want::Data(p) => Some(p) };
+    let data = matches!(want, Want::Data(_));
+    let longest = match want { Want::File => Duration::MAX, Want::Page => LOAD_TIMEOUT, _ => Duration::from_secs(5) };
     let jar = cookie_jar();
     let mut url = https(input)?;
     for _ in 0..6 {
         if page.is_some_and(|p| blocked::denies(&url, p)) { return Err("Resource blocked".into()); }
-        if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
-        let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let own = page.is_none_or(|p| p.origin() == url.origin());
-        // Open connections are used again
-        let agent = http_agent();
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
-        let mut request = agent.get(url.as_str()).timeout(timeout);
+        let mut request = http_agent().get(url.as_str()).timeout(remaining(deadline)?.min(longest));
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
-        let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
+        let response = match request.call() {
+            Ok(response) => response,
+            // A page about an error is still a page
+            Err(ureq::Error::Status(_, response)) if page.is_none() => response,
+            Err(_) => return Err("HTTPS request failed".into()),
+        };
         if let (true, Ok(mut jar)) = (own, jar.lock()) {
             for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
         }
@@ -186,13 +229,7 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, 
             continue;
         }
         if page.is_some_and(|p| data && !own && !agrees(response.header("Access-Control-Allow-Origin"), p)) { return Err("The server does not agree".into()); }
-        let charset = response.header("Content-Type").map(str::to_owned);
-        let mut bytes = Vec::new();
-        response.into_reader().take((limit + 1) as u64)
-            .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
-        remaining(deadline)?;
-        if bytes.len() > limit { return Err("Response is too large".into()); }
-        return Ok((bytes, url.to_string(), charset));
+        return Ok((response, url));
     }
     Err("Too many redirects".into())
 }
@@ -217,7 +254,10 @@ fn post_page(address: &str, body: &str) -> Result<Done, String> {
     let mut request = http_agent().post(url.as_str()).timeout(remaining(deadline)?)
         .set("Content-Type", "application/x-www-form-urlencoded");
     if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
-    let response = request.send_string(body).map_err(|_| "Form submission failed".to_string())?;
+    let response = match request.send_string(body) {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(_) => return Err("Form submission failed".into()),
+    };
     if let Ok(mut jar) = cookie_jar().lock() {
         for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
     }
@@ -227,12 +267,8 @@ fn post_page(address: &str, body: &str) -> Result<Done, String> {
         if https(next.as_str()).is_err() || next.origin() != url.origin() { return Err("Form redirect blocked".into()); }
         return load_page(next.as_str(), PICTURE_WAIT, SCRIPT_PATIENCE);
     }
-    let charset = response.header("Content-Type").map(str::to_owned);
-    let mut bytes = Vec::new();
-    response.into_reader().take((marder_html::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
+    let html = as_page(response, &url)?;
     remaining(deadline)?;
-    if bytes.len() > marder_html::MAX_BYTES { return Err("Response is too large".into()); }
-    let html = document_text(&bytes, charset.as_deref());
     blocked::start(&url);
     finish(html, url.into(), None, PICTURE_WAIT, None)
 }
@@ -242,14 +278,17 @@ struct Later(Box<dyn FnOnce(Pictures) -> Option<Done> + Send>);
 type Done = (Page, Option<Later>);
 
 /// The page as soon as it can be shown. `wait` is for its pictures, `patience` for its scripts.
-fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
+fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> { load_after(0, address, wait, patience) }
+/// `sent` is how often scripts have already sent the visitor on.
+fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
     let deadline = Instant::now() + LOAD_TIMEOUT + patience;
     let mut address = address.to_owned();
-    for hop in 0..4 {
-        let (html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
-        address = at;
-        if let Ok(url) = https(&address) { blocked::start(&url); }
-        let Ok(url) = https(&address) else { return finish(html, address, None, wait, None); };
+    for hop in sent..4 {
+        let (response, url) = open(&address, Want::Page, deadline)?;
+        let html = as_page(response, &url)?;
+        remaining(deadline)?;
+        address = url.to_string();
+        blocked::start(&url);
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
         std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url)); });
@@ -266,7 +305,7 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
             Ok(None) => return Ok(first),
             Err(_) => {
                 return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(SCRIPT_TIME * 2).ok().flatten() {
-                    Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_page(done.go?.as_str(), wait, patience).ok(),
+                    Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_after(hop + 1, done.go?.as_str(), wait, patience).ok(),
                     Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
                     _ => late_pictures(&html, address, had),
                 })))));
@@ -318,7 +357,6 @@ const SCRIPT_PATIENCE: Duration = Duration::from_millis(900);
 /// Scripts get data from the server of their page, and from others that agree to it.
 fn run_scripts(html: &str, address: &Url) -> Option<(marder_script::Outcome, marder_script::Session)> {
     if !SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
-    let time = SCRIPT_TIME;
     marder_script::LOUD.store(env::var_os("MARDER_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
     let end = || Instant::now() + SCRIPT_TIME;
     let (one, two) = (address.clone(), address.clone());
@@ -330,8 +368,7 @@ fn run_scripts(html: &str, address: &Url) -> Option<(marder_script::Outcome, mar
             Some((200, kind.into(), text))
         }),
     };
-    let agent = if cfg!(windows) { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarderBrowser/0.1" } else { "Mozilla/5.0 (X11; Linux x86_64) MarderBrowser/0.1" };
-    let done = marder_script::run(html, address, agent, Media { width: 1280.0, height: 800.0, dark: false }, loader, time);
+    let done = marder_script::run(html, address, user_agent(), Media { width: 1280.0, height: 800.0, dark: false }, loader, SCRIPT_TIME);
     if let Some((done, _)) = &done { show_log(done); }
     done
 }
@@ -479,7 +516,7 @@ fn complete_addresses(css: &str, base: &Url) -> String {
         let trimmed = after.trim_start();
         let quote = trimmed.chars().next().filter(|c| matches!(c, '"' | '\''));
         let start = after.len() - trimmed.len() + usize::from(quote.is_some());
-        let Some(end) = after[start..].find(|c| quote.map_or(c == ')', |q| c == q)) else { rest = after; continue; };
+        let Some(end) = after[start..].find(|c| quote.map_or(c == ')', |q| c == q)) else { rest = after; break; };
         let address = after[start..start + end].trim();
         let whole = if address.is_empty() || address.starts_with('#') || address.starts_with("data:") { None } else { base.join(address).ok() };
         let mark = quote.unwrap_or('"');
@@ -530,9 +567,26 @@ fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Opti
     out + &complete_addresses(rest, base)
 }
 
+/// How much the sheets of a page may have together, with the ones that they name.
+const SHEET_BUDGET: usize = 64 * 1024 * 1024;
+fn spend(left: &std::sync::atomic::AtomicUsize, css: String) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Even an empty one costs something, so there are never too many
+    left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(css.len().max(256 * 1024))).ok().map(|_| css)
+}
+
+/// The place that the addresses of a page count from.
+fn base_of(nodes: &[Node], page: &Url) -> Option<Url> {
+    nodes.iter().find_map(|node| match node {
+        Node::Element { tag, attrs, .. } if tag == "base" => attrs.iter().find(|(n, _)| n == "href").and_then(|(_, v)| page.join(v).ok()).filter(|u| u.scheme() == "https"),
+        Node::Element { children, .. } => base_of(children, page),
+        Node::Text(_) => None,
+    })
+}
+
 struct Page {
     id: u64,
-    doc: Document, address: String, home: bool,
+    doc: Document, address: String, base: String, home: bool,
     password_fields: std::collections::HashSet<usize>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
@@ -564,27 +618,39 @@ impl Page {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let mut password_fields = std::collections::HashSet::new();
         prepare_passwords(&mut doc.children, &mut password_fields);
-        let base = https(&address).ok();
+        let own = https(&address).ok();
+        let base = own.as_ref().map(|own| base_of(&doc.children, own).unwrap_or_else(|| own.clone()));
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
-        let part = |link: &str, limit: usize, until: Instant| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, until));
+        let part = |link: &str, limit: usize, until: Instant| fetch_kept(base.as_ref()?.join(link).ok()?.as_str(), own.as_ref()?, limit, until);
         let mut left = MAX_SHEETS;
         doc.styles.retain(|s| match s { StyleSource::Inline(_) => true, StyleSource::Link(_) if left > 0 => { left -= 1; true } _ => false });
-        let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES, deadline).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let budget = std::sync::atomic::AtomicUsize::new(SHEET_BUDGET);
+        let sheet = |url: &Url| part(url.as_str(), MAX_SHEET_BYTES, deadline).and_then(|b| spend(&budget, String::from_utf8_lossy(&b).into_owned()));
         doc.styles = parallel(&doc.styles, |source| match (source, &base) {
             (StyleSource::Inline(css), Some(base)) => whole_sheet(css, base, 0, &sheet),
             (StyleSource::Inline(css), None) => css.clone(),
             (StyleSource::Link(link), Some(base)) => base.join(link).ok().and_then(|u| Some(whole_sheet(&sheet(&u)?, &u, 0, &sheet))).unwrap_or_default(),
             _ => String::new(),
         }).into_iter().map(StyleSource::Inline).collect();
-        let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
+        let (mut images, mut dimensions, decoded) = (HashMap::new(), HashMap::new(), std::sync::atomic::AtomicUsize::new(0));
         let until = deadline.min(Instant::now() + wait);
         let mut late = false;
         let mut load = |sources: Vec<String>, images: &mut Pictures, dimensions: &mut HashMap<String, (u32, u32)>| {
-            let pictures = parallel(&sources, |src| if let Some(picture) = old.and_then(|o| o.get(src)) { return Some(picture.clone()); } else if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024, until).as_deref().and_then(Picture::decode) }.map(std::sync::Arc::new));
+            use std::sync::atomic::Ordering::Relaxed;
+            let pictures = parallel(&sources, |src| {
+                let picture = match old.and_then(|o| o.get(src)) {
+                    Some(picture) => picture.clone(),
+                    None if src == "marder:logo" => std::sync::Arc::new(Picture::decode(LOGO)?),
+                    None => std::sync::Arc::new(match src.strip_prefix("data:") { Some(data) => Picture::decode(&inside(data)?)?, None => Picture::decode(&part(src, 8 * 1024 * 1024, until)?)? }),
+                };
+                // Counted at once, so that not all of them are in memory first
+                let size = picture.rgba.len();
+                if decoded.fetch_add(size, Relaxed) + size > MAX_IMAGE_BYTES { decoded.fetch_sub(size, Relaxed); return None; }
+                Some(picture)
+            });
             late |= Instant::now() >= until && pictures.iter().any(Option::is_none);
             for (src, picture) in sources.into_iter().zip(pictures) {
-                let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
-                decoded_bytes += picture.rgba.len();
+                let Some(picture) = picture else { continue; };
                 dimensions.insert(src.clone(), picture.size);
                 images.insert(src, picture);
             }
@@ -599,13 +665,14 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((Self { id, doc, address, home, password_fields, images, dimensions, session: Default::default() }, late))
+        let base = base.map_or_else(|| address.clone(), Into::into);
+        Ok((Self { id, doc, address, base, home, password_fields, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self {
         Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
     }
     fn error(address: &str) -> Self {
-        Self::new("<img src='marder:logo' width='64' alt='Marder'><h1>Seite nicht erreichbar</h1><p>Die HTTPS-Verbindung konnte nicht hergestellt werden.</p><p><a href='marder:home'>Zur Startseite</a></p>",
+        Self::new("<img src='marder:logo' width='64' alt='Marder'><h1>Seite nicht erreichbar</h1><p>Die Seite konnte nicht geladen werden.</p><p><a href='marder:home'>Zur Startseite</a></p>",
             address.into(), false).unwrap()
     }
     fn title(&self) -> String {
@@ -710,7 +777,9 @@ fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, h);
     c.round_rect(x, y, width, 120, 12, 0x281a2b, 255);
     c.text(font, (x + 16) as f32, (y + 10) as f32, 18, "Datei herunterladen?", 0xffe6c6);
-    let name: String = name.chars().take((width as usize / 10).saturating_sub(3)).collect();
+    // The end of the name says what kind of file it is
+    let (letters, most) = (name.chars().collect::<Vec<_>>(), (width as usize / 10).saturating_sub(3).max(20));
+    let name: String = if letters.len() <= most { name.clone() } else { letters[..most - 15].iter().chain(&['.'; 3]).chain(&letters[letters.len() - 12..]).collect() };
     let host = Url::parse(address).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
     let host: String = host.chars().take((width as usize / 10).saturating_sub(3)).collect();
     c.text(font, (x + 16) as f32, (y + 38) as f32, 15, &name, 0xf6e8d8);
@@ -1228,7 +1297,7 @@ fn run() -> Result<(), String> {
                         None => browser.link(&link),
                     }
                     dirty = true;
-                } else if browser.editor.focused && y >= CHROME as f32 { browser.editor.focused = false; browser.form_edit = None; dirty = true; }
+                } else if browser.editor.focused && y >= CHROME as f32 { browser.save_form_edit(); browser.editor.focused = false; dirty = true; }
             }
         }
         pressed = down;
@@ -1286,10 +1355,28 @@ mod tests {
             assert!(https(url).is_err());
         }
     }
-    #[test] fn stylesheet_origin_is_checked_before_network_access() {
-        let origin = https("https://example.org/page").unwrap();
-        assert_eq!(fetch_scoped("https://other.invalid/style.css", Some(&origin), 1024, Instant::now() + LOAD_TIMEOUT),
-            Err("Cross-origin resource blocked".into()));
+    #[test] fn only_html_becomes_a_page_with_scripts() {
+        for (kind, attached, want) in [("text/html", false, Shown::Html), ("", false, Shown::Html), ("text/plain", false, Shown::Text), ("application/json", false, Shown::Text),
+            ("application/atom+xml", false, Shown::Text), ("image/svg+xml", false, Shown::Picture), ("application/octet-stream", false, Shown::File), ("text/html", true, Shown::File)] {
+            assert_eq!(shown_as(kind, attached), want, "{kind}");
+        }
+        assert_eq!(escaped("<script a=\"&\">"), "&lt;script a=&quot;&amp;&quot;&gt;");
+    }
+    #[test] fn sheets_without_an_end_are_fast() {
+        let base = https("https://example.org/a.css").unwrap();
+        let start = Instant::now();
+        assert!(complete_addresses(&"url(".repeat(500_000), &base).len() >= 2_000_000);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // A sheet that names itself comes to an end
+        let left = std::sync::atomic::AtomicUsize::new(SHEET_BUDGET);
+        let whole = whole_sheet(&"@import 'a.css';".repeat(16), &base, 0, &|_| spend(&left, "@import 'a.css';".repeat(16) + &"a".repeat(1 << 20)));
+        assert!(whole.len() < 2 * SHEET_BUDGET);
+    }
+    #[test] fn links_count_from_the_base_of_the_page() {
+        let base = |html: &str| Page::new(html, "https://example.org/a/b".into(), false).unwrap().base;
+        assert_eq!(base("<head><base href='/app/'></head><p>x"), "https://example.org/app/");
+        assert_eq!(base("<head><base href='javascript:x'></head><p>x"), "https://example.org/a/b");
+        assert_eq!(base("<p>x"), "https://example.org/a/b");
     }
     #[test] fn deadline_bounds_blocking_work() {
         let result = bounded(Duration::from_millis(20), || {

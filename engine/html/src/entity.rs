@@ -3,7 +3,11 @@
 /// Older names also count without the semicolon.
 const SHORT: [&str; 8] = ["nbsp", "copy", "quot", "amp", "reg", "lt", "gt", "shy"];
 
-pub(crate) fn entities(text: &str) -> String {
+pub(crate) fn entities(text: &str) -> String { decoded(text, false) }
+/// In attributes a short name inside of a word stays, or `?a=1&region=2` would lose its beginning.
+pub(crate) fn attribute_entities(text: &str) -> String { decoded(text, true) }
+
+fn decoded(text: &str, attribute: bool) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find('&') {
@@ -12,7 +16,7 @@ pub(crate) fn entities(text: &str) -> String {
         let end = rest.bytes().take(32).position(|c| !c.is_ascii_alphanumeric() && c != b'#').unwrap_or(rest.len().min(32));
         let closed = rest.as_bytes().get(end) == Some(&b';');
         let found = decode(&rest[..end], closed).map(|c| (c, end + usize::from(closed)))
-            .or_else(|| SHORT.iter().find(|n| rest.starts_with(**n)).and_then(|n| decode(n, true).map(|c| (c, n.len()))));
+            .or_else(|| SHORT.iter().find(|n| rest.strip_prefix(**n).is_some_and(|after| !attribute || !after.starts_with(|c: char| c == '=' || c.is_ascii_alphanumeric()))).and_then(|n| decode(n, true).map(|c| (c, n.len()))));
         if let Some((c, n)) = found { result.push(c); rest = &rest[n..]; } else { result.push('&'); }
     }
     result.push_str(rest);
@@ -77,5 +81,9 @@ mod tests {
         assert!(NAMES.windows(2).all(|w| w[0].0 < w[1].0));
         for (text, want) in [("&auml;&Uuml;&szlig;", "äÜß"), ("&#150;&#0;", "\u{2013}\u{fffd}"), ("&copy 2026 &notit;", "© 2026 &notit;"), ("a&b=c&lt", "a&b=c<"), ("&#;&#x;&;&", "&#;&#x;&;&"),
             ("&alpha;&rarr;", "α→"), ("&ä;", "&ä;")] { assert_eq!(entities(text), want, "{text}"); }
+    }
+    #[test] fn addresses_keep_their_names() {
+        assert_eq!(attribute_entities("/s?q=x&region=de&copy=1&lt=2&amp;a=3&copy;"), "/s?q=x&region=de&copy=1&lt=2&a=3©");
+        assert_eq!(entities("&copy2020"), "©2020");
     }
 }

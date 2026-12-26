@@ -70,6 +70,23 @@ impl Form {
     }
 }
 
+/// A field whose value is its content. It is sent, but cannot be changed yet.
+fn written(tag: &str, attrs: &[(String, String)], children: &[Node]) -> Option<FormData> {
+    fn all_text(nodes: &[Node]) -> String { nodes.iter().map(|n| match n { Node::Text(t) => t.clone(), Node::Element { children, .. } => all_text(children) }).collect() }
+    fn options<'a>(nodes: &'a [Node], out: &mut Vec<(&'a [(String, String)], &'a [Node])>) {
+        for node in nodes { if let Node::Element { tag, attrs, children, .. } = node { if tag == "option" { out.push((attrs, children)); } else { options(children, out); } } }
+    }
+    fn get<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> { attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()) }
+    let name = get(attrs, "name").filter(|n| !n.is_empty() && get(attrs, "disabled").is_none())?;
+    let value = if tag == "textarea" { all_text(children) } else {
+        let mut all = Vec::new();
+        options(children, &mut all);
+        let (attrs, inside) = all.iter().find(|(a, _)| get(a, "selected").is_some()).or(if get(attrs, "multiple").is_some() { None } else { all.first() })?;
+        get(attrs, "value").map_or_else(|| all_text(inside).split_whitespace().collect::<Vec<_>>().join(" "), str::to_owned)
+    };
+    Some(FormData { id: usize::MAX, action: String::new(), method: String::new(), name: name.to_owned(), value, kind: "hidden".into() })
+}
+
 impl Document {
     pub fn set_field_value(&mut self, id: usize, value: &str) -> bool {
         fn update(nodes: &mut [Node], id: usize, value: &str) -> bool {
@@ -110,12 +127,17 @@ impl Document {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
             for node in nodes {
                 if out.len() >= 128 { break; }
-                if let Node::Element { tag, control, children, .. } = node {
+                if let Node::Element { tag, control, attrs, children, .. } = node {
                     if tag == "form" { continue; }
+                    if matches!(tag.as_str(), "select" | "textarea") { out.extend(written(tag, attrs, children)); continue; }
                     if matches!(tag.as_str(), "input" | "button") {
                         if let Some(c) = control {
                             if (!c.name.is_empty() || c.kind == "submit") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
                                 out.push(c.clone());
+                            }
+                            let get = |name: &str| attrs.iter().find(|(n, _)| n == name);
+                            if !c.name.is_empty() && matches!(c.kind.as_str(), "checkbox" | "radio") && get("checked").is_some() {
+                                out.push(FormData { kind: "hidden".into(), value: if get("value").is_some() { c.value.clone() } else { "on".into() }, ..c.clone() });
                             }
                         }
                     }
@@ -163,7 +185,7 @@ fn others(attrs: &str) -> Vec<(String, String)> {
     each_attribute(attrs, |name, value| {
         let name = name.to_ascii_lowercase();
         if !matches!(name.as_str(), "id" | "class" | "style" | "srcset" | "data-src" | "data-srcset") && !name.starts_with("on") && !(matches!(name.as_str(), "href" | "src") && value.len() > 300)
-            && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value).chars().take(256).collect())); }
+            && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, attribute_entities(value).chars().take(256).collect())); }
         out.len() >= 32
     });
     out
@@ -171,7 +193,7 @@ fn others(attrs: &str) -> Vec<(String, String)> {
 
 fn attribute(attrs: &str, wanted: &str) -> Option<String> {
     let mut found = None;
-    each_attribute(attrs, |name, value| { let hit = name.eq_ignore_ascii_case(wanted); if hit { found = Some(entities(value)); } hit });
+    each_attribute(attrs, |name, value| { let hit = name.eq_ignore_ascii_case(wanted); if hit { found = Some(attribute_entities(value)); } hit });
     found
 }
 
@@ -341,7 +363,7 @@ fn all_attributes(attrs: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     each_attribute(attrs, |name, value| {
         let name = name.to_ascii_lowercase();
-        if !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value))); }
+        if !out.iter().any(|(n, _)| *n == name) { out.push((name, attribute_entities(value))); }
         out.len() >= 256
     });
     out
@@ -447,7 +469,8 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
         }
         // What the page cannot show without scripts and other formats
         if whole && is_opaque(&tag) {
-            let end = if raw.ends_with('/') { Some(0) } else { find_end(rest, &tag) };
+            let end = if raw.ends_with('/') { Some(0) } else if endless.contains(&tag) { None } else { find_end(rest, &tag) };
+            if end.is_none() && !endless.contains(&tag) { endless.push(tag.clone()); }
             let text = &rest[..end.unwrap_or(if matches!(tag.as_str(), "script" | "style") { rest.len() } else { 0 })];
             stack.last_mut().unwrap().children.push(Node::Element { tag: tag.clone(), href: None, id: None, class: None, style: None, image: None, control: None,
                 attrs: all_attributes(attrs), children: if text.is_empty() { vec![] } else { vec![Node::Text(text.to_owned())] } });
@@ -518,7 +541,9 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
                 name: attribute(attrs, "name").unwrap_or_default(),
                 value: attribute(attrs, "value").unwrap_or_default(),
                 kind: if attribute(attrs, "disabled").is_some() { "disabled".into() } else {
-                    attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase()
+                    let kind = attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase();
+                    // Fields for mail addresses, numbers and everything unknown are for text
+                    if tag != "input" || matches!(kind.as_str(), "text" | "search" | "password" | "hidden" | "submit" | "button" | "reset" | "checkbox" | "radio" | "file" | "image" | "range" | "color") { kind } else { "text".into() }
                 },
             })
         } else { None };
@@ -604,6 +629,16 @@ mod tests {
         assert_eq!(forms[0].action, "/search");
         assert_eq!(forms[0].method, "get");
         assert_eq!(forms[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["q", "lang", "go"]);
+    }
+    #[test] fn forms_send_all_of_their_fields() {
+        let form = parse("<form><input type=email name=mail value=a@b><input type=checkbox name=yes checked><input type=checkbox name=no><input type=radio name=r value=2 checked>\
+            <select name=s><option value=1>One<option value=2 selected>Two</select><select name=t><option>First one<option>Second</select><textarea name=text>Some words</textarea><textarea name=off disabled>x</textarea><button>Go</button></form>").unwrap().forms().remove(0);
+        assert_eq!(form.get_query(&[(0, "c@d".into())], None).as_deref(), Some("mail=c%40d&yes=on&r=2&s=2&t=First+one&text=Some+words"));
+    }
+    #[test] fn many_drawings_without_an_end_are_fast_for_scripts() {
+        let start = std::time::Instant::now();
+        assert!(parse_whole(&"<svg>".repeat(100_000)).is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
     #[test] fn parses_links_and_entities() {
         let d = parse("<P>A &amp; B <a HREF='https://x/?a=1&amp;b=2'>go</a></P>").unwrap();

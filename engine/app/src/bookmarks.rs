@@ -22,28 +22,31 @@ fn parse(text: &str) -> Vec<String> {
     list
 }
 
-pub fn list() -> Vec<String> {
-    let Some(path) = path() else { return Vec::new(); };
-    let Ok(file) = fs::File::open(path) else { return Vec::new(); };
+fn list() -> Result<Vec<String>, String> {
+    let file = match fs::File::open(path().ok_or("Der Ordner für Lesezeichen fehlt")?) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        file => file.map_err(|_| "Die Lesezeichen sind nicht lesbar")?,
+    };
     let mut text = String::new();
     use std::io::Read;
-    if file.take(256 * 1024).read_to_string(&mut text).is_err() { return Vec::new(); }
-    parse(&text)
+    file.take(256 * 1024).read_to_string(&mut text).map_err(|_| "Die Lesezeichen sind nicht lesbar")?;
+    Ok(parse(&text))
 }
 
 pub fn toggle(address: &str) -> Result<bool, String> {
-    let address = valid(address).ok_or("Only HTTPS pages can be bookmarked")?;
-    let path = path().ok_or("Bookmark folder is unavailable")?;
-    let mut list = list();
+    let address = valid(address).ok_or("Nur Seiten mit HTTPS können Lesezeichen sein")?;
+    let path = path().ok_or("Der Ordner für Lesezeichen fehlt")?;
+    let mut list = list()?;
     let added = if let Some(i) = list.iter().position(|a| a == &address) { list.remove(i); false }
-        else { if list.len() >= 100 { return Err("Bookmark limit reached".into()); } list.push(address); true };
-    fs::create_dir_all(path.parent().ok_or("Invalid bookmark folder")?).map_err(|_| "Could not create bookmark folder")?;
-    fs::write(path, list.join("\n")).map_err(|_| "Could not save bookmarks")?;
+        else { if list.len() >= 100 { return Err("Mehr als 100 Lesezeichen gehen nicht".into()); } list.push(address); true };
+    fs::create_dir_all(path.parent().ok_or("Der Ordner für Lesezeichen fehlt")?).map_err(|_| "Der Ordner für Lesezeichen fehlt")?;
+    let new = path.with_extension("new");
+    fs::write(&new, list.join("\n")).and_then(|_| fs::rename(&new, &path)).map_err(|_| "Die Lesezeichen konnten nicht gespeichert werden")?;
     Ok(added)
 }
 
 pub fn home_links() -> String {
-    let list = list();
+    let list = list().unwrap_or_default();
     if list.is_empty() { return String::new(); }
     let mut html = String::from("<h2>Lesezeichen</h2><ul>");
     for address in list {

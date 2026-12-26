@@ -191,7 +191,7 @@ impl<'a> Builder<'_, 'a> {
                             "br" => Some(Kind::Break),
                             "img" | "svg" => image.as_ref().map(Kind::Image),
                             "button" => Some(Kind::Element),
-                            "input" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), children).map(|label| {
+                            "input" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), get("checked").is_some(), children).map(|label| {
                                 let target = get("marder-click").map(str::to_owned).or_else(|| control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id)));
                                 Kind::Field(label, target)
                             }),
@@ -213,12 +213,12 @@ impl<'a> Builder<'_, 'a> {
                                 }
                                 if let Some(n) = get("value").and_then(|v| v.parse().ok()) { number = n; }
                                 item.marker = Some(if numbered { format!("{number}.") } else { "•".into() });
-                                number += 1;
+                                number = number.saturating_add(1);
                             }
                             if let Some(e) = folded.filter(|_| s.list_marker && matches!(s.display, Display::Block)) {
                                 item.style.padding.left += s.size;
                                 s.padding.left += s.size;
-                                item.marker = Some(if e.attrs.iter().any(|(n, _)| n == "open") { "–".into() } else { "+".into() });
+                                item.marker = Some(if e.attrs.iter().any(|(n, _)| n == "open") { "-".into() } else { "+".into() });
                             }
                             item.areas = self.sheet.areas(&s);
                             if matches!(item.kind, Kind::Element) {
@@ -263,7 +263,7 @@ fn as_box(s: &mut Style, in_row: bool) {
 }
 
 /// The text on a control. None is for the ones that are not to be seen.
-fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str>, children: &[Node]) -> Option<String> {
+fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str>, checked: bool, children: &[Node]) -> Option<String> {
     fn text(nodes: &[Node], out: &mut String) {
         for node in nodes { match node { Node::Text(t) => out.push_str(t), Node::Element { children, .. } => text(children, out) } }
     }
@@ -272,15 +272,15 @@ fn control_label(tag: &str, control: Option<&FormData>, placeholder: Option<&str
     let inside = inside.split_whitespace().collect::<Vec<_>>().join(" ");
     let kind = control.map_or("", |c| c.kind.as_str());
     let value = control.map_or("", |c| c.value.as_str());
-    let shown = |other: &str| if value.is_empty() { placeholder.unwrap_or(other).to_owned() } else { value.to_owned() };
     match (tag, kind) {
         ("select", _) => (!inside.is_empty()).then_some(inside),
         ("textarea", _) => Some(if inside.is_empty() { placeholder.unwrap_or("").to_owned() } else { inside }),
         (_, "submit" | "button" | "reset") => Some(if value.is_empty() { "OK".into() } else { value.to_owned() }),
-        (_, "checkbox" | "radio") => Some("☐".into()),
+        (_, "checkbox") => Some(if checked { "☑" } else { "☐" }.into()),
+        (_, "radio") => Some(if checked { "●" } else { "○" }.into()),
         (_, "hidden" | "image" | "file" | "range" | "color") => None,
         (_, "password") => Some(placeholder.unwrap_or("").to_owned()),
-        _ => Some(shown("")),
+        _ => Some(if value.is_empty() { placeholder.unwrap_or("") } else { value }.to_owned()),
     }
 }
 
@@ -739,8 +739,9 @@ impl Flow<'_> {
                 let shade = self.shade(s);
                 if s.background.is_some() || shade > 0 { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background.map(|c| s.ink(c)), border: s.border, border_color: s.ink(s.border_color), borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0, shade }); }
                 let room = (outer - frame[1] - frame[3]).max(1.0);
-                let mut text = label.clone();
-                while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
+                let ends: Vec<usize> = label.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+                let fit = ends.partition_point(|&end| self.measure(&label[..end], s) <= room + 0.5).max(1);
+                let text = ends.get(fit - 1).map_or("", |&end| &label[..end]).to_owned();
                 let w = self.measure(&text, s);
                 let x = s.margin.left + frame[3] + if s.text_align == TextAlign::Center { ((room - w) / 2.0).max(0.0) } else { 0.0 };
                 self.result.runs.push(Run { x, y: down, size: s.size.round() as usize, text, color: s.ink(s.color), family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
