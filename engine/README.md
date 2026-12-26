@@ -40,7 +40,7 @@ The current response from example.org contains its title in the document head an
 
 The engine reads style elements, inline declarations and up to eight same-origin HTTPS stylesheets. Linked stylesheets in local files are skipped. The combined stylesheet limit is 64 KiB. Type, class, ID and descendant selectors support source order, specificity and `!important`. Text color, font size, generic font families, weight and line height inherit. Block and inline layout support margins, padding, solid borders, background colors and visibility through `display: none`.
 
-Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, positioning, margin collapsing or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
+Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, margin collapsing or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
 
 The home background photographs are user-provided Marder images. They are selected by local time. The home snapshot uses the same software renderer as the window. Screen capture does not verify the native window itself.
 
@@ -55,3 +55,9 @@ Open `flex-example.html` with `--file` to see the sample. Use `--snapshot-file f
 Grid containers support automatic row placement with up to 12 explicit columns and 512 visible items. Column tracks accept pixels, em, rem, percentages, fractions and simple `repeat(n, track)`. Row and column gaps can be set independently. Item alignment supports start, center and end. Row spans, explicit placement, intrinsic sizing, implicit column tracks and subgrid are not implemented.
 
 Open `grid-example.html` with `--file` or use `--snapshot-file grid-example.html PATH.png` to render it. Snapshot paths ending in `.png` use PNG encoding. Other paths use binary PPM.
+
+## Positioning
+
+Relative positioning shifts painted content without changing its place in the document flow. Absolute positioning removes an element from the flow and uses the nearest positioned ancestor for top, left and right offsets. Widths accept pixels or percentages. Offsets accept pixels, em and rem, including negative values.
+
+Bottom offsets are supported for relative positioning only. Fixed and sticky positioning, stacking contexts, z-index and percentage offsets remain unimplemented. Inline containing blocks are approximated. Open `position-example.html` with `--file` to view the sample.

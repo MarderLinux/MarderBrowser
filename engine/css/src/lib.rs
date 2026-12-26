@@ -11,6 +11,8 @@ pub enum Width { Pixels(f32), Percent(f32) }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Track { Pixels(f32), Percent(f32), Fraction(f32) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position { Static, Relative, Absolute }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family { Sans, Serif, Mono }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -36,6 +38,7 @@ pub struct Style {
     pub justify: Align, pub align: Align,
     pub columns: [Track; 12], pub column_count: usize,
     pub row_gap: Option<f32>, pub column_gap: Option<f32>,
+    pub position: Position, pub offsets: [Option<f32>; 4],
 }
 impl Default for Style {
     fn default() -> Self {
@@ -43,7 +46,8 @@ impl Default for Style {
             family: Family::Sans, bold: false, line_height: 1.45, margin: Edges::default(),
             padding: Edges::default(), border: 0.0, border_color: 0xf2e9e3,
             width: None, gap: 0.0, direction: Direction::Row, justify: Align::Start, align: Align::Start,
-            columns: [Track::Fraction(1.0); 12], column_count: 0, row_gap: None, column_gap: None }
+            columns: [Track::Fraction(1.0); 12], column_count: 0, row_gap: None, column_gap: None,
+            position: Position::Static, offsets: [None; 4] }
     }
 }
 
@@ -227,6 +231,16 @@ fn length(v: &str, em: f32) -> Option<f32> {
     n.is_finite().then_some(n.clamp(0.0, 128.0))
 }
 
+fn position_length(value: &str, em: f32) -> Option<f32> {
+    let value = value.trim();
+    let (number, factor) = if let Some(n) = value.strip_suffix("rem") { (n, 19.0) }
+        else if let Some(n) = value.strip_suffix("em") { (n, em) }
+        else if let Some(n) = value.strip_suffix("px") { (n, 1.0) }
+        else if value == "0" { (value, 1.0) } else { return None; };
+    let n = number.parse::<f32>().ok()? * factor;
+    n.is_finite().then_some(n.clamp(-4096.0, 4096.0))
+}
+
 fn alignment(value: &str) -> Option<Align> {
     Some(match value {
         "start" | "flex-start" | "normal" | "stretch" => Align::Start,
@@ -305,7 +319,16 @@ fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
             if v == "auto" { s.width = None; }
             else if let Some(n) = v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).filter(|n| n.is_finite()) {
                 s.width = Some(Width::Percent(n.clamp(0.0, 100.0)));
-            } else if let Some(n) = length(&v, s.size) { s.width = Some(Width::Pixels(n)); }
+            } else if let Some(n) = position_length(&v, s.size).filter(|n| *n >= 0.0) { s.width = Some(Width::Pixels(n)); }
+        }
+        "position" => match v.as_str() {
+            "static" => s.position = Position::Static, "relative" => s.position = Position::Relative,
+            "absolute" => s.position = Position::Absolute, _ => {}
+        },
+        "top" | "right" | "bottom" | "left" => {
+            let i = match name { "top" => 0, "right" => 1, "bottom" => 2, _ => 3 };
+            if v == "auto" { s.offsets[i] = None; }
+            else if let Some(n) = position_length(&v, s.size) { s.offsets[i] = Some(n); }
         }
         "gap" => if let Some(n) = length(&v, s.size) { s.gap = n; s.row_gap = None; s.column_gap = None; },
         "column-gap" => if let Some(n) = length(&v, s.size) { s.column_gap = Some(n); },

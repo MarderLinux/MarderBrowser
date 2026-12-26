@@ -1,5 +1,5 @@
 use crate::Typeface;
-use marder_css::{Align, Direction, Display, Element, Family, Style, Stylesheet, Track, Width};
+use marder_css::{Align, Direction, Display, Element, Family, Position, Style, Stylesheet, Track, Width};
 use marder_html::{Document, ImageInfo, Node, StyleSource};
 use std::collections::HashMap;
 
@@ -27,18 +27,63 @@ struct Flow<'a> {
     font: &'a Typeface, sheet: Stylesheet, left: f32, right: f32,
     images: &'a HashMap<String, (u32, u32)>,
     x: f32, y: f32, line: f32, space: bool, result: Layout,
+    containing: (f32, f32, f32),
 }
 
 impl Flow<'_> {
+    fn mark(&self) -> (usize, usize, usize) {
+        (self.result.runs.len(), self.result.boxes.len(), self.result.images.len())
+    }
+
+    fn shift(&mut self, start: (usize, usize, usize), dx: f32, dy: f32) {
+        for r in &mut self.result.runs[start.0..] { r.x += dx; r.y += dy; }
+        for b in &mut self.result.boxes[start.1..] { b.x += dx; b.y += dy; }
+        for i in &mut self.result.images[start.2..] { i.x += dx; i.y += dy; }
+    }
+
+    fn absolute<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
+        href: Option<&'a str>, s: Style) {
+        let saved = (self.left, self.right, self.x, self.y, self.line, self.space, self.containing);
+        let (cx, cy, cw) = self.containing;
+        let [top, right, _, left] = s.offsets;
+        let width = match s.width {
+            Some(Width::Pixels(n)) => n,
+            Some(Width::Percent(n)) => cw * n / 100.0,
+            None => (cw - left.unwrap_or(0.0) - right.unwrap_or(0.0)).max(1.0),
+        };
+        let x = cx + left.unwrap_or_else(|| right.map_or(0.0, |r| cw - r - width));
+        self.left = x; self.right = x + width.max(1.0); self.x = x;
+        self.y = cy + top.unwrap_or(0.0); self.line = 0.0; self.space = false;
+        self.visit_positioned(node, ancestors, parent, href, None, true, true);
+        (self.left, self.right, self.x, self.y, self.line, self.space, self.containing) = saved;
+    }
+
+    fn in_flow<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>,
+        parent: Style, href: Option<&'a str>) -> Vec<&'a Node> {
+        let mut items = Vec::new();
+        for node in children {
+            if items.len() >= 512 { break; }
+            match node {
+                Node::Text(t) if t.trim().is_empty() => continue,
+                Node::Element { tag, id, class, style, .. } => {
+                    let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
+                    let s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
+                    if s.display == Display::None { continue; }
+                    if s.position == Position::Absolute {
+                        self.absolute(node, ancestors, parent, href, s);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            items.push(node);
+        }
+        items
+    }
+
     fn grid<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
         href: Option<&'a str>) {
-        let items: Vec<_> = children.iter().filter(|n| match n {
-            Node::Text(t) => !t.trim().is_empty(),
-            Node::Element { tag, id, class, style, .. } => {
-                let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
-                self.sheet.compute(&element, ancestors, style.as_deref(), s).display != Display::None
-            }
-        }).take(512).collect();
+        let items = self.in_flow(children, ancestors, s, href);
         if items.is_empty() { return; }
         let (left, right) = (self.left, self.right);
         let count = s.column_count.max(1);
@@ -93,13 +138,8 @@ impl Flow<'_> {
 
     fn flex<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
         href: Option<&'a str>) {
-        let items: Vec<_> = children.iter().filter(|n| match n {
-            Node::Text(t) => !t.trim().is_empty(),
-            Node::Element { tag, id, class, style, .. } => {
-                let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
-                self.sheet.compute(&element, ancestors, style.as_deref(), s).display != Display::None
-            }
-        }).take(128).collect();
+        let mut items = self.in_flow(children, ancestors, s, href);
+        items.truncate(128);
         if items.is_empty() { return; }
         let (left, right) = (self.left, self.right);
         if s.direction == Direction::Column {
@@ -244,15 +284,38 @@ impl Flow<'_> {
 
     fn visit_as<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
         href: Option<&'a str>, decoration: Option<Style>, flex_item: bool) {
+        self.visit_positioned(node, ancestors, parent, href, decoration, flex_item, false);
+    }
+
+    fn visit_positioned<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
+        href: Option<&'a str>, decoration: Option<Style>, flex_item: bool, placed: bool) {
         match node {
             Node::Text(text) => self.text(text, parent, href, decoration),
             Node::Element { tag, id, class, style, href: link, image, children } => {
                 let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
                 let mut s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
                 if s.display == Display::None { return; }
-                if flex_item && s.display == Display::Inline { s.display = Display::Block; }
+                if s.position == Position::Absolute && !placed {
+                    self.absolute(node, ancestors, parent, href, s);
+                    return;
+                }
                 if tag == "br" { self.newline(); return; }
-                if tag == "img" { self.image(image.as_ref(), s, href); return; }
+                if tag == "img" {
+                    let start = self.mark();
+                    self.image(image.as_ref(), s, href);
+                    if s.position == Position::Relative {
+                        let [top, right, bottom, left] = s.offsets;
+                        self.shift(start, left.unwrap_or_else(|| -right.unwrap_or(0.0)),
+                            top.unwrap_or_else(|| -bottom.unwrap_or(0.0)));
+                    }
+                    return;
+                }
+                let start = self.mark();
+                let containing = self.containing;
+                if s.position == Position::Relative || s.position == Position::Absolute {
+                    self.containing = (self.x, self.y, (self.right - self.x).max(1.0));
+                }
+                if flex_item && s.display == Display::Inline { s.display = Display::Block; }
                 let href = if tag == "a" { link.as_deref() } else { href };
                 ancestors.push(element);
                 if matches!(s.display, Display::Block | Display::Flex | Display::Grid) {
@@ -269,6 +332,9 @@ impl Flow<'_> {
                             None => available,
                         }
                     };
+                    if s.position == Position::Relative || s.position == Position::Absolute {
+                        self.containing = (bx, by, bw);
+                    }
                     let box_index = self.result.boxes.len();
                     self.result.boxes.push(BoxPaint { x: bx, y: by, width: bw, height: 0.0,
                         background: s.background, border: s.border, border_color: s.border_color });
@@ -300,6 +366,13 @@ impl Flow<'_> {
                     self.x += s.margin.right;
                 }
                 ancestors.pop();
+                self.containing = containing;
+                if s.position == Position::Relative {
+                    let [top, right, bottom, left] = s.offsets;
+                    let dx = left.unwrap_or_else(|| -right.unwrap_or(0.0));
+                    let dy = top.unwrap_or_else(|| -bottom.unwrap_or(0.0));
+                    self.shift(start, dx, dy);
+                }
             }
         }
     }
@@ -314,7 +387,8 @@ pub fn layout_with_images(doc: &Document, width: f32, font: &Typeface, images: &
         StyleSource::Inline(css) => Some(css.clone()), StyleSource::Link(_) => None,
     }).collect();
     let mut flow = Flow { font, images, sheet: Stylesheet::parse(&sheets), left: 0.0, right: width.max(40.0),
-        x: 0.0, y: 0.0, line: 0.0, space: false, result: Layout::default() };
+        x: 0.0, y: 0.0, line: 0.0, space: false, result: Layout::default(),
+        containing: (0.0, 0.0, width.max(40.0)) };
     for node in &doc.children { flow.visit(node, &mut Vec::new(), Style::default(), None, None); }
     flow.result.height = flow.y + flow.line;
     flow.result
@@ -377,5 +451,22 @@ mod tests {
         assert!(run("D").y - run("A").y >= 39.0);
         assert!(run("E").y > run("D").y);
         assert!(!l.runs.iter().any(|r| r.text == "Hidden"));
+    }
+    #[test] fn positioned_elements_use_the_nearest_container() {
+        let doc = marder_html::parse("<style>.outer {position:relative; margin:20px; padding:10px} .abs {position:absolute; left:15px; top:12px; width:120px} .shift {position:relative; left:7px; top:-5px}</style><div class='outer'><div class='abs'>Overlay</div><p>Normal</p><p class='shift'>Shift</p><p>After</p></div>").unwrap();
+        let l = layout(&doc, 300.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!((run("Overlay").x, run("Overlay").y), (35.0, 32.0));
+        assert_eq!(run("Normal").x, 30.0);
+        assert_eq!(run("Shift").x, 37.0);
+        assert!(run("After").y > run("Shift").y + 5.0);
+    }
+    #[test] fn absolute_items_do_not_take_grid_cells() {
+        let doc = marder_html::parse("<style>.grid {position:relative; display:grid;grid-template-columns:repeat(2,1fr)} .abs {position:absolute;right:0;top:0;width:100px}</style><div class='grid'><div>A</div><div class='abs'>Overlay</div><div>B</div></div>").unwrap();
+        let l = layout(&doc, 200.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!(run("Overlay").x, 100.0);
+        assert_eq!(run("B").x, 100.0);
+        assert_eq!(run("A").y, run("B").y);
     }
 }
