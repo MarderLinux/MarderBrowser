@@ -775,6 +775,26 @@ fn run() -> Result<(), String> {
             scene.draw(&mut browser, &font);
             return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
+        // How long a page takes to load, to be laid out and to be painted while scrolling
+        [flag, url] if flag == "--time-url" => {
+            let (font, start) = (font(), Instant::now());
+            let mut browser = Browser::new(bounded_load(url.clone())?);
+            let loaded = start.elapsed();
+            let mut scene = Scene::new(1400, 900);
+            let start = Instant::now();
+            scene.draw(&mut browser, &font);
+            let first = start.elapsed();
+            let mut frames = Vec::new();
+            for i in 1..=40 {
+                browser.tab_mut().entry_mut().scroll = i as f32 * 60.0;
+                let start = Instant::now();
+                scene.draw(&mut browser, &font);
+                frames.push(start.elapsed());
+            }
+            frames.sort();
+            println!("load {loaded:.0?}, first picture {first:.1?}, scrolling {:.1?} in the middle, {:.1?} at most", frames[20], frames[39]);
+            return Ok(());
+        }
         [flag, path] if flag == "--snapshot-browser" => {
             let page = Page::new(include_str!("../../browser-example.html"), "marder:demo".into(), false)?;
             return snapshot(page, path, true);
@@ -905,6 +925,8 @@ fn run() -> Result<(), String> {
             let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32)).max(0.0);
             wheel_target = Some((tab, (base - dy * 64.0).clamp(0.0, max)));
         }
+        // Smooth while something moves, and little work when nothing does
+        window.set_target_fps(if wheel_target.is_some() || dragging { 60 } else { 30 });
         if let Some((tab, target)) = wheel_target {
             if browser.tab().id != tab || dragging { wheel_target = None; }
             else {

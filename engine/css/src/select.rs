@@ -181,6 +181,10 @@ impl Compound {
             })
     }
 
+    /// An attribute that an element needs to fit.
+    pub fn attribute(&self) -> Option<&str> {
+        self.tests.iter().find_map(|t| match t { Test::Attribute(key, ..) if key != "id" && key != "class" => Some(key.as_str()), _ => None })
+    }
     fn possible(&self) -> bool { !self.tests.iter().any(|t| matches!(t, Test::Never)) }
 }
 
