@@ -74,6 +74,8 @@ pub struct Style {
     pub grid_areas: u16,
     /// What does not fit into the box is not to be seen
     pub cut: bool,
+    /// Rows and grids that stand in a line of text
+    pub inline: bool,
     /// The number of the text for `Stylesheet::text`, 0 when there is no `content`
     pub content: u16,
     /// `z-index`
@@ -98,7 +100,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
     }
 }
 impl Style {
@@ -651,16 +653,16 @@ impl Setter<'_> {
                 });
                 if let Some(c) = plain.or_else(gradient) { s.background = c; } else if name == "background" { s.background = None; }
             }
-            "display" => match v {
+            "display" => { s.inline = matches!(v, "inline-flex" | "inline-grid"); match v {
                 "block" | "flow-root" | "list-item" | "table-row" | "table-cell" | "table-caption" | "table-row-group" | "-webkit-box" => s.display = Display::Block,
                 "inline" => s.display = Display::Inline,
                 "contents" => s.display = Display::Contents,
-                "inline-block" | "inline-table" | "inline-flex" | "inline-grid" => s.display = Display::InlineBlock,
-                "flex" | "-webkit-flex" => s.display = Display::Flex,
-                "grid" => s.display = Display::Grid,
+                "inline-block" | "inline-table" => s.display = Display::InlineBlock,
+                "flex" | "-webkit-flex" | "inline-flex" => s.display = Display::Flex,
+                "grid" | "inline-grid" => s.display = Display::Grid,
                 "table" => s.display = Display::Table,
                 "none" => s.display = Display::None, _ => {}
-            },
+            } }
             "visibility" => self.hidden.invisible = matches!(v, "hidden" | "collapse"),
             "opacity" => if let Ok(n) = v.trim_end_matches('%').parse::<f32>() { self.hidden.invisible = n <= 0.01; },
             "clip" | "clip-path" => {

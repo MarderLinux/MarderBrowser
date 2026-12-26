@@ -110,7 +110,7 @@ struct Item<'a> {
 
 impl Item<'_> {
     fn is_inline(&self) -> bool {
-        !matches!(self.kind, Kind::Element) || (matches!(self.style.display, Display::Inline | Display::InlineBlock) && self.style.float == Float::None)
+        !matches!(self.kind, Kind::Element) || ((self.style.inline || matches!(self.style.display, Display::Inline | Display::InlineBlock)) && self.style.float == Float::None)
     }
     fn is_loose(&self) -> bool { self.style.position == Position::Absolute }
     fn is_blank(&self) -> bool { matches!(&self.kind, Kind::Text(t) if t.chars().all(is_space)) && !self.style.preformatted }
@@ -119,7 +119,7 @@ impl Item<'_> {
         let s = &self.style;
         if s.display != Display::Block || s.float != Float::None || self.is_loose() || s.cut || matches!(self.tag, "html" | "td" | "th" | "caption" | "button" | "fieldset") { return; }
         let frame = self.frame();
-        let fits = |c: &Item<'_>| matches!(c.kind, Kind::Element) && matches!(c.style.display, Display::Block | Display::Table | Display::Flex | Display::Grid) && c.style.float == Float::None;
+        let fits = |c: &Item<'_>| matches!(c.kind, Kind::Element) && !c.style.inline && matches!(c.style.display, Display::Block | Display::Table | Display::Flex | Display::Grid) && c.style.float == Float::None;
         let first = self.children.iter().position(|c| !c.is_blank() && !c.is_loose());
         if let Some(c) = first.map(|i| &mut self.children[i]).filter(|c| fits(c) && frame[0] == 0.0 && c.style.margin.top > 0.0 && s.margin.top >= 0.0) {
             self.style.margin.top = self.style.margin.top.max(std::mem::take(&mut c.style.margin.top));
@@ -148,7 +148,7 @@ fn breaks_anywhere(c: char) -> bool { matches!(c as u32, 0x2e80..=0x9fff | 0xac0
 
 fn has_blocks(item: &Item<'_>) -> bool {
     item.children.iter().any(|c| matches!(c.kind, Kind::Element) && !c.is_loose() && match c.style.display {
-        Display::Inline => c.style.float == Float::None && has_blocks(c), Display::InlineBlock => false, _ => c.style.float == Float::None,
+        Display::Inline => c.style.float == Float::None && has_blocks(c), Display::InlineBlock => false, _ => !c.style.inline && c.style.float == Float::None,
     })
 }
 
@@ -254,7 +254,9 @@ impl<'a> Builder<'_, 'a> {
 fn as_box(s: &mut Style, in_row: bool) {
     let free = s.position == Position::Absolute || s.float != Float::None;
     if s.position == Position::Absolute { s.float = Float::None; }
-    if (free || in_row) && matches!(s.display, Display::Inline | Display::InlineBlock) { s.display = Display::Block; }
+    if !free && !in_row { return; }
+    s.inline = false;
+    if matches!(s.display, Display::Inline | Display::InlineBlock) { s.display = Display::Block; }
 }
 
 /// The text on a control. None is for the ones that are not to be seen.
@@ -969,12 +971,21 @@ impl Flow<'_> {
 
     /// Moves a placed box inside of its row, or makes its background as high as the row.
     fn settle(&mut self, start: Mark, end: Mark, align: Align, tall: f32, height: f32, item: &Item<'_>) {
-        let down = match align { Align::Center => (tall - height) / 2.0, Align::End => tall - height, _ => 0.0 };
-        if down > 0.0 {
-            self.shift_part(start, end, 0.0, down);
-        } else if item.style.background.is_some() || item.style.border > 0.0 || item.style.borders != [0.0; 4] {
-            if let Some(b) = self.result.boxes[start.1..end.1].first_mut() { b.height += (tall - height).max(0.0); }
-        }
+        let (free, s) = (tall - height, &item.style);
+        let part = |a: Align| match a { Align::Center => free / 2.0, Align::End => free, _ => 0.0 };
+        if free <= 0.0 { return; }
+        if align != Align::Start { self.shift_part(start, end, 0.0, part(align)); return; }
+        if s.height.is_some() || matches!(item.kind, Kind::Image(_)) { return; }
+        // The box gets higher, and what is in it moves to its place there
+        let own = s.background.is_some() || s.border > 0.0 || s.borders != [0.0; 4] || s.picture > 0;
+        if own { if let Some(b) = self.result.boxes[start.1..end.1].first_mut() { b.height += free; } }
+        let down = match s.display {
+            _ if item.tag == "button" || matches!(item.kind, Kind::Field(..)) => free / 2.0,
+            Display::Flex if s.direction == Direction::Column => part(s.justify),
+            Display::Flex | Display::Grid => part(s.align),
+            _ => 0.0,
+        };
+        if down > 0.0 { self.shift_part((start.0, (start.1 + own as usize).min(end.1), start.2, start.3, start.4), end, 0.0, down); }
     }
 
     fn grid<'i, 'a>(&mut self, item: &'i Item<'a>, x: f32, top: f32, width: f32, waiting: &mut Waiting<'i, 'a>) -> f32 {
@@ -1233,6 +1244,15 @@ mod tests {
         assert_eq!(result.images.len(), 1);
         assert_eq!((result.images[0].width, result.images[0].height), (40.0, 20.0));
         assert_eq!(result.images[0].href.as_deref(), Some("https://example.org/"));
+    }
+    #[test] fn boxes_in_rows_keep_their_height_and_center_what_is_in_them() {
+        let l = page("<style>body{margin:0}.p{display:flex;height:120px}.b{background:red}</style><div class=p><a class=b style='display:inline-flex;align-items:center;height:40px'>A</a><a class=b style='display:flex;align-items:center'>B</a><button>C</button><a class=b style='display:flex;flex-direction:column;justify-content:flex-end'>D</a><a class=b>E</a></div>", 800.0);
+        let middle = |t: &str| at(&l, t).y + at(&l, t).size as f32 / 2.0;
+        assert_eq!(l.boxes[0].height, 40.0);
+        assert!((middle("A") - 20.0).abs() < 4.0 && (middle("B") - 60.0).abs() < 4.0 && (middle("C") - 60.0).abs() < 4.0 && middle("D") > 100.0 && middle("E") < 20.0, "{:?}", l.runs);
+        assert_eq!(l.boxes.iter().filter(|b| b.height == 120.0).count(), 4);
+        let l = page("<p>Text <a style='display:inline-flex;align-items:center;height:60px;background:red'><b>In</b></a> end", 800.0);
+        assert!((at(&l, "In").y + 9.0 - l.boxes[0].y - 30.0).abs() < 4.0 && at(&l, "end").x > at(&l, "In").x, "{:?}", l.runs);
     }
     #[test] fn flex_rows_distribute_space_and_align_items() {
         let doc = marder_html::parse("<style>.row {display:flex; gap:10px; align-items:center} .item {width:80px} .hidden {display:none}</style><div class='row'><div class='item'>One</div><div class='hidden'>Hidden</div><div class='item'><p>Two</p><p>More</p></div></div><p>After</p>").unwrap();
