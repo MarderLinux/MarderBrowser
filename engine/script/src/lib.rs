@@ -12,7 +12,6 @@ const SPARE_TIME: Duration = Duration::from_millis(300);
 const MAX_NODES: usize = 400_000;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 
-/// What scripts may load.
 pub struct Loader {
     /// Scripts, in the order of their addresses
     pub scripts: Arc<dyn Fn(&[Url]) -> Vec<Option<String>> + Send + Sync>,
@@ -39,7 +38,6 @@ struct Tree {
 thread_local! { static TREE: RefCell<Option<Tree>> = const { RefCell::new(None) }; static END: Cell<Option<Instant>> = const { Cell::new(None) }; }
 fn tree<T>(work: impl FnOnce(&mut Tree) -> T) -> T { TREE.with_borrow_mut(|t| work(t.as_mut().expect("scripts only run inside of a page"))) }
 
-/// Shows what scripts write at once.
 pub static LOUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Tree {
@@ -185,7 +183,6 @@ impl Tree {
     }
 }
 
-// ---- what page.js calls
 type Args<'a> = &'a [JsValue];
 type Answer = JsResult<JsValue>;
 fn error(text: &'static str) -> JsError { JsNativeError::typ().with_message(text).into() }
@@ -575,7 +572,6 @@ impl Session {
 /// How long the scripts may take after a click
 const CLICK_TIME: Duration = Duration::from_secs(3);
 
-/// How many letters a page shows.
 fn count(nodes: &[Node]) -> usize {
     nodes.iter().map(|n| match n { Node::Text(t) => t.split_whitespace().map(str::len).sum(), Node::Element { tag, .. } if is_opaque(tag) || tag == "#comment" => 0, Node::Element { children, .. } => count(children) }).sum()
 }

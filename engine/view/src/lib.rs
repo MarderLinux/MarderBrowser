@@ -112,7 +112,6 @@ impl Canvas<'_> {
             }
         }
     }
-    /// Only the edge of a box with round corners.
     #[allow(clippy::too_many_arguments)]
     pub fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, border: i32, color: u32) {
         let inside = |xx: i32, yy: i32, w: i32, h: i32, r: i32| {
@@ -305,7 +304,6 @@ impl Layout {
         out
     }
 
-    /// The link at this place of the page.
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         let inside = |clip| { let c = self.clip(clip); x >= c[0] && x < c[2] && y >= c[1] && y < c[3] };
         let run = self.runs.iter().rev().find(|r| r.href.is_some() && x >= r.x && x <= r.x + r.width && y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45 && inside(r.clip));

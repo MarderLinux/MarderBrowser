@@ -26,7 +26,6 @@ const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Larger pictures are made smaller when they are loaded
 const LARGE: u32 = 1920;
-/// The width of the bar for scrolling
 const BAR: i32 = 12;
 const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><p>Gib oben eine HTTPS-Adresse ein.</p>";
 const DAY: &[u8] = include_bytes!("../../assets/Forest.jpg");
@@ -407,7 +406,6 @@ fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec
     done.into_iter().map(|d| d.1).collect()
 }
 
-/// Resolves the escapes of an address.
 fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
@@ -593,7 +591,6 @@ struct Page {
     session: std::sync::Mutex<Option<marder_script::Session>>,
 }
 
-/// Give the renderer an empty text control for each password field.
 fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>) {
     for node in nodes {
         if let Node::Element { tag, control, attrs, children, .. } = node {
@@ -925,7 +922,6 @@ impl Scene {
         chrome::draw(&mut c, browser, font);
     }
 
-    /// Where the bar for scrolling begins and how long it is.
     fn bar(&self) -> (f32, f32) {
         let view = (self.height as f32 - CHROME as f32).max(1.0) / self.zoom;
         let screen = view * self.zoom;
@@ -940,7 +936,6 @@ impl Scene {
         self.layout.anchors.iter().find(|a| a.0 == name || a.0 == plain).map(|a| a.1)
     }
 
-    /// The link at this place of the window.
     fn link_at(&self, x: f32, y: f32, home: bool) -> Option<String> {
         if y < CHROME as f32 { return None; }
         let margin = 32.min(self.width as i32 / 12).max(8) as f32;
@@ -1405,7 +1400,6 @@ mod tests {
         let mut scene = Scene::new(400, 300);
         scene.draw(&mut browser, &Typeface::fallback());
         assert_eq!(scene.pixels[299 * 400 + 200], 0xeeeeff);
-        // The address names a place at the end of the page
         assert!(scene.scroll > 1000.0 && browser.tab().entry().scroll == scene.scroll);
         assert!(scene.link_at(12.0, CHROME as f32 + 22.0, false).is_none());
         browser.tab_mut().entry_mut().scroll = 0.0;

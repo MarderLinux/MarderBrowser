@@ -27,7 +27,7 @@ pub fn save(address: &str, name: &str) -> Result<String, String> {
     let url = crate::https(address)?;
     if filename(&url) != name { return Err("Ungültiger Dateiname".into()); }
     let folder = folder().filter(|p| p.is_dir()).ok_or("Der Ordner Downloads fehlt")?;
-    let (response, from) = crate::open(url.as_str(), crate::Want::File, std::time::Instant::now() + std::time::Duration::from_secs(3600))?;
+    let (response, from) = crate::open(url.as_str(), crate::Want::File, std::time::Instant::now() + std::time::Duration::from_secs(3600)).map_err(|_| "Der Server antwortet nicht")?;
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
     let (path, part) = (folder.join(name), folder.join(format!("{name}.part")));
     let create = |path: &PathBuf| fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_| "Die Datei gibt es schon");

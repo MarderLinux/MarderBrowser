@@ -233,7 +233,6 @@ fn end_implied(stack: &mut Vec<Frame>, tags: &[&str], limits: &[&str]) {
     }
 }
 
-/// Tags that end an open paragraph.
 fn ends_paragraph(tag: &str) -> bool {
     matches!(tag, "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "div" | "dl" | "dd" | "dt" | "fieldset" |
         "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "main" |
@@ -354,7 +353,6 @@ pub fn parse_whole(input: &str) -> Result<Document, Error> { read(input, true) }
 pub fn is_opaque(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "svg" | "iframe" | "template" | "noembed" | "noframes" | "canvas" | "audio" | "video" | "math")
 }
-/// Elements that have no content.
 pub fn is_void(tag: &str) -> bool {
     matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
 }

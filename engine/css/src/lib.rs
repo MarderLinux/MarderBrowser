@@ -21,7 +21,6 @@ pub enum Display {
     /// Only the content is there, the box itself is not
     Contents,
 }
-/// The size of a background picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fit { Natural, Cover, Contain, Size(Option<Width>, Option<Width>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +43,6 @@ pub enum Float { None, Left, Right }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges { pub top: f32, pub right: f32, pub bottom: f32, pub left: f32 }
 
-/// The largest margin or padding.
 const MAX_SPACE: f32 = 512.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +61,6 @@ pub struct Style {
     pub text_align: TextAlign, pub underline: bool, pub italic: bool, pub uppercase: bool,
     /// Spaces and line breaks stay as they are
     pub preformatted: bool, pub nowrap: bool,
-    /// Inside of a list
     pub list: bool,
     pub radius: f32, pub float: Float, pub clear: bool,
     /// Widths of the borders when they are not the same on all sides: top, right, bottom, left
@@ -85,7 +82,6 @@ pub struct Style {
     pub inline: bool,
     /// The number of the text for `Stylesheet::text`, 0 when there is no `content`
     pub content: u16,
-    /// `z-index`
     pub level: i16,
     pub min_height: Option<f32>,
     /// The number of the background picture for `Stylesheet::picture`, 0 for none
@@ -168,7 +164,6 @@ impl Query {
 
 /// The declarations of a style attribute: name, value and whether it is important.
 pub fn style_parts(text: &str) -> Vec<(String, String, bool)> { declarations(text).into_iter().map(|d| (d.name, d.value, d.important)).collect() }
-/// Whether a media query fits the window.
 pub fn media_fits(query: &str, media: Media) -> bool { sheet::applies(query, media) }
 
 /// The rows of `grid-template-areas`, every name as a number.

@@ -639,7 +639,6 @@ impl Flow<'_> {
         y
     }
 
-    /// Puts the parts of one line to their places.
     fn line<'i, 'a>(&mut self, pieces: &[Piece<'i, 'a>], decorations: &[Style], x: f32, y: f32, fits: f32, waiting: &mut Waiting<'i, 'a>) -> f32 {
         let (mut above, mut below) = (0.0f32, 0.0f32);
         let mut boxes = Vec::new();
@@ -871,7 +870,6 @@ impl Flow<'_> {
         height + s.margin.top + s.margin.bottom
     }
 
-    /// Places elements that are out of the flow.
     fn loose(&mut self, waiting: Waiting<'_, '_>, holder: Holder, height: f32) {
         for (item, x, y) in waiting {
             let s = &item.style;

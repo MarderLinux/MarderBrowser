@@ -177,19 +177,19 @@ impl Browser {
         self.reload();
     }
     pub fn request_download(&mut self, href: &str) {
-        if self.download.is_some() { self.notice = "A download is already running".into(); return; }
+        if self.download.is_some() { self.notice = "Es läuft schon ein Download".into(); return; }
         let target = Url::parse(&self.tab().entry().page.base).ok().and_then(|u| u.join(href).ok());
         let Some(target) = target.filter(|u| https(u.as_str()).is_ok()) else {
-            self.notice = "Only HTTPS downloads are supported".into(); return;
+            self.notice = "Nur Downloads mit HTTPS gehen".into(); return;
         };
         self.download_prompt = Some((target.to_string(), crate::downloads::filename(&target)));
     }
     pub fn answer_download(&mut self, accept: bool) {
         let Some((address, name)) = self.download_prompt.take() else { return; };
-        if !accept { self.notice = "Download cancelled".into(); return; }
+        if !accept { self.notice = "Download abgebrochen".into(); return; }
         let (sender, receiver) = mpsc::channel();
         self.download = Some(receiver);
-        self.notice = "Download in progress".into();
+        self.notice = "Download läuft".into();
         std::thread::spawn(move || { let _ = sender.send(crate::downloads::save(&address, &name)); });
     }
     pub fn bookmark(&mut self) {
@@ -218,7 +218,7 @@ impl Browser {
         if index < self.tabs.len() { self.active = index; self.leave_fields(); self.notice.clear(); }
     }
     pub fn new_tab(&mut self) {
-        if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
+        if self.tabs.len() >= MAX_TABS { self.notice = "Mehr als acht Tabs gehen nicht".into(); return; }
         self.tabs.push(Tab::new(self.next_id, Page::home())); self.next_id += 1;
         self.select(self.tabs.len() - 1);
         self.focus();
@@ -262,14 +262,14 @@ impl Browser {
             tab.pending = None; self.notice.clear(); return;
         }
         let port = input.split_once(':').is_some_and(|(host, port)| (host.contains('.') || host == "localhost") && port.starts_with(|c: char| c.is_ascii_digit()));
-        if input.contains(':') && !input.contains("://") && !port { self.notice = "Enter an HTTPS address".into(); return; }
+        if input.contains(':') && !input.contains("://") && !port { self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return; }
         let candidate = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
-        let Ok(url) = https(&candidate) else { self.notice = "Enter an HTTPS address".into(); return; };
+        let Ok(url) = https(&candidate) else { self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return; };
         if input.is_empty() || input.chars().any(char::is_whitespace) {
-            self.notice = "Enter an HTTPS address".into(); return;
+            self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return;
         }
-        if self.inflight.is_some() { self.notice = "A previous request is still stopping".into(); return; }
-        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
+        if self.inflight.is_some() { self.notice = "Die letzte Anfrage läuft noch, bitte kurz warten".into(); return; }
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Es laufen noch zu viele Anfragen, bitte kurz warten".into(); return; };
         let id = self.tab().id;
         let token = self.next_token; self.next_token += 1;
         self.tab_mut().pending = Some(token);
@@ -296,11 +296,10 @@ impl Browser {
             }
         });
     }
-    /// Gives a click to the scripts of the page.
     fn click(&mut self, node: usize) {
         if self.inflight.is_some() { return; }
         if self.save_form_edit() { self.notice.clear(); }
-        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Es laufen noch zu viele Anfragen, bitte kurz warten".into(); return; };
         let page = self.tab().entry().page.clone();
         // A page from the history has to be loaded again before it can do something
         let Some(session) = page.session.lock().ok().and_then(|mut s| s.take()) else { self.reload(); return; };
@@ -327,7 +326,7 @@ impl Browser {
                 let tab = self.tab_mut();
                 tab.entries[tab.index] = Entry::new(page);
             }
-        } else { self.notice = "The file could not be reloaded".into(); }
+        } else { self.notice = "Die Datei ist nicht mehr lesbar".into(); }
     }
     /// Puts late pictures into their page, if it is still the same.
     fn take_late(&mut self) -> bool {
@@ -348,7 +347,7 @@ impl Browser {
     pub fn poll(&mut self) -> bool {
         if let Some(result) = self.download.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.download = None;
-            self.notice = match result { Ok(name) => format!("Saved to Downloads: {name}"), Err(error) => error };
+            self.notice = match result { Ok(name) => format!("Gespeichert in Downloads: {name}"), Err(error) => error };
             return true;
         }
         if self.inflight.is_none() && self.take_late() { return true; }
@@ -407,7 +406,7 @@ impl Browser {
         let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| direct(&u))
             .unwrap_or_else(|| href.to_owned());
         if https(&target).is_ok() { self.navigate(&target, false); }
-        else { self.notice = "Only HTTPS links are supported".into(); }
+        else { self.notice = "Nur Links mit HTTPS gehen".into(); }
     }
     pub fn open_link_tab(&mut self, href: &str) {
         if self.tabs.len() >= MAX_TABS { return; }
@@ -417,7 +416,6 @@ impl Browser {
         self.new_tab();
         self.navigate(&target, false);
     }
-    /// Changes whenever a field has another content.
     pub fn form_state(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
@@ -439,24 +437,24 @@ impl Browser {
             }
             "submit" => {
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
-                    self.notice = "Password forms require HTTPS POST".into(); return;
+                    self.notice = "Das Formular würde das Passwort in die Adresse schreiben und wird nicht gesendet".into(); return;
                 }
                 let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
                     self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id)).map(|v| (i, v.clone()))).collect();
                 if !matches!(form.method.as_str(), "get" | "post") {
-                    self.notice = "Unsupported form method".into(); return;
+                    self.notice = "Diese Art von Formular geht noch nicht".into(); return;
                 }
                 let mut encoded = form.clone();
                 encoded.method = "get".into();
                 let Some(query) = encoded.get_query(&edits, Some(index)) else {
-                    self.notice = "Form is too large".into(); return;
+                    self.notice = "Das Formular ist zu lang".into(); return;
                 };
                 let page = &self.tab().entry().page;
                 let action = if form.action.trim().is_empty() { page.address.clone() } else { Url::parse(&page.base).and_then(|u| u.join(&form.action)).map(Into::into).unwrap_or_default() };
                 if let Some((target, body)) = form_target(&page.address, &action, &form.method, query) {
                     self.navigate_request(target.as_str(), false, body);
                 }
-                else { self.notice = "Only same-origin HTTPS forms are supported".into(); }
+                else { self.notice = "Das Formular geht an einen anderen Server und wird nicht gesendet".into(); }
             }
             _ => {}
         }
@@ -472,7 +470,7 @@ impl Browser {
         if password { self.passwords.insert(id, value); self.folds = self.folds.wrapping_add(1 << 32); }
         else { self.form_values.insert(id, value); }
         self.editor.clear();
-        self.notice = "Field saved. Select the submit button to continue.".into();
+        self.notice = "Eingabe übernommen".into();
         true
     }
     pub fn enter_form(&mut self) -> bool {
@@ -563,7 +561,7 @@ mod tests {
         assert_eq!(b.form_values.get(&fields[0].id).map(String::as_str), Some("hello"));
         b.form_control(fields[1].id);
         assert!(b.inflight.is_none());
-        assert!(b.notice.contains("same-origin"));
+        assert!(b.notice.contains("anderen Server"));
     }
     #[test] fn searches_encode_queries_and_preserve_addresses() {
         let url = search_address("Marder & Wald").unwrap();
