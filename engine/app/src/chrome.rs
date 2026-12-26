@@ -67,6 +67,11 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
     let message = if !browser.notice.is_empty() { browser.notice.as_str() }
         else if browser.tab().pending.is_some() { "Seite wird geladen …" } else { "" };
     if !message.is_empty() { c.text(font, 184.0, 96.0, 12, message, 0xffc46b); }
+    if browser.tab().pending.is_some() {
+        let span = (w / 4).max(10);
+        let x = (chrono::Local::now().timestamp_millis().rem_euclid(1600) as i32 * (w + span) / 1600) - span;
+        c.round_rect(x, CHROME - 3, span, 3, 0, 0xffc46b, 255);
+    }
 }
 
 pub fn click(browser: &mut Browser, x: i32, y: i32, width: usize) -> bool {

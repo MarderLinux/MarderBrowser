@@ -99,6 +99,7 @@ impl Editor {
 
 pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
+    pub find_edit: bool,
     pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
     /// How often a part of a page was opened or closed
     folds: u64,
@@ -109,13 +110,13 @@ impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
-            form_edit: None, form_values: std::collections::HashMap::new(), folds: 0,
+            form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), folds: 0,
             next_id: 1, next_token: 1, inflight: None, sender, receiver }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     pub fn select(&mut self, index: usize) {
-        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.form_edit = None; self.form_values.clear(); self.notice.clear(); }
+        if index < self.tabs.len() { self.active = index; self.editor.focused = false; self.form_edit = None; self.find_edit = false; self.form_values.clear(); self.notice.clear(); }
     }
     pub fn new_tab(&mut self) {
         if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
@@ -131,6 +132,7 @@ impl Browser {
         self.editor.focused = false;
     }
     pub fn focus(&mut self) {
+        self.find_edit = false;
         self.form_edit = None;
         let address = self.tab().entry().page.address.clone();
         self.editor.focus(&address);
@@ -143,6 +145,7 @@ impl Browser {
         self.editor.focused = false; self.notice.clear();
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
+        self.find_edit = false;
         let input = input.trim();
         if let Some(search) = search_address(input) {
             self.navigate(search.as_str(), reload);
@@ -255,6 +258,13 @@ impl Browser {
         if https(&target).is_ok() { self.navigate(&target, false); }
         else { self.notice = "Only HTTPS links are supported".into(); }
     }
+    pub fn open_link_tab(&mut self, href: &str) {
+        if self.tabs.len() >= MAX_TABS { return; }
+        let target = Url::parse(&self.tab().entry().page.address).ok().and_then(|u| u.join(href).ok());
+        let Some(target) = target.filter(|u| https(u.as_str()).is_ok()) else { return; };
+        self.new_tab();
+        self.navigate(target.as_str(), false);
+    }
     /// Changes whenever a field has another content.
     pub fn form_state(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -267,6 +277,7 @@ impl Browser {
         let field = &form.fields[index];
         match field.kind.as_str() {
             "text" | "search" => {
+                self.find_edit = false;
                 let value = self.form_values.get(&id).unwrap_or(&field.value).clone();
                 self.form_edit = Some(id); self.editor.focus(&value);
                 self.notice = "Feld bearbeiten, Enter zum Absenden".into();
