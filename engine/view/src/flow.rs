@@ -1,5 +1,5 @@
 use crate::Typeface;
-use marder_css::{Display, Element, Family, Style, Stylesheet};
+use marder_css::{Align, Direction, Display, Element, Family, Style, Stylesheet, Width};
 use marder_html::{Document, ImageInfo, Node, StyleSource};
 use std::collections::HashMap;
 
@@ -30,6 +30,70 @@ struct Flow<'a> {
 }
 
 impl Flow<'_> {
+    fn flex<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
+        href: Option<&'a str>) {
+        let items: Vec<_> = children.iter().filter(|n| match n {
+            Node::Text(t) => !t.trim().is_empty(),
+            Node::Element { tag, id, class, style, .. } => {
+                let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
+                self.sheet.compute(&element, ancestors, style.as_deref(), s).display != Display::None
+            }
+        }).take(128).collect();
+        if items.is_empty() { return; }
+        let (left, right) = (self.left, self.right);
+        if s.direction == Direction::Column {
+            for (i, node) in items.iter().enumerate() {
+                if i > 0 { self.y += s.gap; }
+                self.visit_as(node, ancestors, s, href, None, true);
+                self.newline();
+            }
+            return;
+        }
+        let available = (right - left - s.gap * (items.len() - 1) as f32).max(0.0);
+        let widths: Vec<Option<f32>> = items.iter().map(|node| {
+            let Node::Element { tag, id, class, style, .. } = node else { return None; };
+            let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
+            let item = self.sheet.compute(&element, ancestors, style.as_deref(), s);
+            item.width.map(|w| match w {
+                Width::Pixels(n) => n, Width::Percent(n) => (right - left) * n / 100.0,
+            }.max(1.0))
+        }).collect();
+        let fixed: f32 = widths.iter().flatten().sum();
+        let auto = widths.iter().filter(|w| w.is_none()).count();
+        let share = if auto > 0 { ((available - fixed) / auto as f32).max(1.0) } else { 0.0 };
+        let total = fixed + share * auto as f32 + s.gap * (items.len() - 1) as f32;
+        let free = (right - left - total).max(0.0);
+        let mut x = left + match s.justify { Align::Center => free / 2.0, Align::End => free, _ => 0.0 };
+        let gap = s.gap + if s.justify == Align::SpaceBetween && items.len() > 1 {
+            free / (items.len() - 1) as f32
+        } else { 0.0 };
+        let top = self.y;
+        let mut bottom = top;
+        let mut spans = Vec::new();
+        for (node, width) in items.iter().zip(widths) {
+            let width = width.unwrap_or(share).max(1.0);
+            self.left = x; self.right = x + width; self.x = x; self.y = top;
+            self.line = 0.0; self.space = false;
+            let start = (self.result.runs.len(), self.result.boxes.len(), self.result.images.len());
+            self.visit_as(node, ancestors, s, href, None, true);
+            self.newline();
+            bottom = bottom.max(self.y);
+            spans.push((start, self.y));
+            x += width + gap;
+        }
+        for i in 0..spans.len() {
+            let ((r,b,m), end) = spans[i];
+            let delta = match s.align { Align::Center => (bottom - end) / 2.0, Align::End => bottom - end, _ => 0.0 };
+            let (re,be,me) = if i + 1 < spans.len() { spans[i+1].0 }
+                else { (self.result.runs.len(), self.result.boxes.len(), self.result.images.len()) };
+            for run in &mut self.result.runs[r..re] { run.y += delta; }
+            for bx in &mut self.result.boxes[b..be] { bx.y += delta; }
+            for image in &mut self.result.images[m..me] { image.y += delta; }
+        }
+        self.left = left; self.right = right; self.x = left; self.y = bottom;
+        self.line = 0.0; self.space = false;
+    }
+
     fn newline(&mut self) {
         self.y += self.line;
         self.x = self.left;
@@ -114,23 +178,36 @@ impl Flow<'_> {
 
     fn visit<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
         href: Option<&'a str>, decoration: Option<Style>) {
+        self.visit_as(node, ancestors, parent, href, decoration, false);
+    }
+
+    fn visit_as<'a>(&mut self, node: &'a Node, ancestors: &mut Vec<Element<'a>>, parent: Style,
+        href: Option<&'a str>, decoration: Option<Style>, flex_item: bool) {
         match node {
             Node::Text(text) => self.text(text, parent, href, decoration),
             Node::Element { tag, id, class, style, href: link, image, children } => {
                 let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
-                let s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
+                let mut s = self.sheet.compute(&element, ancestors, style.as_deref(), parent);
                 if s.display == Display::None { return; }
+                if flex_item && s.display == Display::Inline { s.display = Display::Block; }
                 if tag == "br" { self.newline(); return; }
                 if tag == "img" { self.image(image.as_ref(), s, href); return; }
                 let href = if tag == "a" { link.as_deref() } else { href };
                 ancestors.push(element);
-                if s.display == Display::Block {
+                if matches!(s.display, Display::Block | Display::Flex) {
                     self.newline();
                     let (left, right) = (self.left, self.right);
                     self.y += s.margin.top;
                     let bx = left + s.margin.left;
                     let by = self.y;
-                    let bw = (right - s.margin.right - bx).max(0.0);
+                    let available = (right - s.margin.right - bx).max(0.0);
+                    let bw = if flex_item { available } else {
+                        match s.width {
+                            Some(Width::Pixels(n)) => n.min(available),
+                            Some(Width::Percent(n)) => available * n / 100.0,
+                            None => available,
+                        }
+                    };
                     let box_index = self.result.boxes.len();
                     self.result.boxes.push(BoxPaint { x: bx, y: by, width: bw, height: 0.0,
                         background: s.background, border: s.border, border_color: s.border_color });
@@ -139,7 +216,8 @@ impl Flow<'_> {
                     self.x = self.left;
                     self.y += s.border + s.padding.top;
                     if tag == "li" { self.text("• ", s, href, None); }
-                    for child in children { self.visit(child, ancestors, s, href, None); }
+                    if s.display == Display::Flex { self.flex(children, ancestors, s, href); }
+                    else { for child in children { self.visit(child, ancestors, s, href, None); } }
                     self.newline();
                     self.y += s.padding.bottom + s.border;
                     self.result.boxes[box_index].height = (self.y - by).max(0.0);
@@ -210,5 +288,21 @@ mod tests {
         assert_eq!(result.images.len(), 1);
         assert_eq!((result.images[0].width, result.images[0].height), (40.0, 20.0));
         assert_eq!(result.images[0].href.as_deref(), Some("https://example.org/"));
+    }
+    #[test] fn flex_rows_distribute_space_and_align_items() {
+        let doc = marder_html::parse("<style>.row {display:flex; gap:10px; align-items:center} .item {width:80px} .hidden {display:none}</style><div class='row'><div class='item'>One</div><div class='hidden'>Hidden</div><div class='item'><p>Two</p><p>More</p></div></div><p>After</p>").unwrap();
+        let l = layout(&doc, 300.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!(run("Two").x - run("One").x, 90.0);
+        assert!(run("One").y > run("Two").y);
+        assert!(run("After").y > run("More").y);
+        assert!(!l.runs.iter().any(|r| r.text == "Hidden"));
+    }
+    #[test] fn flex_column_and_justification() {
+        let doc = marder_html::parse("<style>.row {display:flex; justify-content:space-between} .col {display:flex; flex-direction:column;gap:12px} .w {width:40px}</style><div class='row'><span class='w'>A</span><span class='w'>B</span></div><div class='col'><div>C</div><div>D</div></div>").unwrap();
+        let l = layout(&doc, 200.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!(run("B").x - run("A").x, 160.0);
+        assert!(run("D").y - run("C").y >= 30.0);
     }
 }

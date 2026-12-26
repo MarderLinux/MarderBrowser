@@ -379,6 +379,10 @@ fn run() -> Result<(), String> {
             let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
             return snapshot(page, path, false);
         }
+        [flag, file, path] if flag == "--snapshot-file" => {
+            let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
+            return snapshot(page, path, false);
+        }
         [flag, path] if flag == "--snapshot-browser" => {
             let page = Page::new(include_str!("../../browser-example.html"), "marder:demo".into(), false)?;
             return snapshot(page, path, true);
@@ -436,8 +440,8 @@ fn run() -> Result<(), String> {
         else if ctrl && pressed_key(Key::T) { browser.new_tab(); dirty = true; }
         else if ctrl && pressed_key(Key::W) { browser.close(browser.active); dirty = true; }
         else if ctrl && pressed_key(Key::Tab) { browser.select((browser.active + 1) % browser.tabs.len()); dirty = true; }
-        else if (alt && pressed_key(Key::Left)) { browser.history(false); dirty = true; }
-        else if (alt && pressed_key(Key::Right)) { browser.history(true); dirty = true; }
+        else if alt && pressed_key(Key::Left) { browser.history(false); dirty = true; }
+        else if alt && pressed_key(Key::Right) { browser.history(true); dirty = true; }
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {

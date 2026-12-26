@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Marder Flexbox sample</title>
+  <style>
+    body { padding: 28px; color: #f6e8d8; }
+    h1 { color: #ffc46b; font-family: serif; }
+    .row { display: flex; gap: 16px; align-items: center; }
+    .card { background: #38283c; border: 2px solid #b77c48; padding: 16px; }
+    .wide { padding: 24px; }
+    .column { display: flex; flex-direction: column; gap: 10px; }
+    .label { color: #a9e4ca; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1>Marder layout</h1>
+  <p>Cards arranged with the engine's own Flexbox layout.</p>
+  <div class="row">
+    <div class="card"><p class="label">Browser</p><p>Tabs and pages</p></div>
+    <div class="card wide"><p class="label">Layout</p><p>Text and boxes</p><p>Aligned in a row</p></div>
+  </div>
+  <h2>Column</h2>
+  <div class="column">
+    <div class="card">First item</div>
+    <div class="card">Second item</div>
+  </div>
+</body>
+</html>

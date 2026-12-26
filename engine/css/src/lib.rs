@@ -1,7 +1,13 @@
 //! A bounded CSS subset for the Marder engine.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Block, Inline, None }
+pub enum Display { Block, Inline, Flex, None }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction { Row, Column }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align { Start, Center, End, SpaceBetween }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Width { Pixels(f32), Percent(f32) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family { Sans, Serif, Mono }
 
@@ -24,12 +30,15 @@ pub struct Style {
     pub display: Display, pub color: u32, pub background: Option<u32>,
     pub size: f32, pub family: Family, pub bold: bool, pub line_height: f32,
     pub margin: Edges, pub padding: Edges, pub border: f32, pub border_color: u32,
+    pub width: Option<Width>, pub gap: f32, pub direction: Direction,
+    pub justify: Align, pub align: Align,
 }
 impl Default for Style {
     fn default() -> Self {
         Self { display: Display::Inline, color: 0xf2e9e3, background: None, size: 19.0,
             family: Family::Sans, bold: false, line_height: 1.45, margin: Edges::default(),
-            padding: Edges::default(), border: 0.0, border_color: 0xf2e9e3 }
+            padding: Edges::default(), border: 0.0, border_color: 0xf2e9e3,
+            width: None, gap: 0.0, direction: Direction::Row, justify: Align::Start, align: Align::Start }
     }
 }
 
@@ -213,6 +222,16 @@ fn length(v: &str, em: f32) -> Option<f32> {
     n.is_finite().then_some(n.clamp(0.0, 128.0))
 }
 
+fn alignment(value: &str) -> Option<Align> {
+    Some(match value {
+        "start" | "flex-start" | "normal" | "stretch" => Align::Start,
+        "center" => Align::Center,
+        "end" | "flex-end" => Align::End,
+        "space-between" => Align::SpaceBetween,
+        _ => return None,
+    })
+}
+
 fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
     let v = value.trim().to_ascii_lowercase();
     if v == "inherit" {
@@ -235,8 +254,21 @@ fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
         }
         "display" => match v.as_str() {
             "block" => s.display = Display::Block, "inline" => s.display = Display::Inline,
+            "flex" => s.display = Display::Flex,
             "none" => s.display = Display::None, _ => {}
         },
+        "width" => {
+            if v == "auto" { s.width = None; }
+            else if let Some(n) = v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).filter(|n| n.is_finite()) {
+                s.width = Some(Width::Percent(n.clamp(0.0, 100.0)));
+            } else if let Some(n) = length(&v, s.size) { s.width = Some(Width::Pixels(n)); }
+        }
+        "gap" | "column-gap" | "row-gap" => if let Some(n) = length(&v, s.size) { s.gap = n; },
+        "flex-direction" => match v.as_str() {
+            "row" => s.direction = Direction::Row, "column" => s.direction = Direction::Column, _ => {}
+        },
+        "justify-content" => if let Some(a) = alignment(&v) { s.justify = a; },
+        "align-items" => if let Some(a) = alignment(&v).filter(|a| *a != Align::SpaceBetween) { s.align = a; },
         "font-size" => if let Some(n) = length(&v, parent.size) { s.size = n.clamp(8.0, 72.0); },
         "font-family" => {
             let first = v.split(',').next().unwrap_or("").trim_matches([' ', '\'', '"']);

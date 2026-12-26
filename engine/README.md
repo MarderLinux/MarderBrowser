@@ -43,3 +43,9 @@ The engine reads style elements, inline declarations and up to eight same-origin
 Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, positioning, margin collapsing, flexbox, grid or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
 
 The home background photographs are user-provided Marder images. They are selected by local time. The home snapshot uses the same software renderer as the window. Screen capture does not verify the native window itself.
+
+## Flexbox
+
+The engine supports block flex containers with row or column direction, a single gap, and start, center or end alignment. Row justification also supports space-between. Item widths can be specified in pixels or percentages. Remaining space is divided equally between auto-width items. The implementation is limited to 128 visible items per container. Wrapping, flex grow and shrink factors, ordering and intrinsic sizing are still missing. Oversized rows can overflow.
+
+Open `flex-example.html` with `--file` to see the sample. Use `--snapshot-file flex-example.html PATH.ppm` to render it without opening a window. The same renderer handles both paths.
