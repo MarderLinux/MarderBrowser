@@ -240,7 +240,7 @@ impl Browser {
             "text" | "search" => {
                 let value = self.form_values.get(&id).unwrap_or(&field.value).clone();
                 self.form_edit = Some(id); self.editor.focus(&value);
-                self.notice = "Edit field above, then press Enter".into();
+                self.notice = "Feld bearbeiten, Enter zum Absenden".into();
             }
             "submit" => {
                 let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
@@ -269,6 +269,15 @@ impl Browser {
         self.form_values.insert(id, value);
         self.editor.focused = false;
         self.notice = "Field saved. Select the submit button to continue.".into();
+        true
+    }
+    pub fn enter_form(&mut self) -> bool {
+        let Some(id) = self.form_edit else { return false; };
+        let submit = self.tab().entry().page.doc.forms().iter()
+            .find(|f| f.fields.iter().any(|c| c.id == id))
+            .and_then(|f| f.fields.iter().find(|c| c.kind == "submit")).map(|c| c.id);
+        self.save_form_edit();
+        if let Some(submit) = submit { self.form_control(submit); }
         true
     }
 }

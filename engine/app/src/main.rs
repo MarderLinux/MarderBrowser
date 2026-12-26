@@ -420,6 +420,23 @@ struct Scene {
     laid: Option<(u64, u64)>,
     hover: Option<String>,
 }
+fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, browser: &Browser, x: i32, y: i32) {
+    let Some(id) = browser.form_edit else { return; };
+    if !browser.editor.focused { return; }
+    let target = format!("marder:field/{id}");
+    let Some(run) = layout.runs.iter().find(|r| r.href.as_deref() == Some(target.as_str())) else { return; };
+    let left = x + run.x as i32;
+    let top = y + run.y as i32;
+    let value = browser.editor.value();
+    let width = (font.measure(&value, run.size) as i32 + 18).max(130).min((c.width as i32 - left - 12).max(20));
+    c.round_rect(left - 4, top - 3, width, run.size as i32 + 10, 4, 0x49364c, 255);
+    if browser.editor.selected() {
+        c.round_rect(left, top, (font.measure(&value, run.size) as i32 + 2).min(width - 8), run.size as i32 + 3, 2, 0x996c8d, 255);
+    }
+    c.text(font, left as f32, top as f32, run.size, &value, 0xf6e8d8);
+    let caret = left + font.measure(&browser.editor.before_caret(), run.size) as i32;
+    if caret < left + width - 8 { c.round_rect(caret, top, 2, run.size as i32 + 3, 0, 0xffc46b, 255); }
+}
 impl Scene {
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
@@ -461,6 +478,7 @@ impl Scene {
         c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0xd5a982, 70);
         c.round_rect(panel_x + 1, body_y + 1, panel_w - 2, body_h - 2, 21, 0x281a2b, 135);
         self.layout.paint(&mut c, font, panel_x + 24, body_y + 18, |image, c, x, y| draw_picture(&page, image, c, x, y));
+        draw_field_editor(&mut c, font, &self.layout, browser, panel_x + 24, body_y + 18);
         chrome::draw(&mut c, browser, font);
     }
 
@@ -484,6 +502,7 @@ impl Scene {
         let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
         self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
+        draw_field_editor(&mut c, font, &self.layout, browser, 0, CHROME - self.scroll as i32);
         if self.layout.height + 24.0 > view {
             c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
             c.round_rect(w - BAR + 2, bar_top as i32, BAR - 4, bar_length as i32, 4, 0x6b5870, 220);
@@ -622,6 +641,7 @@ fn run() -> Result<(), String> {
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
     let mut dragging = false;
+    let mut wheel_target: Option<(u64, f32)> = None;
     let mut dirty = true;
     let started = Instant::now();
     let mut last_minute = Local::now().timestamp() / 60;
@@ -655,7 +675,7 @@ fn run() -> Result<(), String> {
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
-                if !browser.save_form_edit() {
+                if !browser.enter_form() {
                     let address = browser.editor.value(); browser.navigate(&address, false);
                 }
                 dirty = true;
@@ -692,8 +712,20 @@ fn run() -> Result<(), String> {
         if w == 0 || h == 0 || w > 4096 || h > 4096 { window.update(); continue; }
         if (w, h) != (scene.width, scene.height) { scene = Scene::new(w, h); dirty = true; }
         if let Some((_, dy)) = window.get_scroll_wheel() {
-            let entry = browser.tab_mut().entry_mut();
-            entry.scroll = (entry.scroll - dy * 48.0).max(0.0); dirty = true;
+            let tab = browser.tab().id;
+            let base = wheel_target.filter(|(id, _)| *id == tab).map_or(browser.tab().entry().scroll, |(_, y)| y);
+            let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32)).max(0.0);
+            wheel_target = Some((tab, (base - dy * 64.0).clamp(0.0, max)));
+        }
+        if let Some((tab, target)) = wheel_target {
+            if browser.tab().id != tab || dragging { wheel_target = None; }
+            else {
+                let entry = browser.tab_mut().entry_mut();
+                let distance = target - entry.scroll;
+                if distance.abs() < 0.8 { entry.scroll = target; wheel_target = None; }
+                else { entry.scroll += distance * 0.32; }
+                dirty = true;
+            }
         }
         let down = window.get_mouse_down(MouseButton::Left);
         let home = browser.tab().entry().page.home;

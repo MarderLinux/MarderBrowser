@@ -44,7 +44,8 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
     }}
     if w > 200 {
         c.round_rect(180, 53, w - 192, 42, 18, if browser.editor.focused { 0x765573 } else { 0x49364c }, 255);
-        let value = if browser.editor.focused { browser.editor.value() } else { browser.tab().entry().page.address.clone() };
+        let address_focused = browser.editor.focused && browser.form_edit.is_none();
+        let value = if address_focused { browser.editor.value() } else { browser.tab().entry().page.address.clone() };
         let max = (w - 216).max(10) as f32;
         let mut chars: Vec<char> = value.chars().collect();
         let mut skipped = 0;
@@ -52,11 +53,11 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
             chars.remove(0); skipped += 1;
         }
         let shown: String = chars.iter().collect();
-        if browser.editor.focused && browser.editor.selected() {
+        if address_focused && browser.editor.selected() {
             c.round_rect(192, 61, (font.measure(&shown, 17) as i32 + 2).min(max as i32), 27, 4, 0x996c8d, 255);
         }
         c.text(font, 194.0, 64.0, 17, &shown, 0xf6e8d8);
-        if browser.editor.focused {
+        if address_focused {
             let before = browser.editor.before_caret();
             let visible: String = before.chars().skip(skipped).collect();
             let x = 194 + font.measure(&visible, 17).min(max) as i32;
