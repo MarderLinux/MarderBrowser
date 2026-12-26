@@ -792,6 +792,11 @@ fn run() -> Result<(), String> {
         [flag, file, path] if flag == "--snapshot-file" => {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             return snapshot(page, path, false);
+        }        [flag, file, path, width] if flag == "--snapshot-file" => {
+            let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
+            let mut scene = Scene::new(width.parse::<usize>().unwrap_or(1000).clamp(200, 4000), 900);
+            scene.draw(&mut Browser::new(page), &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
         [flag, url, path] if flag == "--snapshot-url" => { return snapshot(bounded_load(url.clone())?, path, false); }
         [flag, url, path, width] if flag == "--snapshot-url" => {
