@@ -5,7 +5,7 @@ mod value;
 
 use std::{borrow::Cow, cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, HashMap}, hash::{Hash, Hasher}, rc::Rc};
 use sheet::{declarations, Declaration, Rule};
-use value::{color, over, pixels, plain, split, Units};
+use value::{color, pixels, plain, split, Units};
 pub use value::Media;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +88,17 @@ pub struct Style {
     pub fit: Fit, pub tile: [bool; 2], pub spot: [Width; 2],
     /// The place of this element in its row when it differs from the others
     pub own_align: Option<Align>,
+    /// Which of `offsets` are percent of the box around: top, right, bottom, left
+    pub offset_parts: [bool; 4],
+    /// The height in percent of the box around
+    pub height_part: Option<f32>,
+    pub max_height: Option<f32>,
+    /// The width divided by the height
+    pub ratio: Option<f32>,
+    /// `object-fit`, `Fit::Natural` pulls a picture to the size of its box
+    pub object: Fit,
+    /// How much of what is behind the element is seen through it because of `opacity`, up to 255
+    pub veil: u8,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -100,16 +111,18 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, list: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, inline: false, content: 0, level: 0, min_height: None, picture: 0, shape: 0, fit: Fit::Natural, tile: [true; 2], spot: [Width::Percent(0.0); 2], own_align: None, offset_parts: [false; 4], height_part: None, max_height: None, ratio: None, object: Fit::Natural, veil: 0 }
     }
 }
 impl Style {
+    /// A color of this element the way it is painted.
+    pub fn ink(&self, color: u32) -> u32 { color & 0xffffff | (255 - (255 - (color >> 24)) * (255 - self.veil as u32) / 255) << 24 }
     /// The beginning for pages of the web. They expect dark letters of 16 pixels on white.
     pub fn page() -> Self { Self { color: 0x1a1a1a, border_color: 0x1a1a1a, size: 16.0, ..Self::default() } }
 
     /// What a child takes over from its parent.
     pub fn inherited(self) -> Self {
-        Self { color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
+        Self { veil: self.veil, color: self.color, border_color: self.color, size: self.size, family: self.family, bold: self.bold,
             line_height: self.line_height, text_align: self.text_align, underline: self.underline, italic: self.italic,
             uppercase: self.uppercase, preformatted: self.preformatted, nowrap: self.nowrap, list: self.list, list_marker: self.list_marker,
             ..Self::default() }
@@ -327,10 +340,14 @@ impl Stylesheet {
         if path.len() == 1 && element.tag == "html" { self.root.set(Some(style.size)); set.root = style.size; }
         for (_, name, value) in matching.iter().filter(|m| !matches!(m.1, "font-size" | "color")) { set.apply(&mut style, name, value); }
         style.cut = hidden.cut;
+        if hidden.blurred { (style.background, style.picture) = (None, 0); }
         if hidden.is(&style) { style.display = Display::None; }
         style
     }
 }
+
+/// A color whose highest byte says how much is seen through it.
+fn clear(color: u32, alpha: f32) -> u32 { color & 0xffffff | (((1.0 - alpha.clamp(0.0, 1.0)) * 255.0).round() as u32) << 24 }
 
 /// Puts the values of variables into a text.
 fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
@@ -357,7 +374,7 @@ fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool }
+struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool, blurred: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
         self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
@@ -502,11 +519,18 @@ impl Setter<'_> {
         Some(Some(if v.contains('%') { Width::Percent((n / self.media.width * 100.0).clamp(0.0, 100.0)) } else { Width::Pixels(n.clamp(0.0, 8192.0)) }))
     }
 
-    /// A color on the background it is painted on, None when it cannot be seen.
+    /// A color, None when it cannot be seen. The highest byte says how much of the background is seen through it.
     fn paint(&self, v: &str, s: &Style) -> Option<Option<u32>> {
         let (c, alpha) = color(v, s.color)?;
-        let dark = (s.color >> 8 & 255) > 128;
-        Some((alpha > 0.03).then(|| over(c, alpha, self.parent.background.unwrap_or(if dark { 0x202020 } else { 0xffffff }))))
+        Some((alpha > 0.03).then(|| clear(c, alpha)))
+    }
+
+    /// Sets one of `offsets`. Something moved out by all of its box is not to be seen.
+    fn offset(&self, s: &mut Style, i: usize, v: &str, em: f32) {
+        let part = v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok());
+        let n = match part { _ if v == "auto" => None, Some(n) if n <= -99.0 => Some(-4096.0), Some(n) => Some(n), None => match self.length(v, em) { Some(n) => Some(n), None => return } };
+        s.offsets[i] = n.map(|n| n.clamp(-4096.0, 4096.0));
+        s.offset_parts[i] = part.is_some_and(|n| n > -99.0);
     }
 
     fn size(&self, v: &str) -> Option<f32> {
@@ -656,7 +680,7 @@ impl Setter<'_> {
             _ => {}
         }
         match name {
-            "color" => if let Some((c, alpha)) = color(v, self.parent.color) { s.color = over(c, alpha.max(0.35), if c >> 8 & 255 > 128 { 0 } else { 0xffffff }); s.border_color = s.color; },
+            "color" => if let Some((c, alpha)) = color(v, self.parent.color) { s.color = clear(c, alpha.max(0.2)); s.border_color = s.color; },
             "background-color" => if let Some(c) = self.paint(v, s) { s.background = c; },
             "background" | "background-image" => {
                 s.picture = self.address(value);
@@ -681,7 +705,13 @@ impl Setter<'_> {
                 "none" => s.display = Display::None, _ => {}
             } }
             "visibility" => self.hidden.invisible = matches!(v, "hidden" | "collapse"),
-            "opacity" => if let Ok(n) = v.trim_end_matches('%').parse::<f32>() { self.hidden.invisible = n <= 0.01; },
+            "opacity" => if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
+                let n = if v.ends_with('%') { n / 100.0 } else { n };
+                self.hidden.invisible = n <= 0.01;
+                s.veil = 255 - ((255 - self.parent.veil) as f32 * n.clamp(0.0, 1.0)).round() as u8;
+            },
+            // Nothing is left of the edges, so it would only be a wrong spot of color
+            "filter" => self.hidden.blurred = v.split_once("blur(").and_then(|(_, r)| self.length(r.split_once(')')?.0.trim(), em)).is_some_and(|n| n >= 12.0),
             "clip" | "clip-path" => {
                 let v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
                 self.hidden.clipped = matches!(v.as_str(), "rect(0,0,0,0)" | "rect(0000)" | "rect(1px,1px,1px,1px)" | "rect(1px1px1px1px)" | "rect(0px,0px,0px,0px)" | "inset(50%)" | "inset(100%)" | "circle(0)");
@@ -702,11 +732,21 @@ impl Setter<'_> {
             "min-width" => if let Some(n) = self.extent(v, em) { s.min_width = n; },
             "height" | "block-size" => {
                 let n = if v == "auto" || v.contains('%') { None } else { self.length(v, em).map(|n| n.clamp(0.0, 8192.0)) };
-                s.height = n; self.hidden.small[1] = n.is_some_and(|n| n <= 1.0); self.hidden.flat = n == Some(0.0);
+                s.height = n; s.height_part = v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).filter(|n| (0.0..=1000.0).contains(n)); self.hidden.small[1] = n.is_some_and(|n| n <= 1.0); self.hidden.flat = n == Some(0.0);
             }
             "min-height" | "min-block-size" => s.min_height = if v.contains('%') { None } else { self.length(v, em).map(|n| n.clamp(0.0, 4096.0)).filter(|n| *n > 0.0) },
             "align-self" => s.own_align = if v == "auto" { None } else { alignment(v).filter(|a| *a != Align::SpaceBetween) },
-            "max-height" => self.hidden.flat = !v.contains('%') && self.length(v, em) == Some(0.0),
+            "max-height" => {
+                let n = if v == "none" || v.contains('%') { None } else { self.length(v, em) };
+                self.hidden.flat = n == Some(0.0);
+                s.max_height = n.filter(|n| *n > 0.0);
+            }
+            // With `auto` in front pictures keep their own shape
+            "aspect-ratio" => {
+                let mut n = v.split('/').map(|n| n.trim().parse::<f32>().ok());
+                s.ratio = match (n.next().flatten(), n.next()) { (Some(a), None) => Some(a), (Some(a), Some(Some(b))) if b > 0.0 => Some(a / b), _ => None }.filter(|n| (0.01..=100.0).contains(n));
+            }
+            "object-fit" => s.object = match v { "cover" => Fit::Cover, "contain" | "scale-down" => Fit::Contain, _ => Fit::Natural },
             // Fixed elements would cover the page, so they stay at their place in it
             "content" => {
                 s.content = 0;
@@ -725,10 +765,10 @@ impl Setter<'_> {
             "position" => { self.hidden.fixed = v == "fixed"; match v { "static" | "fixed" | "sticky" | "-webkit-sticky" => s.position = Position::Static, "relative" => s.position = Position::Relative, "absolute" => s.position = Position::Absolute, _ => {} } }
             "top" | "right" | "bottom" | "left" => {
                 let i = match name { "top" => 0, "right" => 1, "bottom" => 2, _ => 3 };
-                if v == "auto" { s.offsets[i] = None; } else if v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).is_some_and(|n| n <= -99.0) { s.offsets[i] = Some(-4096.0); } else if let Some(n) = self.length(v, em) { s.offsets[i] = Some(n.clamp(-4096.0, 4096.0)); }
+                self.offset(s, i, v, em);
             }
             "inset" => for (i, n) in split(v, None).iter().zip([[0, 1, 2, 3], [1, 3, 9, 9], [2, 9, 9, 9], [3, 9, 9, 9]]).flat_map(|(n, to)| to.map(|i| (i, *n))) {
-                if i < 4 { s.offsets[i] = self.length(n, em).map(|n| n.clamp(-4096.0, 4096.0)); }
+                if i < 4 { self.offset(s, i, n, em); }
             },
             "gap" | "grid-gap" => {
                 let n: Vec<f32> = split(v, None).iter().filter_map(|p| self.space(p, em)).collect();
@@ -877,6 +917,14 @@ mod tests {
         assert_eq!(child.size, 30.0);
     }
     fn style(css: &str, tag: &str, class: &str) -> Style { Stylesheet::parse(&[css.into()]).compute(&e(tag, None, Some(class)), &[], None, Style::page()) }
+    #[test] fn opacity_reaches_what_is_inside() {
+        let sheet = Stylesheet::parse(&["div{opacity:.5;color:#fff} p{opacity:50%;color:rgba(255,0,0,.5)} i{filter:blur(40px);background:red}".to_owned()]);
+        let e = |tag| Element { tag, id: None, class: None, attrs: &[] };
+        let div = sheet.compute(&e("div"), &[], None, Style::page());
+        let p = sheet.compute(&e("p"), &[e("div")], None, div);
+        assert_eq!((div.veil, p.veil, div.ink(div.color) >> 24, p.color), (127, 191, 127, 0x80ff0000));
+        assert_eq!(sheet.compute(&e("i"), &[], None, Style::page()).background, None);
+    }
     #[test] fn variables_inherit_and_fall_back() {
         let sheet = Stylesheet::parse(&[":root{--main:#123456;--pad:4px} .dark{--main:#abcdef} p{color:var(--main);padding:calc(var(--pad)*2) var(--none,3px);width:var(--none)}".into()]);
         let html = || e("html", None, None);
@@ -895,7 +943,7 @@ mod tests {
         assert_eq!((s.flex_grow, s.radius), (1.0, 999.0));
         assert_eq!(style("p{background:url(x.png) no-repeat #eee}", "p", "").background, Some(0xeeeeee));
         assert_eq!(style("p{background:linear-gradient(90deg, #111 10%, #222)}", "p", "").background, Some(0x111111));
-        assert_eq!(style("p{background:rgba(0,0,0,.5)}", "p", "").background, Some(0x808080));
+        assert_eq!(style("p{background:rgba(0,0,0,.5)}", "p", "").background, Some(0x80000000));
         assert_eq!(style("p{max-width:calc(100% - 110px);width:50%}", "p", "").max_width, Some(Width::Percent(90.0)));
     }
     #[test] fn rem_uses_the_size_of_the_page() {

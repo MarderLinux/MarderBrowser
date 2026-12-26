@@ -34,7 +34,7 @@ pub struct BoxPaint {
 pub struct Backdrop {
     pub src: String, pub size: (u32, u32), pub fit: Fit, pub tile: [bool; 2], pub spot: [Width; 2],
     /// The picture is only a shape for this color
-    pub tint: Option<u32>,
+    pub veil: u8, pub tint: Option<u32>,
 }
 impl Backdrop {
     /// Calls `draw` for every repetition that is to be seen in a box of this size.
@@ -57,7 +57,7 @@ impl Backdrop {
         let (columns, rows) = (steps(self.tile[0], x, w, seen[0], seen[2]), steps(self.tile[1], y, h, seen[1], seen[3]));
         // Thousands of tiny pictures would only be slow
         if (columns.1 - columns.0) as i64 * (rows.1 - rows.0) as i64 > 4000 { return; }
-        let mut run = ImageRun { src: self.src.clone(), x, y, width: w, height: h, href: None, layer: 0, clip: 0, tint: self.tint };
+        let mut run = ImageRun { src: self.src.clone(), x, y, width: w, height: h, href: None, layer: 0, clip: 0, tint: self.tint, veil: self.veil };
         for row in rows.0..rows.1 { for column in columns.0..columns.1 {
             (run.x, run.y) = (x + column as f32 * w, y + row as f32 * h);
             draw(&run);
@@ -93,7 +93,7 @@ pub struct ImageRun {
     pub src: String, pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub href: Option<String>,
     pub layer: i64, pub clip: u32,
     /// The image is only a shape for this color
-    pub tint: Option<u32>,
+    pub veil: u8, pub tint: Option<u32>,
 }
 
 type Mark = (usize, usize, usize, usize, usize);
@@ -317,8 +317,13 @@ impl Floats {
 
 #[derive(Clone, Copy)]
 struct Holder { x: f32, y: f32, width: f32 }
+/// The offsets of an element in points: top, right, bottom, left.
+fn offsets(s: &Style, width: f32, height: f32) -> [Option<f32>; 4] {
+    std::array::from_fn(|i| s.offsets[i].map(|n| if s.offset_parts[i] { n * if i % 2 == 0 { height } else { width } / 100.0 } else { n }))
+}
 
-struct Flow<'f> { font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout, layer: i64, clip: u32, sheet: &'f Stylesheet }
+/// `tall` is the height of the box around when it is known, `forced` the height of the next box.
+struct Flow<'f> { tall: Option<f32>, forced: Option<f32>, font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout, layer: i64, clip: u32, sheet: &'f Stylesheet }
 
 type Waiting<'i, 'a> = Vec<(&'i Item<'a>, f32, f32)>;
 
@@ -349,7 +354,7 @@ impl Flow<'_> {
             return 0;
         };
         if shape && s.background.is_none() { return 0; }
-        self.result.backdrops.push(Backdrop { src: src.to_string(), size, fit: s.fit, tile: s.tile, spot: s.spot, tint: s.background.filter(|_| shape) });
+        self.result.backdrops.push(Backdrop { src: src.to_string(), size, fit: s.fit, tile: s.tile, spot: s.spot, tint: s.background.filter(|_| shape).map(|c| c & 0xffffff), veil: s.veil });
         self.result.backdrops.len() as u32
     }
 
@@ -368,17 +373,22 @@ impl Flow<'_> {
         (level << 32) + item.order as i64 + 1
     }
 
+    /// The height that the style gives, in points.
+    fn height(&self, s: &Style) -> Option<f32> { s.height.or_else(|| Some(self.tall? * s.height_part? / 100.0)).filter(|h| *h > 0.0) }
+
     fn image_size(&self, info: &ImageInfo, s: &Style, room: f32) -> Option<(f32, f32)> {
         let &(iw, ih) = self.images.get(&info.src).filter(|(w, h)| *w > 0 && *h > 0)?;
-        let ratio = ih as f32 / iw as f32;
+        let ratio = s.ratio.map_or(ih as f32 / iw as f32, |r| 1.0 / r);
+        let height = self.height(s);
         let wide = |w: Width| match w { Width::Pixels(n) => n, Width::Percent(n) => room * n / 100.0 };
-        let (mut w, mut h) = (s.width.map(wide).or(info.width.map(|w| w as f32)), s.height.filter(|h| *h > 0.0).or(info.height.map(|h| h as f32)));
+        let (mut w, mut h) = (s.width.map(wide).or(info.width.map(|w| w as f32)), height.or(info.height.map(|h| h as f32)));
         // One size from the style replaces both of the element
-        if s.width.is_some() && s.height.is_none() { h = None; }
-        if s.height.is_some() && s.width.is_none() { w = None; }
+        if s.width.is_some() && height.is_none() { h = None; }
+        if height.is_some() && s.width.is_none() { w = None; }
         let (mut w, mut h) = match (w, h) { (Some(w), Some(h)) => (w, h), (Some(w), None) => (w, w * ratio), (None, Some(h)) => (h / ratio, h), _ => (iw as f32, ih as f32) };
         let most = s.max_width.map_or(room, wide).min(room).max(1.0);
         if w > most { h *= most / w; w = most; }
+        if let Some(most) = s.max_height.filter(|m| h > *m) { if s.width.is_none() { w *= most / h; } h = most; }
         if h > 2000.0 { w *= 2000.0 / h; h = 2000.0; }
         Some((w.max(1.0), h.max(1.0)))
     }
@@ -646,7 +656,7 @@ impl Flow<'_> {
                     size = s.size;
                     let last = *space && pen + width > x + fits + 0.05;
                     if text != "\n" && !last && (!*space || (s.underline && item.href.is_some())) {
-                        self.result.runs.push(Run { x: pen, y: base - s.size, size: s.size.round() as usize, text: text.clone(), color: s.color, family: s.family, bold: s.bold,
+                        self.result.runs.push(Run { x: pen, y: base - s.size, size: s.size.round() as usize, text: text.clone(), color: s.ink(s.color), family: s.family, bold: s.bold,
                             href: item.href.map(str::to_owned), width: *width, italic: s.italic, underline: s.underline, layer: self.layer, clip: self.clip });
                     }
                     if !last && text != "\n" { pen += width; }
@@ -673,7 +683,7 @@ impl Flow<'_> {
             let frame = if s.border > 0.0 { [s.border; 4] } else { s.borders };
             let top = base - size - s.padding.top - frame[0];
             self.result.boxes.push(BoxPaint { x: from, y: top, width: to - from, height: size * s.line_height.min(1.4) + s.padding.top + s.padding.bottom + frame[0] + frame[2],
-                background: if s.shape > 0 { None } else { s.background }, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 });
+                background: if s.shape > 0 { None } else { s.background.map(|c| s.ink(c)) }, border: s.border, border_color: s.ink(s.border_color), borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 });
         }
         above + below
     }
@@ -684,8 +694,19 @@ impl Flow<'_> {
         match &item.kind {
             Kind::Image(info) => {
                 let height = self.image_size(info, &Style { max_width: None, width: Some(Width::Pixels(width)), ..*s }, width).map_or(0.0, |z| z.1);
-                let height = if let (Some(h), Some(_)) = (s.height.filter(|h| *h > 0.0), s.width) { h } else { height };
-                self.result.images.push(ImageRun { src: info.src.clone(), x: 0.0, y: s.margin.top, width, height, href: item.href.map(str::to_owned), layer: self.layer, clip: self.clip, tint: None });
+                let height = if let (Some(h), Some(_)) = (self.height(s), s.width) { h } else { height };
+                let (mut place, mut clip) = ((0.0, s.margin.top, width, height), self.clip);
+                if let (Fit::Cover | Fit::Contain, Some(&(iw, ih))) = (s.object, self.images.get(&info.src)) {
+                    let (a, b) = (width / iw.max(1) as f32, height / ih.max(1) as f32);
+                    let scale = if s.object == Fit::Cover { a.max(b) } else { a.min(b) };
+                    let (w, h) = (iw as f32 * scale, ih as f32 * scale);
+                    if w > width + 1.0 || h > height + 1.0 {
+                        self.result.clips.push(Clip { x: 0.0, y: s.margin.top, width, height, around: self.clip });
+                        clip = self.result.clips.len() as u32;
+                    }
+                    place = ((width - w) / 2.0, s.margin.top + (height - h) / 2.0, w, h);
+                }
+                self.result.images.push(ImageRun { src: info.src.clone(), x: place.0, y: place.1, width: place.2, height: place.3, href: item.href.map(str::to_owned), layer: self.layer, clip, tint: None, veil: s.veil });
                 let all = height + s.margin.top + s.margin.bottom;
                 (all, all)
             }
@@ -696,13 +717,13 @@ impl Flow<'_> {
                 let height = (inner + frame[0] + frame[2]).max(least(s.height)).max(least(s.min_height));
                 let down = s.margin.top + (height - inner + frame[0] - frame[2]) / 2.0 + rise(s) - s.size;
                 let outer = (width - s.margin.left - s.margin.right).max(1.0);
-                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 }); }
+                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background.map(|c| s.ink(c)), border: s.border, border_color: s.ink(s.border_color), borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture: 0 }); }
                 let room = (outer - frame[1] - frame[3]).max(1.0);
                 let mut text = label.clone();
                 while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
                 let w = self.measure(&text, s);
                 let x = s.margin.left + frame[3] + if s.text_align == TextAlign::Center { ((room - w) / 2.0).max(0.0) } else { 0.0 };
-                self.result.runs.push(Run { x, y: down, size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
+                self.result.runs.push(Run { x, y: down, size: s.size.round() as usize, text, color: s.ink(s.color), family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
                 (height + s.margin.top + s.margin.bottom, down + s.size)
             }
             _ => {
@@ -772,23 +793,28 @@ impl Flow<'_> {
         if s.display == Display::Table { let z = self.sizes(item); outer = outer.max((z.0 - s.margin.left - s.margin.right).min(room.max(outer))); }
         if !exact { if let Some(w) = s.max_width { outer = outer.min(wide(w)); } if let Some(w) = s.min_width { outer = outer.max(wide(w)); } }
         let outer = outer.max(sides).max(1.0);
+        // The height with padding and borders, when it does not depend on what is inside
+        let ends = frame[0] + frame[2];
+        let given = self.forced.take().or(self.height(s).or(s.height).map(|h| if s.border_box { h } else { h + ends }))
+            .or(s.ratio.map(|r| if s.border_box { outer / r } else { (outer - sides) / r + ends }));
+        let around = std::mem::replace(&mut self.tall, given.map(|h| (h - ends).max(0.0)));
         let free = (room - outer).max(0.0);
         let bx = x + s.margin.left + match s.auto_margins { _ if exact => 0.0, [true, true] => free / 2.0, [true, false] => free, _ => 0.0 };
         let by = y + s.margin.top;
         let start = self.mark();
         if let Some(id) = item.id { self.result.anchors.push((id.to_owned(), by)); }
         let picture = if s.picture > 0 || s.shape > 0 { self.backdrop(s) } else { 0 };
-        let background = if s.shape > 0 { None } else { s.background };
+        let background = if s.shape > 0 { None } else { s.background.map(|c| s.ink(c)) };
         let paint = background.is_some() || s.border > 0.0 || s.borders != [0.0; 4] || picture > 0;
         let index = self.result.boxes.len();
-        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture }); }
+        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background, border: s.border, border_color: s.ink(s.border_color), borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip, picture }); }
         let (ix, iy, iw) = (bx + frame[3], by + frame[0], (outer - sides).max(1.0));
         let holder = s.position != Position::Static;
         let mut own = Vec::new();
         let list = if holder { &mut own } else { &mut *waiting };
         if let Some(marker) = &item.marker {
             let w = self.measure(marker, s);
-            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy + rise(s) - s.size, size: s.size.round() as usize, text: marker.clone(), color: s.color, family: s.family, bold: s.bold, href: item.href.map(str::to_owned), width: w, italic: false, underline: false, layer: self.layer, clip: self.clip });
+            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy + rise(s) - s.size, size: s.size.round() as usize, text: marker.clone(), color: s.ink(s.color), family: s.family, bold: s.bold, href: item.href.map(str::to_owned), width: w, italic: false, underline: false, layer: self.layer, clip: self.clip });
         }
         // The page itself is never cut, it can be scrolled
         let cut = s.cut && !matches!(item.tag, "html" | "body");
@@ -806,17 +832,18 @@ impl Flow<'_> {
             _ => self.children(&item.children, s.text_align, ix, iy, iw, floats, list),
         };
         let mut height = bottom - by + frame[2];
-        if let Some(h) = s.height {
-            let h = if s.border_box { h } else { h + frame[0] + frame[2] };
+        self.tall = around;
+        if let Some(h) = given {
             if item.tag == "button" && h > height { self.shift(inside, 0.0, (h - height) / 2.0); }
             height = if cut { h } else { height.max(h) };
         }
         if let Some(h) = s.min_height { height = height.max(if s.border_box { h } else { h + frame[0] + frame[2] }); }
+        if let Some(h) = s.max_height.filter(|_| cut) { height = height.min(if s.border_box { h } else { h + ends }); }
         if paint { self.result.boxes[index].height = height; }
         if holder { self.loose(own, Holder { x: bx, y: by, width: outer }, height); }
         if cut { self.result.clips[number].height = height; self.clip = outside; }
         if s.position == Position::Relative {
-            let [top, right, bottom, left] = s.offsets;
+            let [top, right, bottom, left] = offsets(s, width, around.unwrap_or(0.0));
             self.shift(start, left.or(right.map(|n| -n)).unwrap_or(0.0), top.or(bottom.map(|n| -n)).unwrap_or(0.0));
         }
         height + s.margin.top + s.margin.bottom
@@ -826,7 +853,7 @@ impl Flow<'_> {
     fn loose(&mut self, waiting: Waiting<'_, '_>, holder: Holder, height: f32) {
         for (item, x, y) in waiting {
             let s = &item.style;
-            let [top, right, bottom, left] = s.offsets;
+            let [top, right, bottom, left] = offsets(s, holder.width, height);
             let (least, most) = self.sizes(item);
             let room = (holder.width - left.unwrap_or(0.0) - right.unwrap_or(0.0)).max(1.0);
             let sides = { let f = item.frame(); f[1] + f[3] };
@@ -839,7 +866,11 @@ impl Flow<'_> {
             let at = match (left, right) { (Some(l), _) => holder.x + l, (None, Some(r)) => holder.x + holder.width - r - width, _ => x };
             let start = self.mark();
             let mut inside = Vec::new();
+            let around = self.tall.replace(height);
+            // Between two sides there is only one height
+            if let (Some(t), Some(b), None, None, Kind::Element) = (top, bottom, s.height, s.height_part, &item.kind) { self.forced = Some((height - t - b - s.margin.top - s.margin.bottom).max(0.0)); }
             let own = self.block(item, at, 0.0, width, true, &mut Floats::default(), &mut inside);
+            (self.tall, self.forced) = (around, None);
             let to = match (top, bottom) { (Some(t), _) => holder.y + t, (None, Some(b)) => holder.y + height - b - own, _ => y };
             self.shift(start, 0.0, to);
         }
@@ -892,7 +923,7 @@ impl Flow<'_> {
         let mut y = top;
         // The height that the box has at least
         let sides = if s.border_box { let f = item.frame(); f[0] + f[2] } else { 0.0 };
-        let inner = s.height.unwrap_or(0.0).max(s.min_height.unwrap_or(0.0)) - sides;
+        let inner = self.tall.unwrap_or(0.0).max(s.min_height.unwrap_or(0.0) - sides);
         if s.direction == Direction::Column {
             let start = self.mark();
             for (i, c) in items.iter().enumerate() {
@@ -1190,7 +1221,7 @@ fn arrange(doc: &Document, width: f32, font: &Typeface, images: &HashMap<String,
         let work = move || {
             let sheet = Stylesheet::parse_for(&sheets, media);
             let items = Builder { sheet: &sheet, budget: 400_000, addresses: HashMap::new() }.nodes(&doc.children, &[], first, None);
-            let mut flow = Flow { font, images, result: Layout::default(), layer: 0, clip: 0, sheet: &sheet };
+            let mut flow = Flow { tall: None, forced: None, font, images, result: Layout::default(), layer: 0, clip: 0, sheet: &sheet };
             let width = width.max(40.0);
             let (mut floats, mut waiting) = (Floats::default(), Vec::new());
             let bottom = flow.children(&items, TextAlign::Left, 0.0, 0.0, width, &mut floats, &mut waiting).max(floats.bottom());
@@ -1223,6 +1254,23 @@ mod tests {
         assert!(l.height > 60.0);
         assert!(l.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org")));
         assert!(l.runs.iter().all(|r| r.x >= 0.0 && r.y >= 0.0));
+    }
+    #[test] fn heights_and_places_in_percent() {
+        let doc = marder_html::parse("<style>.a{position:relative;height:200px} .b{position:absolute;top:50%;left:25%;width:50%;height:25%;background:#010203} .c{position:absolute;inset:10px;background:#040506} .d{height:50%;background:#070809} .e{aspect-ratio:2/1;width:100px;background:#0a0b0c}</style><div class=a><div class=b></div><div class=c></div><div class=d></div></div><div class=e></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 400.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let a = |color| { let b = l.boxes.iter().find(|b| b.background == Some(color)).unwrap(); (b.x, b.y, b.width, b.height) };
+        let (x, y) = (a(0x070809).0, a(0x070809).1);
+        let wide = a(0x070809).2;
+        assert_eq!(a(0x010203), (x + wide / 4.0, y + 100.0, wide / 2.0, 50.0));
+        assert_eq!(a(0x040506), (x + 10.0, y + 10.0, wide - 20.0, 180.0));
+        assert_eq!((a(0x070809).3, a(0x0a0b0c).3), (100.0, 50.0));
+    }
+    #[test] fn pictures_fill_their_box() {
+        let doc = marder_html::parse("<style>img{width:100px;height:100px;object-fit:cover}</style><p><img src=a.png>").unwrap();
+        let l = layout_page(&doc, Media::default(), &Typeface::fallback(), &HashMap::from([("a.png".to_owned(), (200, 100))]));
+        let i = &l.images[0];
+        assert_eq!((i.width, i.height, i.clip > 0), (200.0, 100.0, true));
+        assert_eq!((l.clips[i.clip as usize - 1].width, l.clips[i.clip as usize - 1].x - i.x), (100.0, 50.0));
     }
     #[test] fn css_changes_boxes_text_and_visibility() {
         let doc = marder_html::parse("<style>.card { padding: 10px; border: 2px solid red; background: blue; color: white; font-family: serif } .hide { display:none }</style><div class='card'>Hello <b>world</b></div><p class='hide'>secret</p>").unwrap();

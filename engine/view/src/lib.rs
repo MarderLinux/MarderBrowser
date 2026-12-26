@@ -58,6 +58,9 @@ pub struct Canvas<'a> {
     pub pixels: &'a mut [u32], pub width: usize, pub height: usize,
     pub clip_top: i32, pub clip_bottom: i32, pub clip_left: i32, pub clip_right: i32,
 }
+/// How strong a color is when its highest byte lets some of the background through.
+fn through(color: u32, alpha: u8) -> u8 { (alpha as u32 * (255 - (color >> 24)) / 255) as u8 }
+
 impl<'a> Canvas<'a> {
     /// Only the rows from `top` to `bottom` can be changed.
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize, top: i32, bottom: i32) -> Self {
@@ -79,15 +82,37 @@ impl Canvas<'_> {
     }
     pub fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, alpha: u8) {
         let r = radius.min(w / 2).min(h / 2).max(0);
+        let alpha = through(color, alpha);
         let y_start = 0.max(self.clip_top - y).max(-y);
         let y_end = h.min(self.clip_bottom - y).min(self.height as i32 - y);
         let x_start = 0.max(-x).max(self.clip_left - x);
         let x_end = w.min(self.width as i32 - x).min(self.clip_right - x);
         for yy in y_start..y_end {
+            // Most rows are filled from one side to the other
+            if alpha == 255 && x_start < x_end && yy >= r && yy < h - r {
+                let row = (y + yy) as usize * self.width;
+                self.pixels[row + (x + x_start) as usize..row + (x + x_end) as usize].fill(color & 0xffffff);
+                continue;
+            }
             for xx in x_start..x_end {
                 let dx = if xx < r { r - xx } else if xx >= w - r { xx - (w - r - 1) } else { 0 };
                 let dy = if yy < r { r - yy } else if yy >= h - r { yy - (h - r - 1) } else { 0 };
                 if dx * dx + dy * dy <= r * r { self.pixel(x + xx, y + yy, color, alpha); }
+            }
+        }
+    }
+    /// Only the edge of a box with round corners.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, border: i32, color: u32) {
+        let inside = |xx: i32, yy: i32, w: i32, h: i32, r: i32| {
+            if xx < 0 || yy < 0 || xx >= w || yy >= h { return false; }
+            let far = |n: i32, all: i32| if n < r { r - n } else if n >= all - r { n - (all - r - 1) } else { 0 };
+            far(xx, w).pow(2) + far(yy, h).pow(2) <= r * r
+        };
+        let r = radius.min(w / 2).min(h / 2).max(0);
+        for yy in 0.max(self.clip_top - y)..h.min(self.clip_bottom - y) {
+            for xx in 0.max(self.clip_left - x)..w.min(self.clip_right - x) {
+                if inside(xx, yy, w, h, r) && !inside(xx - border, yy - border, w - 2 * border, h - 2 * border, (r - border).max(0)) { self.pixel(x + xx, y + yy, color, through(color, 255)); }
             }
         }
     }
@@ -102,6 +127,7 @@ impl Canvas<'_> {
     pub fn text_styled(&mut self, font: &Typeface, x: f32, y: f32, size: usize, text: &str,
         color: u32, family: Family, bold: bool, italic: bool) {
         let mut pen = x;
+        let clear = 255 - (color >> 24);
         for c in text.chars() {
             if let Some((m, bitmap)) = font.letter(c, size, family, bold) {
                 let left = pen.round() as i32 + m.xmin;
@@ -110,7 +136,7 @@ impl Canvas<'_> {
                     // Italic letters lean to the right
                     let lean = if italic { ((m.height as i32 - row as i32 + m.ymin) as f32 * 0.2) as i32 } else { 0 };
                     for col in 0..m.width {
-                    self.pixel(left + lean + col as i32, top + row as i32, color, bitmap[row * m.width + col]);
+                    self.pixel(left + lean + col as i32, top + row as i32, color, (bitmap[row * m.width + col] as u32 * clear / 255) as u8);
                     }
                 }
             } else if let Some(rows) = font8x8::BASIC_FONTS.get(c) {
@@ -118,7 +144,7 @@ impl Canvas<'_> {
                 for (row, bits) in rows.iter().enumerate() { for col in 0..8 {
                     if bits & (1 << col) != 0 {
                         for dy in 0..scale { for dx in 0..scale {
-                            self.pixel(pen as i32 + col * scale + dx, y as i32 + row as i32 * scale + dy, color, 255);
+                            self.pixel(pen as i32 + col * scale + dx, y as i32 + row as i32 * scale + dy, color, clear as u8);
                         }}
                     }
                 }}
@@ -155,7 +181,7 @@ impl Layout {
                 let border = b.border.ceil() as i32;
                 let edge = border > 0 && radius > 0 && b.background.is_some();
                 if edge {
-                    c.round_rect(left, top, w, h, radius, b.border_color, 255);
+                    c.round_frame(left, top, w, h, radius, border, b.border_color);
                     c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
                 } else if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
                 if let Some(d) = (b.picture as usize).checked_sub(1).and_then(|i| self.backdrops.get(i)) {
