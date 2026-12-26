@@ -884,6 +884,10 @@ impl Flow<'_> {
                 None if left.is_some() && right.is_some() => room,
                 None => most.min(room.max(least)),
             };
+            let around = s.margin.left + s.margin.right;
+            let limit = |w: Width| match w { Width::Pixels(n) => n + if s.border_box { 0.0 } else { sides }, Width::Percent(n) => holder.width * n / 100.0 } + around;
+            let width = s.max_width.map_or(width, |w| width.min(limit(w)));
+            let width = s.min_width.map_or(width, |w| width.max(limit(w)));
             let at = match (left, right) { (Some(l), _) => holder.x + l, (None, Some(r)) => holder.x + holder.width - r - width, _ => x };
             let start = self.mark();
             let mut inside = Vec::new();
@@ -1277,6 +1281,13 @@ mod tests {
         assert!(l.height > 60.0);
         assert!(l.runs.iter().any(|r| r.href.as_deref() == Some("https://example.org")));
         assert!(l.runs.iter().all(|r| r.x >= 0.0 && r.y >= 0.0));
+    }
+    #[test] fn free_boxes_have_limits() {
+        let doc = marder_html::parse("<style>.h{position:relative;width:400px;height:90px}.a{position:absolute;right:0;top:0;width:100%;max-width:100px;height:9px;background:#010101}</style><div class=h><div class=a></div></div>").unwrap();
+        let l = layout_page(&doc, Media { width: 800.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let b = l.boxes.iter().find(|b| b.background == Some(0x010101)).unwrap();
+        assert_eq!((b.x - b.x.floor(), b.width), (0.0, 100.0));
+        assert!(b.x >= 300.0);
     }
     #[test] fn margins_below_nothing() {
         let doc = marder_html::parse("<style>body{margin:0}div{height:40px}.a{background:#010101}.b{margin-top:-10px;background:#020202}.c{margin:0 -5px 0 -20px;background:#030303}</style><div class=a></div><div class=b></div><div class=c></div>").unwrap();

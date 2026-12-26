@@ -580,7 +580,7 @@ pub fn run(html: &str, address: &Url, agent: &str, size: Media, loader: Loader, 
             if tell.send(machine.outcome()).is_err() { return; }
         }
     }).ok()?;
-    let first = answers.recv_timeout(time + Duration::from_secs(2)).ok()?;
+    let first = answers.recv_timeout(time + Duration::from_secs(8)).ok()?;
     Some((first, Session { ask, answers }))
 }
 
