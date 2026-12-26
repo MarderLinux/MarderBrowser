@@ -103,6 +103,8 @@ pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
     pub find_edit: bool,
     pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
+    pub download_prompt: Option<(String, String)>,
+    download: Option<mpsc::Receiver<Result<String, String>>>,
     /// How often a part of a page was opened or closed
     folds: u64,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
@@ -110,6 +112,22 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn request_download(&mut self, href: &str) {
+        if self.download.is_some() { self.notice = "A download is already running".into(); return; }
+        let target = Url::parse(&self.tab().entry().page.address).ok().and_then(|u| u.join(href).ok());
+        let Some(target) = target.filter(|u| https(u.as_str()).is_ok()) else {
+            self.notice = "Only HTTPS downloads are supported".into(); return;
+        };
+        self.download_prompt = Some((target.to_string(), crate::downloads::filename(&target)));
+    }
+    pub fn answer_download(&mut self, accept: bool) {
+        let Some((address, name)) = self.download_prompt.take() else { return; };
+        if !accept { self.notice = "Download cancelled".into(); return; }
+        let (sender, receiver) = mpsc::channel();
+        self.download = Some(receiver);
+        self.notice = "Download in progress".into();
+        std::thread::spawn(move || { let _ = sender.send(crate::downloads::save(&address, &name)); });
+    }
     pub fn bookmark(&mut self) {
         let address = self.tab().entry().page.address.clone();
         self.notice = match crate::bookmarks::toggle(&address) {
@@ -122,7 +140,8 @@ impl Browser {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
             form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), folds: 0,
-            next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel() }
+            next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel(),
+            download_prompt: None, download: None }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
@@ -242,6 +261,11 @@ impl Browser {
         true
     }
     pub fn poll(&mut self) -> bool {
+        if let Some(result) = self.download.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.download = None;
+            self.notice = match result { Ok(name) => format!("Saved to Downloads: {name}"), Err(error) => error };
+            return true;
+        }
         if self.inflight.is_none() && self.take_late() { return true; }
         let message = match self.receiver.try_recv() {
             Ok(message) => { self.inflight = None; message }

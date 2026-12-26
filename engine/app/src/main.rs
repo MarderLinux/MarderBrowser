@@ -8,6 +8,7 @@ use url::Url;
 
 mod browser;
 mod bookmarks;
+mod downloads;
 mod chrome;
 mod cookies;
 use browser::Browser;
@@ -618,6 +619,22 @@ fn paint_contents(c: &mut Canvas<'_>, font: &Typeface, page: &Page, browser: &Br
     }
     draw_field_editor(c, font, layout, browser, 0, top);
 }
+
+fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
+    let Some((address, name)) = &browser.download_prompt else { return; };
+    let (w, h) = (scene.width as i32, scene.height as i32);
+    let width = (w - 24).min(440).max(1);
+    let (x, y) = ((w - width) / 2, (h - 120) / 2);
+    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, h);
+    c.round_rect(x, y, width, 120, 12, 0x281a2b, 255);
+    c.text(font, (x + 16) as f32, (y + 10) as f32, 18, "Datei herunterladen?", 0xffe6c6);
+    let name: String = name.chars().take((width as usize / 10).saturating_sub(3)).collect();
+    let host = Url::parse(address).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let host: String = host.chars().take((width as usize / 10).saturating_sub(3)).collect();
+    c.text(font, (x + 16) as f32, (y + 38) as f32, 15, &name, 0xf6e8d8);
+    c.text(font, (x + 16) as f32, (y + 58) as f32, 14, &host, 0xf6e8d8);
+    c.text(font, (x + 16) as f32, (y + 88) as f32, 14, "Enter: Downloads   Esc: Abbrechen", 0xffc46b);
+}
 impl Scene {
     fn set_zoom(&mut self, zoom: f32) {
         self.zoom = (zoom.clamp(0.75, 2.0) * 100.0).round() / 100.0;
@@ -900,6 +917,7 @@ fn run() -> Result<(), String> {
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
     let mut middle_pressed = false;
+    let mut right_pressed = false;
     let mut last_progress = 0;
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
@@ -928,6 +946,15 @@ fn run() -> Result<(), String> {
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
+        if browser.download_prompt.is_some() {
+            if pressed_key(Key::Escape) { browser.answer_download(false); }
+            else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_download(true); }
+            scene.draw(&mut browser, &font);
+            download_dialog(&mut scene, &browser, &font);
+            window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
+            dirty = true;
+            continue;
+        }
         if pressed_key(Key::Escape) {
             if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
         } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Equal) || pressed_key(Key::NumPadPlus)) {
@@ -1042,6 +1069,15 @@ fn run() -> Result<(), String> {
         }
         let over = mouse.filter(|_| !dirty && !changed).map(|(x, y)| scene.link_at(x, y, home));
         let middle = window.get_mouse_down(MouseButton::Middle);
+        let right = window.get_mouse_down(MouseButton::Right);
+        if right && !right_pressed {
+            if let Some((x, y)) = mouse {
+                if let Some(link) = scene.link_at(x, y, home) {
+                    browser.request_download(&link); dirty = true;
+                }
+            }
+        }
+        right_pressed = right;
         if middle && !middle_pressed {
             if let Some((x, y)) = mouse {
                 if let Some(link) = scene.link_at(x, y, home) {
@@ -1077,7 +1113,7 @@ fn run() -> Result<(), String> {
             }
         }
         pressed = down;
-        if dirty { scene.draw(&mut browser, &font); dirty = false; }
+        if dirty { scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); dirty = false; }
         window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
     }
     Ok(())

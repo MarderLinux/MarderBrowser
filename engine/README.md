@@ -84,6 +84,8 @@ Use Ctrl+F to search the current page. Enter advances to the next match. Drag ov
 
 Use Ctrl+mouse wheel or Ctrl+plus/minus to zoom web pages. Ctrl+0 restores 100%. The supported range is 75% to 200%.
 
+Right-click a link to request a download. Confirm with Enter or cancel with Escape. Files are saved to Downloads without overwriting existing files or opening them. Downloads are limited to 64 MiB.
+
 Ctrl+D adds or removes the current HTTPS address from bookmarks. Saved links appear on the home page. Bookmarks are stored in the user's application data directory. HTML documents support UTF-8, UTF-16 with a byte order mark and Windows-1252, including common Latin-1 labels.
 
 ## Session cookies
