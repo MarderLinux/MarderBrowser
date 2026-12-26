@@ -552,7 +552,7 @@ impl Flow<'_> {
                 while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
                 let w = self.measure(&text, s);
                 let x = s.margin.left + frame[3] + if s.text_align == TextAlign::Center { ((room - w) / 2.0).max(0.0) } else { 0.0 };
-                self.result.runs.push(Run { x, y: s.margin.top + frame[0], size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w, italic: false, underline: false });
+                self.result.runs.push(Run { x, y: s.margin.top + frame[0], size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false });
                 (height + s.margin.top + s.margin.bottom, s.margin.top + frame[0] + s.size)
             }
             _ => {

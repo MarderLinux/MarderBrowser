@@ -17,6 +17,14 @@ fn search_address(input: &str) -> Option<Url> {
     Some(url)
 }
 
+/// The address behind a link. Results of the search lead to their page without a detour,
+/// and old links without encryption are tried with it.
+fn direct(link: &Url) -> String {
+    let search = link.host_str().is_some_and(|h| h == "duckduckgo.com" || h.ends_with(".duckduckgo.com")) && link.path() == "/l/";
+    let target = search.then(|| link.query_pairs().find(|(k, _)| k == "uddg").and_then(|(_, v)| Url::parse(&v).ok())).flatten().unwrap_or_else(|| link.clone());
+    match target.as_str().strip_prefix("http://") { Some(rest) => format!("https://{rest}"), None => target.into() }
+}
+
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
@@ -205,10 +213,15 @@ impl Browser {
         }
         if href == "marder:home" { self.navigate(href, false); return; }
         let base = &self.tab().entry().page.address;
-        let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| u.to_string())
+        let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| direct(&u))
             .unwrap_or_else(|| href.to_owned());
         if https(&target).is_ok() { self.navigate(&target, false); }
         else { self.notice = "Only HTTPS links are supported".into(); }
+    }
+    /// Changes whenever a field has another content.
+    pub fn form_state(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        self.form_values.iter().fold(0, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
     }
     fn form_control(&mut self, id: usize) {
         let forms = self.tab().entry().page.doc.forms();
@@ -316,5 +329,11 @@ mod tests {
         assert_eq!(b.tab().entry().page.address, "https://example.org/");
         assert!(b.inflight.as_ref().unwrap().timed_out);
         assert!(!b.poll());
+    }
+    #[test] fn links_lead_to_their_page() {
+        for (link, want) in [("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1&rut=x", "https://example.org/a?b=1"), ("http://example.org/a", "https://example.org/a"),
+            ("https://example.org/l/?uddg=https://x.org", "https://example.org/l/?uddg=https://x.org"), ("https://duckduckgo.com/l/?uddg=nothing", "https://duckduckgo.com/l/?uddg=nothing")] {
+            assert_eq!(direct(&Url::parse(link).unwrap()), want);
+        }
     }
 }

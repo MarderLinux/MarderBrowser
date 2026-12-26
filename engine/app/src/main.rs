@@ -1,8 +1,8 @@
 use chrono::{Local, Timelike};
 use image::ImageReader;
 use marder_html::{Document, Node, StyleSource};
-use marder_view::{layout_with_images, Canvas, Family, Layout, Typeface};
-use minifb::{InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use marder_view::{layout_page, layout_with_images, Canvas, Family, ImageRun, Layout, Media, Typeface};
+use minifb::{CursorStyle, InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write}, path::Path, rc::Rc, time::{Duration, Instant}};
 use url::Url;
 
@@ -12,6 +12,14 @@ mod cookies;
 use browser::Browser;
 const CHROME: i32 = 112;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Stylesheets and images may take this long, then the page is shown without the rest
+const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_SHEETS: usize = 24;
+const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAGES: usize = 48;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The width of the bar for scrolling
+const BAR: i32 = 12;
 const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><p>Gib oben eine HTTPS-Adresse ein.</p>";
 const DAY: &[u8] = include_bytes!("../../assets/Forest.jpg");
 const EVENING: &[u8] = include_bytes!("../../assets/Ember.jpg");
@@ -61,18 +69,28 @@ fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Insta
 }
 
 fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
+    fetch_for(input, origin, None, limit, deadline)
+}
+
+/// Loads a part of a page. Other servers get no cookies and cannot set any.
+fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _)| bytes)
+}
+
+fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
     static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
     let jar = COOKIES.get_or_init(Default::default);
     let mut url = https(input)?;
     for _ in 0..6 {
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
-        let timeout = remaining(deadline)?.min(if origin.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
+        let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
+        let own = page.is_none_or(|p| p.origin() == url.origin());
         let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
-        let cookie = jar.lock().ok().and_then(|mut j| j.header(&url));
+        let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = agent.get(url.as_str());
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         let response = request.call().map_err(|_| "HTTPS request failed".to_string())?;
-        if let Ok(mut jar) = jar.lock() {
+        if let (true, Ok(mut jar)) = (own, jar.lock()) {
             for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
         }
         remaining(deadline)?;
@@ -118,14 +136,62 @@ fn read_file(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Works on several things at the same time and keeps their order.
+fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..items.len().min(8)).map(|_| scope.spawn(|| {
+            let mut own = Vec::new();
+            while let Some((i, item)) = { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); items.get(i).map(|item| (i, item)) } { own.push((i, work(item))); }
+            own
+        })).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// Resolves the escapes of an address.
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
+    while i < bytes.len() {
+        let code = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        out.push(code.unwrap_or(bytes[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i32) {
+    let Some(picture) = page.images.get(&image.src) else { return; };
+    let (width, height) = ((image.width.round() as i32).max(1), (image.height.round() as i32).max(1));
+    for dy in 0.max(CHROME - y)..height.min(c.height as i32 - y) {
+        for dx in 0.max(-x)..width.min(c.width as i32 - x) {
+            // The middle of the pixels that become one, so that small images stay readable
+            let (sx, sy) = (dx as u32 * picture.width / width as u32, dy as u32 * picture.height / height as u32);
+            let (ex, ey) = (((dx as u32 + 1) * picture.width / width as u32).clamp(sx + 1, sx + 4), ((dy as u32 + 1) * picture.height / height as u32).clamp(sy + 1, sy + 4));
+            let (mut sum, mut count) = ([0u32; 4], 0);
+            for yy in sy..ey.min(picture.height) { for xx in sx..ex.min(picture.width) {
+                let i = ((yy * picture.width + xx) * 4) as usize;
+                let p = &picture.rgba[i..i + 4];
+                for k in 0..3 { sum[k] += p[k] as u32 * p[3] as u32; }
+                sum[3] += p[3] as u32; count += 1;
+            }}
+            if count == 0 || sum[3] == 0 { continue; }
+            c.pixel(x + dx, y + dy, (sum[0] / sum[3]) << 16 | (sum[1] / sum[3]) << 8 | sum[2] / sum[3], (sum[3] / count) as u8);
+        }
+    }
+}
+
 struct Picture { width: u32, height: u32, rgba: Vec<u8> }
 impl Picture {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().ok()?;
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(2048);
-        limits.max_image_height = Some(2048);
-        limits.max_alloc = Some(32 * 1024 * 1024);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
         reader.limits(limits);
         let image = reader.decode().ok()?.to_rgba8();
         Some(Self { width: image.width(), height: image.height(), rgba: image.into_raw() })
@@ -134,7 +200,7 @@ impl Picture {
 
 fn image_sources(nodes: &[Node], out: &mut Vec<String>) {
     for node in nodes {
-        if out.len() >= 8 { return; }
+        if out.len() >= MAX_IMAGES { return; }
         if let Node::Element { image, children, .. } = node {
             if let Some(info) = image {
                 if !out.contains(&info.src) { out.push(info.src.clone()); }
@@ -145,6 +211,7 @@ fn image_sources(nodes: &[Node], out: &mut Vec<String>) {
 }
 
 struct Page {
+    id: u64,
     doc: Document, address: String, home: bool,
     images: HashMap<String, Picture>, dimensions: HashMap<String, (u32, u32)>,
 }
@@ -155,46 +222,27 @@ impl Page {
     fn new_until(html: &str, address: String, home: bool, deadline: Instant) -> Result<Self, String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let base = https(&address).ok();
-        let mut loaded = 0;
-        let mut total = 0;
-        let mut sheets = Vec::new();
-        for source in doc.styles.drain(..) {
-            let css = match source {
-                StyleSource::Inline(css) => Some(css),
-                StyleSource::Link(link) if loaded < 8 => {
-                    loaded += 1;
-                    base.as_ref().and_then(|b| b.join(&link).ok())
-                        .and_then(|u| fetch_scoped(u.as_str(), base.as_ref(), 65_536, deadline).ok())
-                        .map(|(css, _)| css)
-                }
-                _ => None,
-            };
-            if let Some(css) = css {
-                if total + css.len() <= 65_536 {
-                    total += css.len();
-                    sheets.push(StyleSource::Inline(css));
-                }
-            }
-        }
-        doc.styles = sheets;
+        let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
+        let part = |link: &str, limit: usize| base.as_ref().and_then(|b| fetch_part(b.join(link).ok()?.as_str(), b, limit, deadline));
+        let mut left = MAX_SHEETS;
+        doc.styles.retain(|s| match s { StyleSource::Inline(_) => true, StyleSource::Link(_) if left > 0 => { left -= 1; true } _ => false });
+        doc.styles = parallel(&doc.styles, |source| match source {
+            StyleSource::Inline(css) => css.clone(),
+            StyleSource::Link(link) => part(link, MAX_SHEET_BYTES).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+        }).into_iter().map(StyleSource::Inline).collect();
         let mut sources = Vec::new();
         image_sources(&doc.children, &mut sources);
-        let mut images = HashMap::new();
-        let mut dimensions = HashMap::new();
-        let mut decoded_bytes = 0usize;
-        for src in sources {
-            let bytes = if src == "marder:logo" { Some(LOGO.to_vec()) }
-                else { base.as_ref().and_then(|b| b.join(&src).ok())
-                    .and_then(|u| fetch_bytes(u.as_str(), base.as_ref(), 4 * 1024 * 1024, deadline).ok())
-                    .map(|(bytes, _)| bytes) };
-            if let Some(pic) = bytes.as_deref().and_then(Picture::decode) {
-                if decoded_bytes + pic.rgba.len() > 8 * 1024 * 1024 { continue; }
-                decoded_bytes += pic.rgba.len();
-                dimensions.insert(src.clone(), (pic.width, pic.height));
-                images.insert(src, pic);
-            }
+        let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
+        let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
+        for (src, picture) in sources.into_iter().zip(pictures) {
+            let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
+            decoded_bytes += picture.rgba.len();
+            dimensions.insert(src.clone(), (picture.width, picture.height));
+            images.insert(src, picture);
         }
-        Ok(Self { doc, address, home, images, dimensions })
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self { id, doc, address, home, images, dimensions })
     }
     fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
     fn error(address: &str) -> Self {
@@ -251,32 +299,38 @@ fn background_at(width: usize, height: usize, hour: u32) -> Vec<u32> {
     pixels
 }
 
-struct Scene { width: usize, height: usize, hour: u32, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32 }
+struct Scene {
+    width: usize, height: usize, hour: u32, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32,
+    /// The page and the state of its fields that the layout is for
+    laid: Option<(u64, u64)>,
+    hover: Option<String>,
+}
 impl Scene {
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0 }
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, laid: None, hover: None }
     }
     fn draw(&mut self, browser: &mut Browser, font: &Typeface) {
         let page = browser.tab().entry().page.clone();
         self.scroll = browser.tab().entry().scroll;
-        if page.home { self.pixels.copy_from_slice(&self.bg); }
-        else { self.pixels.fill(0x291e30); }
+        if !page.home { self.draw_page(&page, browser, font); return; }
+        self.laid = None;
+        self.pixels.copy_from_slice(&self.bg);
         let w = self.width as i32;
         let h = self.height as i32;
         let margin = 32.min(w / 12).max(8);
         let panel_x = margin;
         let home_width = if !(6..21).contains(&self.hour) { 260 } else { 360 };
-        let panel_w = if page.home { (w - margin * 2).min(home_width) } else { w - margin * 2 };
+        let panel_w = (w - margin * 2).min(home_width);
         self.layout = layout_with_images(&page.doc, (panel_w - 48).max(40) as f32, font, &page.dimensions);
-        let hero = if page.home { 185 } else { 20 };
+        let hero = 185;
         let total = hero as f32 + self.layout.height + 64.0;
         self.scroll = self.scroll.clamp(0.0, (total - (h - CHROME) as f32).max(0.0));
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let top = CHROME - self.scroll as i32;
         let mut c = Canvas { pixels: &mut self.pixels, width: self.width, height: self.height, clip_top: CHROME, clip_bottom: h };
-        c.round_rect(0, CHROME, w, h - CHROME, 0, 0x160e1c, if page.home { 18 } else { 62 });
-        if page.home {
+        c.round_rect(0, CHROME, w, h - CHROME, 0, 0x160e1c, 18);
+        {
             c.round_rect(panel_x, top + 12, panel_w, 163, 24, 0xd5a982, 85);
             c.round_rect(panel_x + 1, top + 13, panel_w - 2, 161, 23, 0x281a2b, 115);
             let greeting = match self.hour {
@@ -289,46 +343,67 @@ impl Scene {
         }
         let body_y = top + hero;
         let body_h = (self.layout.height as i32 + 44).max(60);
-        if page.home {
-            c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0xd5a982, 70);
-            c.round_rect(panel_x + 1, body_y + 1, panel_w - 2, body_h - 2, 21, 0x281a2b, 135);
-        } else { c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0x201424, 220); }
-        for b in &self.layout.boxes {
-            let x = panel_x + 24 + b.x.round() as i32;
-            let y = body_y + 18 + b.y.round() as i32;
-            let width = b.width.round() as i32;
-            let height = b.height.round() as i32;
-            if let Some(color) = b.background { c.round_rect(x, y, width, height, 0, color, 255); }
-            let border = b.border.ceil() as i32;
-            if border > 0 && width > 0 && height > 0 {
-                for (dx, dy, w, h) in [(0,0,width,border), (0,height-border,width,border),
-                    (0,0,border,height), (width-border,0,border,height)] {
-                    c.round_rect(x + dx, y + dy, w, h, 0, b.border_color, 255);
-                }
+        c.round_rect(panel_x, body_y, panel_w, body_h, 22, 0xd5a982, 70);
+        c.round_rect(panel_x + 1, body_y + 1, panel_w - 2, body_h - 2, 21, 0x281a2b, 135);
+        self.layout.paint(&mut c, font, panel_x + 24, body_y + 18, |image, c, x, y| draw_picture(&page, image, c, x, y));
+        chrome::draw(&mut c, browser, font);
+    }
+
+    /// A page of the web uses the whole window. It is only laid out again when something has changed.
+    fn draw_page(&mut self, page: &Page, browser: &mut Browser, font: &Typeface) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let view = (h - CHROME).max(1) as f32;
+        let key = (page.id, browser.form_state());
+        if self.laid != Some(key) {
+            let media = Media { width: (w - BAR).max(40) as f32, height: view, dark: false };
+            self.layout = layout_page(&page.doc, media, font, &page.dimensions);
+            // A new page begins at the place that its address names
+            if self.laid.is_none_or(|old| old.0 != page.id) && self.scroll == 0.0 {
+                if let Some(place) = Url::parse(&page.address).ok().and_then(|u| u.fragment().and_then(|f| self.place(f))) { self.scroll = place; }
             }
+            self.laid = Some(key);
         }
-        for image in &self.layout.images {
-            let Some(picture) = page.images.get(&image.src) else { continue; };
-            let x = panel_x + 24 + image.x.round() as i32;
-            let y = body_y + 18 + image.y.round() as i32;
-            let width = (image.width.round() as i32).max(1);
-            let height = (image.height.round() as i32).max(1);
-            for dy in 0.max(CHROME - y)..height.min(h - y) {
-                for dx in 0.max(-x)..width.min(w - x) {
-                    let sx = (dx as u32 * picture.width / width as u32).min(picture.width - 1);
-                    let sy = (dy as u32 * picture.height / height as u32).min(picture.height - 1);
-                    let i = ((sy * picture.width + sx) * 4) as usize;
-                    let p = &picture.rgba[i..i+4];
-                    c.pixel(x + dx, y + dy, (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32, p[3]);
-                }
-            }
+        self.scroll = self.scroll.clamp(0.0, (self.layout.height + 24.0 - view).max(0.0));
+        browser.tab_mut().entry_mut().scroll = self.scroll;
+        let (bar_top, bar_length) = self.bar();
+        let mut c = Canvas { pixels: &mut self.pixels, width: self.width, height: self.height, clip_top: CHROME, clip_bottom: h };
+        c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
+        self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
+        if self.layout.height + 24.0 > view {
+            c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
+            c.round_rect(w - BAR + 2, bar_top as i32, BAR - 4, bar_length as i32, 4, 0x6b5870, 220);
         }
-        for r in &self.layout.runs {
-            let y = body_y as f32 + 18.0 + r.y;
-            if y + r.size as f32 * 1.5 < CHROME as f32 || y > h as f32 { continue; }
-            c.text_with(font, (panel_x + 24) as f32 + r.x, y, r.size, &r.text, r.color, r.family, r.bold);
+        if let Some(link) = self.hover.as_ref().filter(|l| !l.starts_with("marder:")) {
+            let text: String = link.chars().take(((w - 40) / 9).max(1) as usize).collect();
+            let width = font.measure(&text, 14) as i32 + 20;
+            c.round_rect(0, h - 27, width, 27, 6, 0x201526, 235);
+            c.text(font, 10.0, (h - 24) as f32, 14, &text, 0xf6e8d8);
         }
         chrome::draw(&mut c, browser, font);
+    }
+
+    /// Where the bar for scrolling begins and how long it is.
+    fn bar(&self) -> (f32, f32) {
+        let view = (self.height as f32 - CHROME as f32).max(1.0);
+        let all = (self.layout.height + 24.0).max(view);
+        let length = (view * view / all).max(30.0).min(view);
+        (CHROME as f32 + (view - length) * (self.scroll / (all - view).max(1.0)).clamp(0.0, 1.0), length)
+    }
+
+    /// The height of the element with this id. The name may come from an address.
+    fn place(&self, name: &str) -> Option<f32> {
+        let plain = decode(name);
+        self.layout.anchors.iter().find(|a| a.0 == name || a.0 == plain).map(|a| a.1)
+    }
+
+    /// The link at this place of the window.
+    fn link_at(&self, x: f32, y: f32, home: bool) -> Option<String> {
+        if y < CHROME as f32 { return None; }
+        let margin = 32.min(self.width as i32 / 12).max(8) as f32;
+        let (left, top) = if home { (margin + 24.0, CHROME as f32 - self.scroll + 203.0) } else { (0.0, CHROME as f32 - self.scroll) };
+        let (x, y) = (x - left, y - top);
+        self.layout.runs.iter().rev().find(|r| r.href.is_some() && x >= r.x && x <= r.x + r.width && y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45).and_then(|r| r.href.clone())
+            .or_else(|| self.layout.images.iter().rev().find(|r| r.href.is_some() && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).and_then(|r| r.href.clone()))
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
         if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {
@@ -398,6 +473,7 @@ fn run() -> Result<(), String> {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             return snapshot(page, path, false);
         }
+        [flag, url, path] if flag == "--snapshot-url" => { return snapshot(bounded_load(url.clone())?, path, false); }
         [flag, path] if flag == "--snapshot-browser" => {
             let page = Page::new(include_str!("../../browser-example.html"), "marder:demo".into(), false)?;
             return snapshot(page, path, true);
@@ -414,7 +490,7 @@ fn run() -> Result<(), String> {
             scene.draw(&mut Browser::new(Page::home()), &font());
             return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
         }
-        _ => return Err("Usage: marder-browser [--file PATH | --url HTTPS_URL | --check-url HTTPS_URL | --snapshot PPM_PATH | --smoke-window]".into()),
+        _ => return Err("Usage: marder-browser [--file PATH | --url HTTPS_URL | --check-url HTTPS_URL | --snapshot-url HTTPS_URL PATH | --snapshot PPM_PATH | --smoke-window]".into()),
     };
     let font = font();
     let mut window = Window::new("Marder Browser · Experiment", 1000, 720, WindowOptions { resize: true, ..WindowOptions::default() })
@@ -427,6 +503,7 @@ fn run() -> Result<(), String> {
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
+    let mut dragging = false;
     let mut dirty = true;
     let started = Instant::now();
     let mut last_minute = Local::now().timestamp() / 60;
@@ -485,6 +562,13 @@ fn run() -> Result<(), String> {
             else if pressed_key(Key::Home) { browser.editor.move_to(-2); dirty = true; }
             else if pressed_key(Key::End) { browser.editor.move_to(2); dirty = true; }
             else if !ctrl && !alt && !typed.is_empty() { browser.editor.insert(&typed); dirty = true; }
+        } else {
+            let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0);
+            let again = |key| window.is_key_pressed(key, KeyRepeat::Yes);
+            let way = if again(Key::PageDown) || again(Key::Space) { view } else if again(Key::PageUp) { -view }
+                else if again(Key::Down) { 56.0 } else if again(Key::Up) { -56.0 }
+                else if pressed_key(Key::Home) { -1e9 } else if pressed_key(Key::End) { 1e9 } else { 0.0 };
+            if way != 0.0 { let entry = browser.tab_mut().entry_mut(); entry.scroll = (entry.scroll + way).max(0.0); dirty = true; }
         }
         let (w, h) = window.get_size();
         if w == 0 || h == 0 || w > 4096 || h > 4096 { window.update(); continue; }
@@ -494,22 +578,33 @@ fn run() -> Result<(), String> {
             entry.scroll = (entry.scroll - dy * 48.0).max(0.0); dirty = true;
         }
         let down = window.get_mouse_down(MouseButton::Left);
-        if down && !pressed {
-            if let Some((x, y)) = window.get_mouse_pos(MouseMode::Discard) {
+        let home = browser.tab().entry().page.home;
+        let mouse = window.get_mouse_pos(MouseMode::Discard);
+        let over = mouse.filter(|_| !dirty && !changed).map(|(x, y)| scene.link_at(x, y, home));
+        if let Some(over) = &over {
+            if *over != scene.hover {
+                window.set_cursor_style(if over.is_some() { CursorStyle::OpenHand } else { CursorStyle::Arrow });
+                scene.hover = over.clone(); dirty = true;
+            }
+        }
+        if !down { dragging = false; }
+        if let (true, Some((x, y))) = (down, window.get_mouse_pos(MouseMode::Clamp)) {
+            if !pressed && !home && x >= (w as i32 - BAR) as f32 && y >= CHROME as f32 { dragging = true; }
+            if dragging {
+                let view = (h as f32 - CHROME as f32).max(1.0);
+                let (_, length) = scene.bar();
+                let part = ((y - CHROME as f32 - length / 2.0) / (view - length).max(1.0)).clamp(0.0, 1.0);
+                browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view).max(0.0); dirty = true;
+            } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
-                else if !changed && y >= CHROME as f32 {
-                    let margin = 32.min(w as i32 / 12).max(8) as f32;
-                    let entry = browser.tab().entry();
-                    let body_y = CHROME as f32 - entry.scroll + if entry.page.home { 185.0 } else { 20.0 } + 18.0;
-                    let link = scene.layout.runs.iter().find(|r| r.href.is_some() && x >= margin + 24.0 + r.x
-                        && x <= margin + 24.0 + r.x + font.measure_with(&r.text, r.size, r.family, r.bold)
-                        && y >= body_y + r.y && y < body_y + r.y + r.size as f32 * 1.45)
-                        .and_then(|r| r.href.clone())
-                        .or_else(|| scene.layout.images.iter().find(|r| r.href.is_some() && x >= margin + 24.0 + r.x
-                            && x < margin + 24.0 + r.x + r.width && y >= body_y + r.y && y < body_y + r.y + r.height)
-                            .and_then(|r| r.href.clone()));
-                    if let Some(link) = link { browser.link(&link); dirty = true; }
-                }
+                else if let Some(Some(link)) = over {
+                    // A link to a place on the same page only scrolls
+                    match link.strip_prefix('#').filter(|_| !home) {
+                        Some(name) => if let Some(place) = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(name) } { browser.tab_mut().entry_mut().scroll = place; },
+                        None => browser.link(&link),
+                    }
+                    dirty = true;
+                } else if browser.editor.focused && y >= CHROME as f32 { browser.editor.focused = false; browser.form_edit = None; dirty = true; }
             }
         }
         pressed = down;
@@ -557,5 +652,25 @@ mod tests {
         scene.draw(&mut Browser::new(Page::home()), &Typeface::fallback());
         assert!(!scene.layout.runs.is_empty());
         assert_eq!(scene.pixels.len(), 320 * 240);
+    }
+    #[test] fn pages_fill_the_window_and_have_links() {
+        let html = format!("<body style='background:#eeeeff'><p><a href='/next'>Next</a></p>{}<p id='Größe'>End</p>", "<p>Text</p>".repeat(100));
+        let mut browser = Browser::new(Page::new(&html, "https://example.org/#Gr%C3%B6%C3%9Fe".into(), false).unwrap());
+        let mut scene = Scene::new(400, 300);
+        scene.draw(&mut browser, &Typeface::fallback());
+        assert_eq!(scene.pixels[299 * 400 + 200], 0xeeeeff);
+        // The address names a place at the end of the page
+        assert!(scene.scroll > 1000.0 && browser.tab().entry().scroll == scene.scroll);
+        assert!(scene.link_at(5.0, CHROME as f32 + 5.0, false).is_none());
+        browser.tab_mut().entry_mut().scroll = 0.0;
+        scene.draw(&mut browser, &Typeface::fallback());
+        assert_eq!(scene.link_at(5.0, CHROME as f32 + 5.0, false).as_deref(), Some("/next"));
+        assert_eq!(scene.bar().0, CHROME as f32);
+    }
+    #[test] fn parts_keep_their_order() {
+        let items: Vec<u64> = (0..50).collect();
+        assert_eq!(parallel(&items, |n| { std::thread::sleep(Duration::from_millis(50 - n)); n * 2 }), items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!(parallel(&[] as &[u8], |n| *n), []);
+        assert_eq!((decode("a%20b%C3%BC%"), decode("%zz%4")), ("a bü%".into(), "%zz%4".into()));
     }
 }
