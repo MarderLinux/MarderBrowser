@@ -1,0 +1,10 @@
+[package]
+name = "marder-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+marder-html = { path = "../html" }
+fontdue = "0.9"
+font8x8 = "0.3"

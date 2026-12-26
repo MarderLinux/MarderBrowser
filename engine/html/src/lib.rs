@@ -1,0 +1,167 @@
+//! A bounded, deliberately small HTML reader for the first Marder pages.
+
+pub const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_NODES: usize = 50_000;
+const MAX_DEPTH: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Element { tag: String, href: Option<String>, children: Vec<Node> },
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    pub children: Vec<Node>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { TooLarge, TooDeep, TooManyNodes }
+
+struct Frame { tag: String, href: Option<String>, children: Vec<Node> }
+
+fn close(stack: &mut Vec<Frame>) {
+    if stack.len() <= 1 { return; }
+    let f = stack.pop().unwrap();
+    stack.last_mut().unwrap().children.push(Node::Element {
+        tag: f.tag, href: f.href, children: f.children,
+    });
+}
+
+fn entities(text: &str) -> String {
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('&') {
+        result.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        let decoded = rest.char_indices().take(13).find(|(_, c)| *c == ';').map(|(n, _)| n).and_then(|n| {
+            let key = &rest[..n];
+            let c = match key {
+                "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"',
+                "apos" => '\'', "nbsp" => '\u{a0}',
+                _ => {
+                    let value = if let Some(hex) = key.strip_prefix("#x").or_else(|| key.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else { key.strip_prefix('#').and_then(|v| v.parse().ok()) };
+                    char::from_u32(value?).filter(|c| *c != '\0').unwrap_or('\u{fffd}')
+                }
+            };
+            Some((n, c))
+        });
+        if let Some((n, c)) = decoded { result.push(c); rest = &rest[n + 1..]; }
+        else { result.push('&'); }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn href_attribute(mut attrs: &str) -> Option<String> {
+    while !attrs.trim_start().is_empty() {
+        attrs = attrs.trim_start();
+        let n = attrs.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(attrs.len());
+        if n == 0 { attrs = &attrs[1..]; continue; }
+        let name = &attrs[..n];
+        attrs = attrs[n..].trim_start();
+        let mut value = "";
+        if let Some(after) = attrs.strip_prefix('=') {
+            attrs = after.trim_start();
+            if attrs.starts_with(['"', '\'']) {
+                let quote = attrs.as_bytes()[0] as char;
+                attrs = &attrs[1..];
+                let end = attrs.find(quote).unwrap_or(attrs.len());
+                value = &attrs[..end];
+                attrs = attrs.get(end + 1..).unwrap_or("");
+            } else {
+                let end = attrs.find(char::is_whitespace).unwrap_or(attrs.len());
+                value = &attrs[..end];
+                attrs = &attrs[end..];
+            }
+        }
+        if name.eq_ignore_ascii_case("href") { return Some(entities(value)); }
+    }
+    None
+}
+
+pub fn parse(input: &str) -> Result<Document, Error> {
+    if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
+    let mut stack = vec![Frame { tag: String::new(), href: None, children: vec![] }];
+    let mut rest = input;
+    let mut count = 0;
+    while !rest.is_empty() {
+        count += 1;
+        if count > MAX_NODES { return Err(Error::TooManyNodes); }
+        if rest.starts_with("<!--") {
+            rest = rest.find("-->").map(|n| &rest[n + 3..]).unwrap_or("");
+            continue;
+        }
+        if !rest.starts_with('<') {
+            let n = rest.find('<').unwrap_or(rest.len());
+            stack.last_mut().unwrap().children.push(Node::Text(entities(&rest[..n])));
+            rest = &rest[n..];
+            continue;
+        }
+        // A quoted > does not end a tag.
+        let mut quote = None;
+        let end = rest.char_indices().skip(1).find_map(|(i, c)| {
+            if let Some(q) = quote { if c == q { quote = None; } }
+            else if c == '"' || c == '\'' { quote = Some(c); }
+            else if c == '>' { return Some(i); }
+            None
+        });
+        let Some(end) = end else {
+            stack.last_mut().unwrap().children.push(Node::Text(rest.to_owned()));
+            break;
+        };
+        let raw = rest[1..end].trim();
+        rest = &rest[end + 1..];
+        if raw.starts_with(['!', '?']) || raw.is_empty() { continue; }
+        if let Some(closing) = raw.strip_prefix('/') {
+            let tag = closing.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if let Some(i) = stack.iter().rposition(|f| f.tag == tag).filter(|&i| i > 0) {
+                while stack.len() > i { close(&mut stack); }
+            }
+            continue;
+        }
+        let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len());
+        let tag = raw[..n].to_ascii_lowercase();
+        if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { continue; }
+        if tag == "p" || tag == "li" {
+            if stack.last().unwrap().tag == tag { close(&mut stack); }
+        }
+        // Raw text cannot introduce visible elements.
+        if tag == "script" || tag == "style" {
+            let closing = format!("</{tag}");
+            rest = rest.as_bytes().windows(closing.len()).position(|w| w.eq_ignore_ascii_case(closing.as_bytes()))
+                .map(|i| &rest[i..]).unwrap_or("");
+            continue;
+        }
+        let href = if tag == "a" { href_attribute(&raw[n..]) } else { None };
+        let void = matches!(tag.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr");
+        if void || raw.ends_with('/') {
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, children: vec![] });
+        } else {
+            if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
+            stack.push(Frame { tag, href, children: vec![] });
+        }
+    }
+    while stack.len() > 1 { close(&mut stack); }
+    Ok(Document { children: stack.pop().unwrap().children })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn parses_links_and_entities() {
+        let d = parse("<P>A &amp; B <a HREF='https://x/?a=1&amp;b=2'>go</a></P>").unwrap();
+        let Node::Element { tag, children, .. } = &d.children[0] else { panic!() };
+        assert_eq!(tag, "p");
+        assert_eq!(children[0], Node::Text("A & B ".into()));
+        assert!(matches!(&children[1], Node::Element { href: Some(h), .. } if h == "https://x/?a=1&b=2"));
+    }
+    #[test] fn bounds_and_malformed_input() {
+        assert_eq!(parse(&"x".repeat(MAX_BYTES + 1)), Err(Error::TooLarge));
+        assert_eq!(parse(&"<div>".repeat(130)), Err(Error::TooDeep));
+        assert!(parse("<p>unfinished <a href='").is_ok());
+        assert!(parse("<!-- x --> <script>bad <p></script><p>ok").is_ok());
+    }
+}

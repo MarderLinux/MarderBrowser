@@ -1,0 +1,14 @@
+[package]
+name = "marder-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+marder-html = { path = "../html" }
+marder-view = { path = "../view" }
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
