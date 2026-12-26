@@ -25,6 +25,15 @@ fn direct(link: &Url) -> String {
     match target.as_str().strip_prefix("http://") { Some(rest) => format!("https://{rest}"), None => target.into() }
 }
 
+fn form_target(base: &str, action: &str, method: &str, query: String) -> Option<(Url, Option<String>)> {
+    if !matches!(method, "get" | "post") || query.len() > 8192 { return None; }
+    let base = https(base).ok()?;
+    let mut target = base.join(action).ok()?;
+    if target.origin() != base.origin() || https(target.as_str()).is_err() { return None; }
+    if method == "get" { target.set_query(Some(&query)); }
+    Some((target, (method == "post").then_some(query)))
+}
+
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
@@ -356,14 +365,7 @@ impl Browser {
                     self.notice = "Form is too large".into(); return;
                 };
                 let base = &self.tab().entry().page.address;
-                let target = Url::parse(base).ok().and_then(|u| {
-                    let mut target = u.join(&form.action).ok()?;
-                    if target.origin() != u.origin() || target.scheme() != "https" { return None; }
-                    if form.method == "get" { target.set_query(Some(&query)); }
-                    Some(target)
-                });
-                if let Some(target) = target {
-                    let body = (form.method == "post").then_some(query);
+                if let Some((target, body)) = form_target(base, &form.action, &form.method, query) {
                     self.navigate_request(target.as_str(), false, body);
                 }
                 else { self.notice = "Only same-origin HTTPS forms are supported".into(); }
@@ -396,6 +398,26 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn posts_keep_fields_out_of_addresses_and_reject_other_origins() {
+        let (url, body) = form_target("https://example.org/a", "/submit", "post", "q=a+b".into()).unwrap();
+        assert_eq!(url.as_str(), "https://example.org/submit");
+        assert_eq!(body.as_deref(), Some("q=a+b"));
+        assert!(form_target("https://example.org/", "https://other.example/", "post", "x=1".into()).is_none());
+        assert!(form_target("https://example.org/", "http://example.org/", "post", "x=1".into()).is_none());
+        let (url, body) = form_target("https://example.org/", "/search", "get", "q=a+b".into()).unwrap();
+        assert_eq!(url.query(), Some("q=a+b")); assert!(body.is_none());
+    }
+    #[test] fn download_requires_confirmation_and_can_be_cancelled() {
+        let page = Page::new("<p>Page</p>", "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        browser.request_download("/file.txt");
+        assert_eq!(browser.download_prompt.as_ref().map(|p| p.1.as_str()), Some("file.txt"));
+        assert!(browser.download.is_none());
+        browser.answer_download(false);
+        assert!(browser.download_prompt.is_none() && browser.download.is_none());
+        browser.request_download("file:///private");
+        assert!(browser.download_prompt.is_none());
+    }
     #[test] fn form_fields_edit_and_reject_cross_origin_submission() {
         let page = Page::new("<form action='https://other.example/search'><input name='q'><button>Go</button></form>",
             "https://example.org/".into(), false).unwrap();
