@@ -6,6 +6,7 @@ use minifb::{CursorStyle, InputCallback, Key, KeyRepeat, MouseButton, MouseMode,
 use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write}, path::Path, rc::Rc, time::{Duration, Instant}};
 use url::Url;
 
+mod blocked;
 mod browser;
 mod chrome;
 mod cookies;
@@ -93,6 +94,7 @@ static PARTS: std::sync::Mutex<Parts> = std::sync::Mutex::new(Parts::new());
 const PARTS_AGE: Duration = Duration::from_secs(600);
 const PARTS_BYTES: usize = 64 * 1024 * 1024;
 fn fetch_kept(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
+    if Url::parse(input).is_ok_and(|u| blocked::blocked(&u, page)) { return None; }
     let key = format!("{} {input}", page.origin().ascii_serialization());
     if let Ok(parts) = PARTS.lock() {
         if let Some((_, _, bytes)) = parts.iter().find(|(k, at, b)| *k == key && at.elapsed() < PARTS_AGE && b.len() <= limit) { return Some(bytes.to_vec()); }

@@ -408,6 +408,7 @@ impl Machine {
         tree(|t| t.current = Some(id));
         let name = place.rsplit('/').next().unwrap_or(place).split('?').next().unwrap_or(place).to_owned();
         // A mistake in the engine itself only costs this one script
+        let start = Instant::now();
         let context = &mut self.context;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.eval(Source::from_bytes(code.as_bytes()).with_path(std::path::Path::new(&name))))) {
             Ok(Err(e)) => self.note(place, e),
@@ -416,6 +417,7 @@ impl Machine {
         }
         tree(|t| t.current = None);
         self.jobs();
+        if start.elapsed() > Duration::from_millis(40) { let line = format!("{:.0?} for {place}", start.elapsed()); tree(|t| { t.say(line); }); }
     }
     /// Runs the scripts that other scripts have put into the page.
     fn added(&mut self) {
