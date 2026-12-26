@@ -110,6 +110,14 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn bookmark(&mut self) {
+        let address = self.tab().entry().page.address.clone();
+        self.notice = match crate::bookmarks::toggle(&address) {
+            Ok(true) => "Lesezeichen gespeichert".into(),
+            Ok(false) => "Lesezeichen entfernt".into(),
+            Err(error) => error,
+        };
+    }
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
@@ -148,6 +156,9 @@ impl Browser {
         self.editor.focused = false; self.notice.clear();
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
+        self.navigate_request(input, reload, None);
+    }
+    fn navigate_request(&mut self, input: &str, reload: bool, body: Option<String>) {
         self.find_edit = false;
         let input = input.trim();
         if let Some(search) = search_address(input) {
@@ -178,7 +189,11 @@ impl Browser {
         self.editor.focused = false; self.notice.clear();
         let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
-            let (page, html) = crate::load_page(&address, crate::PICTURE_WAIT).unwrap_or_else(|_| (Page::error(&address), None));
+            let result = match body {
+                Some(body) => crate::post_page(&address, &body),
+                None => crate::load_page(&address, crate::PICTURE_WAIT),
+            };
+            let (page, html) = result.unwrap_or_else(|_| (Page::error(&address), None));
             let (of, address, had) = (page.id, page.address.clone(), page.images.clone());
             let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
             if let Some(page) = html.and_then(|html| crate::late_pictures(&html, address, had)) { let _ = late.send(Late { of, page }); }
@@ -303,16 +318,25 @@ impl Browser {
             "submit" => {
                 let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
                     self.form_values.get(&f.id).map(|v| (i, v.clone()))).collect();
-                let Some(query) = form.get_query(&edits, Some(index)) else {
-                    self.notice = "Only bounded GET forms are supported".into(); return;
+                if !matches!(form.method.as_str(), "get" | "post") {
+                    self.notice = "Unsupported form method".into(); return;
+                }
+                let mut encoded = form.clone();
+                encoded.method = "get".into();
+                let Some(query) = encoded.get_query(&edits, Some(index)) else {
+                    self.notice = "Form is too large".into(); return;
                 };
                 let base = &self.tab().entry().page.address;
                 let target = Url::parse(base).ok().and_then(|u| {
                     let mut target = u.join(&form.action).ok()?;
                     if target.origin() != u.origin() || target.scheme() != "https" { return None; }
-                    target.set_query(Some(&query)); Some(target)
+                    if form.method == "get" { target.set_query(Some(&query)); }
+                    Some(target)
                 });
-                if let Some(target) = target { self.navigate(target.as_str(), false); }
+                if let Some(target) = target {
+                    let body = (form.method == "post").then_some(query);
+                    self.navigate_request(target.as_str(), false, body);
+                }
                 else { self.notice = "Only same-origin HTTPS forms are supported".into(); }
             }
             _ => {}

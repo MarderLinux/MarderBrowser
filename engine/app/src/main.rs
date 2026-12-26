@@ -7,6 +7,7 @@ use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write},
 use url::Url;
 
 mod browser;
+mod bookmarks;
 mod chrome;
 mod cookies;
 use browser::Browser;
@@ -71,17 +72,40 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(String, String), String> {
-    let (bytes, address) = fetch_bytes(input, origin, limit, deadline)?;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), address))
+    let (bytes, address, charset) = fetch_for(input, origin, None, limit, deadline)?;
+    Ok((document_text(&bytes, charset.as_deref()), address))
 }
 
-fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
-    fetch_for(input, origin, None, limit, deadline)
+fn charset_label(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let rest = lower.split_once("charset")?.1.trim_start().strip_prefix('=')?.trim_start();
+    let rest = rest.trim_start_matches(['\'', '"']);
+    let label: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(40).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+fn document_text(bytes: &[u8], header: Option<&str>) -> String {
+    if let Some(data) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) { return String::from_utf8_lossy(data).into_owned(); }
+    let utf16 = if bytes.starts_with(&[0xff, 0xfe]) { Some(true) } else if bytes.starts_with(&[0xfe, 0xff]) { Some(false) } else { None };
+    if let Some(little) = utf16 {
+        let units: Vec<_> = bytes[2..].chunks_exact(2).map(|p| if little { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let meta = || {
+        let prefix: String = bytes.iter().take(1024).map(|b| if b.is_ascii() { *b as char } else { ' ' }).collect();
+        prefix.split('<').filter(|s| s.to_ascii_lowercase().starts_with("meta")).filter_map(|s| charset_label(s.split('>').next().unwrap_or(""))).next()
+    };
+    let label = header.and_then(charset_label).or_else(meta).unwrap_or_default();
+    if matches!(label.as_str(), "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" | "us-ascii") {
+        const C1: [char; 32] = ['€','\u{81}','‚','ƒ','„','…','†','‡','ˆ','‰','Š','‹','Œ','\u{8d}','Ž','\u{8f}','\u{90}','‘','’','“','”','•','–','—','˜','™','š','›','œ','\u{9d}','ž','Ÿ'];
+        return bytes.iter().map(|b| if (0x80..=0x9f).contains(b) { C1[(b - 0x80) as usize] } else { *b as char }).collect();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Loads a part of a page. Other servers get no cookies and cannot set any.
 fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _)| bytes)
+    fetch_for(input, None, Some(page), limit, deadline).ok().map(|(bytes, _, _)| bytes)
 }
 
 /// Styles, scripts and pictures of the last minutes. Every server has its own, so no page
@@ -113,17 +137,25 @@ fn resolve(server: &str) -> io::Result<Vec<std::net::SocketAddr>> {
     Ok(all)
 }
 
-fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
+fn cookie_jar() -> &'static std::sync::Mutex<cookies::Jar> {
     static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
-    let jar = COOKIES.get_or_init(Default::default);
+    COOKIES.get_or_init(Default::default)
+}
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build())
+}
+
+fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String, Option<String>), String> {
+    let jar = cookie_jar();
     let mut url = https(input)?;
     for _ in 0..6 {
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
         let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let own = page.is_none_or(|p| p.origin() == url.origin());
         // Open connections are used again
-        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-        let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build());
+        let agent = http_agent();
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = agent.get(url.as_str()).timeout(timeout);
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
@@ -137,17 +169,47 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, limit: usize
             url = https(url.join(location).map_err(|_| "Invalid redirect")?.as_str())?;
             continue;
         }
+        let charset = response.header("Content-Type").map(str::to_owned);
         let mut bytes = Vec::new();
         response.into_reader().take((limit + 1) as u64)
             .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
         remaining(deadline)?;
         if bytes.len() > limit { return Err("Response is too large".into()); }
-        return Ok((bytes, url.to_string()));
+        return Ok((bytes, url.to_string(), charset));
     }
     Err("Too many redirects".into())
 }
 
 fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT).map(|p| p.0) }
+
+/// Submit a bounded form to its own HTTPS origin. Never replay a POST on redirect.
+fn post_page(address: &str, body: &str) -> Result<(Page, Option<String>), String> {
+    let url = https(address)?;
+    if body.len() > 8192 { return Err("Form is too large".into()); }
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let cookie = cookie_jar().lock().ok().and_then(|mut j| j.header(&url));
+    let mut request = http_agent().post(url.as_str()).timeout(remaining(deadline)?)
+        .set("Content-Type", "application/x-www-form-urlencoded");
+    if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
+    let response = request.send_string(body).map_err(|_| "Form submission failed".to_string())?;
+    if let Ok(mut jar) = cookie_jar().lock() {
+        for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
+    }
+    if (300..400).contains(&response.status()) {
+        if !matches!(response.status(), 301 | 302 | 303) { return Err("Form redirect blocked".into()); }
+        let next = url.join(response.header("Location").ok_or("Missing redirect address")?).map_err(|_| "Invalid redirect")?;
+        if https(next.as_str()).is_err() || next.origin() != url.origin() { return Err("Form redirect blocked".into()); }
+        return load_page(next.as_str(), PICTURE_WAIT);
+    }
+    let charset = response.header("Content-Type").map(str::to_owned);
+    let mut bytes = Vec::new();
+    response.into_reader().take((marder_html::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
+    remaining(deadline)?;
+    if bytes.len() > marder_html::MAX_BYTES { return Err("Response is too large".into()); }
+    let html = document_text(&bytes, charset.as_deref());
+    let (page, late) = Page::new_until(&html, url.into(), false, deadline, PICTURE_WAIT, None)?;
+    Ok((page, late.then_some(html)))
+}
 
 /// The page as soon as it can be shown, and its HTML if pictures are still missing.
 fn load_page(address: &str, wait: Duration) -> Result<(Page, Option<String>), String> {
@@ -457,7 +519,9 @@ impl Page {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok((Self { id, doc, address, home, images, dimensions, session: Default::default() }, late))
     }
-    fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
+    fn home() -> Self {
+        Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
+    }
     fn error(address: &str) -> Self {
         Self::new("<img src='marder:logo' width='64' alt='Marder'><h1>Seite nicht erreichbar</h1><p>Die HTTPS-Verbindung konnte nicht hergestellt werden.</p><p><a href='marder:home'>Zur Startseite</a></p>",
             address.into(), false).unwrap()
@@ -835,7 +899,8 @@ fn run() -> Result<(), String> {
         let typed: String = input.borrow_mut().drain(..).collect();
         if pressed_key(Key::Escape) {
             if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
-        } else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
+        } else if ctrl && pressed_key(Key::D) { browser.bookmark(); dirty = true; }
+        else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
         else if ctrl && pressed_key(Key::F) {
             browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
             browser.notice = "Seitensuche: Enter für nächsten Treffer".into(); dirty = true;
@@ -981,6 +1046,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn document_encodings_follow_bom_header_and_meta() {
+        assert_eq!(document_text(b"<meta charset=windows-1252>Gr\xf6\xdfe", None), "<meta charset=windows-1252>Größe");
+        assert_eq!(document_text(b"\x80", Some("text/html; charset=ISO-8859-1")), "€");
+        assert_eq!(document_text(&[0xff, 0xfe, 0x41, 0, 0xe4, 0], Some("text/html; charset=windows-1252")), "Aä");
+        assert_eq!(document_text("Grüße".as_bytes(), None), "Grüße");
+    }
     use super::*;
     #[test] fn page_search_cycles_and_selection_copies() {
         let page = Page::new("<p>Red marder</p><p>Blue marder</p>", "https://example.org/".into(), false).unwrap();
