@@ -6,6 +6,17 @@ use url::Url;
 const MAX_TABS: usize = 8;
 const MAX_HISTORY: usize = 16;
 
+fn search_address(input: &str) -> Option<Url> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 2048 || input.contains(':') ||
+        (!input.chars().any(char::is_whitespace) && (input.contains('.') || input == "localhost")) {
+        return None;
+    }
+    let mut url = Url::parse("https://duckduckgo.com/html/").unwrap();
+    url.query_pairs_mut().append_pair("q", input);
+    Some(url)
+}
+
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
@@ -116,6 +127,10 @@ impl Browser {
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
         let input = input.trim();
+        if let Some(search) = search_address(input) {
+            self.navigate(search.as_str(), reload);
+            return;
+        }
         if input == "marder:home" {
             let tab = self.tab_mut();
             if reload { tab.entries[tab.index] = Entry { page: Arc::new(Page::home()), scroll: 0.0 }; }
@@ -192,6 +207,14 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn searches_encode_queries_and_preserve_addresses() {
+        let url = search_address("Marder & Wald").unwrap();
+        assert_eq!(url.host_str(), Some("duckduckgo.com"));
+        assert_eq!(url.query_pairs().next().unwrap().1, "Marder & Wald");
+        assert!(search_address("example.org").is_none());
+        assert!(search_address("file:/private").is_none());
+        assert!(search_address("https://example.org/").is_none());
+    }
     #[test] fn editor_handles_unicode_and_selection() {
         let mut e = Editor::default(); e.focus("äbc"); e.insert("https://x");
         assert_eq!(e.value(), "https://x");

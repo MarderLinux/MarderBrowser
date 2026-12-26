@@ -65,3 +65,5 @@ Bottom offsets are supported for relative positioning only. Fixed and sticky pos
 ## Tables
 
 HTML tables support rows, header cells and data cells inside optional row groups. Columns currently share the available width equally, with up to 12 columns and 512 rows. Cell padding, borders and backgrounds are painted. Row spans, column spans, intrinsic sizing and border collapse remain unimplemented. Open `table-example.html` with `--file` to view the sample.
+
+The address field accepts search terms. Submitting a search opens DuckDuckGo's HTML search over HTTPS. Search terms are URL-encoded and are limited to 2048 bytes. General HTML form submission and cookies remain unimplemented.
