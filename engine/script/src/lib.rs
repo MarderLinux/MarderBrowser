@@ -565,7 +565,7 @@ fn work(html: &str, address: Url, agent: String, size: Media, loader: Loader, en
     machine.settle();
     let outcome = machine.outcome();
     // Pages that nobody can click need no scripts any longer
-    let machine = outcome.html.contains(" marder-click=").then_some(machine);
+    let machine = (outcome.html.contains(" marder-click=") || outcome.html.contains(" marder-node=")).then_some(machine);
     Some((machine, outcome))
 }
 

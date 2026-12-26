@@ -330,7 +330,7 @@ class URLSearchParams {
   get(k) { const e = this._l.find(e => e[0] === String(k)); return e ? e[1] : null; } getAll(k) { return this._l.filter(e => e[0] === String(k)).map(e => e[1]); } has(k) { return this._l.some(e => e[0] === String(k)); }
   set(k, v) { const i = this._l.findIndex(e => e[0] === String(k)); if (i < 0) this._l.push([String(k), String(v)]); else { this._l[i][1] = String(v); this._l = this._l.filter((e, j) => j <= i || e[0] !== String(k)); } this._c(); } append(k, v) { this._l.push([String(k), String(v)]); this._c(); } delete(k) { this._l = this._l.filter(e => e[0] !== String(k)); this._c(); } sort() { this._l.sort((a, b) => a[0] < b[0] ? -1 : 1); }
   get size() { return this._l.length; } keys() { return this._l.map(e => e[0])[Symbol.iterator](); } values() { return this._l.map(e => e[1])[Symbol.iterator](); } entries() { return this._l.map(e => [...e])[Symbol.iterator](); } [Symbol.iterator]() { return this.entries(); } forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); }
-  toString() { const e = s => encodeURIComponent(s).replace(/%20/g, '+'); return this._l.map(([k, v]) => e(k) + '=' + e(v)).join('&'); }
+  toString() { const e = s => encodeURIComponent(s).replace(/%20/g, '+').replace(/[!'()~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()); return this._l.map(([k, v]) => e(k) + '=' + e(v)).join('&'); }
 }
 const parts = ['href', 'protocol', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password'];
 class URL {
