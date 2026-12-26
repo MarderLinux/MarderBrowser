@@ -90,12 +90,50 @@ pub(crate) fn read(sheets: &[String], media: Media) -> Vec<Rule> {
     for sheet in sheets {
         bytes += sheet.len();
         if bytes > MAX_BYTES { break; }
-        rules_of(&without_comments(sheet), media, 0, &mut rules);
+        rules_of(&without_comments(sheet), media, 0, None, &mut rules);
     }
     rules
 }
 
-fn rules_of(text: &str, media: Media, depth: usize, out: &mut Vec<Rule>) {
+/// The selectors of a rule inside of another rule, written without the nesting.
+fn inside_of(parent: &str, head: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for own in split(head, Some(',')) {
+        for outer in split(parent, Some(',')) {
+            if out.len() >= 256 { break; }
+            out.push(if own.contains('&') { own.replace('&', outer) } else { format!("{outer} {own}") });
+        }
+    }
+    out.join(",")
+}
+
+/// The rules inside of a rule.
+fn nested(body: &str) -> String {
+    let (mut out, mut rest) = (String::new(), body);
+    while let Some(end) = find(rest, b";{") {
+        if rest.as_bytes()[end] == b';' || rest.trim_start().starts_with("--") { rest = &rest[rest[end..].find(';').map_or(rest.len(), |i| end + i + 1)..]; continue; }
+        let close = end + 1 + block_end(&rest[end + 1..]);
+        out.push_str(&rest[..close]);
+        out.push('}');
+        rest = rest.get(close + 1..).unwrap_or("");
+    }
+    out
+}
+
+fn style_rule(head: &str, body: &str, media: Media, depth: usize, out: &mut Vec<Rule>) {
+    let list: Rc<[Declaration]> = declarations(body).into();
+    if !list.is_empty() {
+        let variables = list.iter().any(|d| d.name.starts_with("--"));
+        for selector in split(head, Some(',')) {
+            if out.len() >= MAX_RULES { return; }
+            if let Some(selector) = Selector::parse(selector) { out.push(Rule { selector, declarations: list.clone(), variables }); }
+        }
+    }
+    if depth < 8 && body.contains('{') { rules_of(&nested(body), media, depth + 1, Some(head), out); }
+}
+
+/// `parent` are the selectors of the rule around the text.
+fn rules_of(text: &str, media: Media, depth: usize, parent: Option<&str>, out: &mut Vec<Rule>) {
     let mut rest = text;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '}' || c == ';');
@@ -123,16 +161,10 @@ fn rules_of(text: &str, media: Media, depth: usize, out: &mut Vec<Rule>) {
                 }
                 _ => false,
             };
-            if used && depth < 16 { rules_of(body, media, depth + 1, out); }
+            if used && depth < 16 { match parent { Some(parent) => style_rule(parent, body, media, depth + 1, out), None => rules_of(body, media, depth + 1, None, out) } }
             continue;
         }
-        let list: Rc<[Declaration]> = declarations(body).into();
-        if list.is_empty() { continue; }
-        let variables = list.iter().any(|d| d.name.starts_with("--"));
-        for selector in split(head, Some(',')) {
-            if out.len() >= MAX_RULES { return; }
-            if let Some(selector) = Selector::parse(selector) { out.push(Rule { selector, declarations: list.clone(), variables }); }
-        }
+        match parent { Some(parent) => style_rule(&inside_of(parent, head), body, media, depth, out), None => style_rule(head, body, media, depth, out) }
     }
 }
 
@@ -226,6 +258,11 @@ mod tests {
         assert_eq!(names("@media print{a{top:0}}@media screen{b{top:0}@media (min-width:1px){i{top:0}}}@layer x{u{top:0}}"), ["b=top", "i=top", "u=top"]);
         assert_eq!(names("a{color:red;&:hover{color:blue}top:0}/* b{top:0} */p,q::before,h1{left:0}"), ["a=color+top", "p=left", "::before=left", "h1=left"]);
         assert_eq!(names("@charset \"utf-8\";@layer a,b;a{--X:{a:b};--y:;top:0}"), ["a=--X+--y+top"]);
+    }
+    #[test] fn rules_inside_of_rules() {
+        assert_eq!(names("ul{top:0;& li{left:0;b{color:red}}@media screen{width:1px;i{height:1px}}@media print{u{top:0}}--x:{a:b};}p{top:0}"), ["ul=top+--x", "li=left", "b=color", "ul=width", "i=height", "p=top"]);
+        assert_eq!(inside_of("a, .b", "&:hover, > c, .d &, &.e"), "a:hover,.b:hover,a > c,.b > c,.d a,.d .b,a.e,.b.e");
+        assert_eq!(names(&"a{".repeat(500)).len(), 0);
     }
     #[test] fn never_panics_on_broken_text() {
         let text = "@media (min-width:1px){a.b\\:c>d:not([x='}']),ü{color:rgb(1 2 3/50%)!important;--ä:url(\"x\\\"y\")}}/**/@x y;";
