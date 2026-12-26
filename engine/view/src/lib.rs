@@ -5,7 +5,7 @@ pub use marder_css::{Family, Media};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 
 mod flow;
-pub use flow::{layout, layout_page, layout_with_images, BoxPaint, ImageRun, Layout, Run};
+pub use flow::{layout, layout_page, layout_with_images, BoxPaint, Clip, ImageRun, Layout, Run};
 
 type Letter = (char, usize, Family, bool);
 #[derive(Default)]
@@ -49,11 +49,17 @@ impl Typeface {
 
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32], pub width: usize, pub height: usize,
-    pub clip_top: i32, pub clip_bottom: i32,
+    pub clip_top: i32, pub clip_bottom: i32, pub clip_left: i32, pub clip_right: i32,
+}
+impl<'a> Canvas<'a> {
+    /// Only the rows from `top` to `bottom` can be changed.
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize, top: i32, bottom: i32) -> Self {
+        Self { pixels, width, height, clip_top: top, clip_bottom: bottom, clip_left: 0, clip_right: width as i32 }
+    }
 }
 impl Canvas<'_> {
     pub fn pixel(&mut self, x: i32, y: i32, color: u32, alpha: u8) {
-        if x < 0 || y < self.clip_top || y >= self.clip_bottom || x >= self.width as i32 || y < 0 || y >= self.height as i32 { return; }
+        if x < self.clip_left.max(0) || x >= self.clip_right || y < self.clip_top || y >= self.clip_bottom || x >= self.width as i32 || y < 0 || y >= self.height as i32 { return; }
         let p = &mut self.pixels[y as usize * self.width + x as usize];
         let a = alpha as u32;
         let mut out = 0;
@@ -68,8 +74,8 @@ impl Canvas<'_> {
         let r = radius.min(w / 2).min(h / 2).max(0);
         let y_start = 0.max(self.clip_top - y).max(-y);
         let y_end = h.min(self.clip_bottom - y).min(self.height as i32 - y);
-        let x_start = 0.max(-x);
-        let x_end = w.min(self.width as i32 - x);
+        let x_start = 0.max(-x).max(self.clip_left - x);
+        let x_end = w.min(self.width as i32 - x).min(self.clip_right - x);
         for yy in y_start..y_end {
             for xx in x_start..x_end {
                 let dx = if xx < r { r - xx } else if xx >= w - r { xx - (w - r - 1) } else { 0 };
@@ -119,31 +125,76 @@ impl Layout {
     /// Draws the part of the page that is to be seen. The zero point of the page is at x and y.
     /// `picture` draws an image with its place on the canvas.
     pub fn paint(&self, c: &mut Canvas<'_>, font: &Typeface, x: i32, y: i32, mut picture: impl FnMut(&ImageRun, &mut Canvas<'_>, i32, i32)) {
-        let seen = |top: f32, height: f32, c: &Canvas<'_>| { let top = y as f32 + top; top < c.clip_bottom as f32 && top + height > c.clip_top as f32 };
-        for b in &self.boxes {
-            if !seen(b.y, b.height, c) { continue; }
-            let (left, top) = (x + b.x.round() as i32, y + b.y.round() as i32);
-            let (w, h) = ((b.x + b.width).round() as i32 - b.x.round() as i32, (b.y + b.height).round() as i32 - b.y.round() as i32);
-            let radius = b.radius.min(b.width / 2.0).min(b.height / 2.0).round() as i32;
-            let border = b.border.ceil() as i32;
-            if border > 0 && radius > 0 && b.background.is_some() {
-                c.round_rect(left, top, w, h, radius, b.border_color, 255);
-                c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
-                continue;
+        let whole = [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom];
+        let seen = |top: f32, height: f32, _: &Canvas<'_>| { let top = y as f32 + top; top < whole[3] as f32 && top + height > whole[1] as f32 };
+        // Lets only the part of the canvas change that belongs to the box around
+        let mut last = u32::MAX;
+        let mut cut = |c: &mut Canvas<'_>, clip: u32| {
+            if clip != last {
+                last = clip;
+                let [l, t, r, b] = self.clip(clip);
+                let place = |n: f32, zero: i32| (n.clamp(-1e8, 1e8)).round() as i32 + zero;
+                (c.clip_left, c.clip_top) = (whole[0].max(place(l, x)), whole[1].max(place(t, y)));
+                (c.clip_right, c.clip_bottom) = (whole[2].min(place(r, x)), whole[3].min(place(b, y)));
             }
-            if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
-            let sides = if border > 0 { [border; 4] } else { b.borders.map(|n| n.ceil() as i32) };
-            for (n, (dx, dy, w, h)) in sides.into_iter().zip([(0, 0, w, sides[0]), (w - sides[1], 0, sides[1], h), (0, h - sides[2], w, sides[2]), (0, 0, sides[3], h)]) {
-                if n > 0 && w > 0 && h > 0 { c.round_rect(left + dx, top + dy, w, h, 0, b.border_color, 255); }
+            c.clip_left < c.clip_right && c.clip_top < c.clip_bottom
+        };
+        for &layer in &self.layers {
+            for b in part(&self.boxes, layer, |b| b.layer) {
+                if !seen(b.y, b.height, c) || !cut(c, b.clip) { continue; }
+                let (left, top) = (x + b.x.round() as i32, y + b.y.round() as i32);
+                let (w, h) = ((b.x + b.width).round() as i32 - b.x.round() as i32, (b.y + b.height).round() as i32 - b.y.round() as i32);
+                let radius = b.radius.min(b.width / 2.0).min(b.height / 2.0).round() as i32;
+                let border = b.border.ceil() as i32;
+                if border > 0 && radius > 0 && b.background.is_some() {
+                    c.round_rect(left, top, w, h, radius, b.border_color, 255);
+                    c.round_rect(left + border, top + border, w - 2 * border, h - 2 * border, (radius - border).max(0), b.background.unwrap_or(0), 255);
+                    continue;
+                }
+                if let Some(color) = b.background { c.round_rect(left, top, w, h, radius, color, 255); }
+                let sides = if border > 0 { [border; 4] } else { b.borders.map(|n| n.ceil() as i32) };
+                for (n, (dx, dy, w, h)) in sides.into_iter().zip([(0, 0, w, sides[0]), (w - sides[1], 0, sides[1], h), (0, h - sides[2], w, sides[2]), (0, 0, sides[3], h)]) {
+                    if n > 0 && w > 0 && h > 0 { c.round_rect(left + dx, top + dy, w, h, 0, b.border_color, 255); }
+                }
+            }
+            for i in part(&self.images, layer, |i| i.layer) {
+                if seen(i.y, i.height, c) && cut(c, i.clip) { picture(i, c, x + i.x.round() as i32, y + i.y.round() as i32); }
+            }
+            for r in part(&self.runs, layer, |r| r.layer) {
+                if !seen(r.y - r.size as f32 * 0.5, r.size as f32 * 2.0, c) || !cut(c, r.clip) { continue; }
+                c.text_styled(font, x as f32 + r.x, y as f32 + r.y, r.size, &r.text, r.color, r.family, r.bold, r.italic);
+                if r.underline { c.round_rect((x as f32 + r.x).round() as i32, (y as f32 + r.y).round() as i32 + r.size as i32 + 2, (r.width.ceil() as i32).max(1), (r.size as i32 / 16).max(1), 0, r.color, 255); }
             }
         }
-        for i in &self.images { if seen(i.y, i.height, c) { picture(i, c, x + i.x.round() as i32, y + i.y.round() as i32); } }
-        for r in &self.runs {
-            if !seen(r.y - r.size as f32 * 0.5, r.size as f32 * 2.0, c) { continue; }
-            c.text_styled(font, x as f32 + r.x, y as f32 + r.y, r.size, &r.text, r.color, r.family, r.bold, r.italic);
-            if r.underline { c.round_rect((x as f32 + r.x).round() as i32, (y as f32 + r.y).round() as i32 + r.size as i32 + 2, (r.width.ceil() as i32).max(1), (r.size as i32 / 16).max(1), 0, r.color, 255); }
+        [c.clip_left, c.clip_top, c.clip_right, c.clip_bottom] = whole;
+    }
+
+    /// The edges of what is to be seen inside of a box: left, top, right, bottom.
+    fn clip(&self, mut clip: u32) -> [f32; 4] {
+        let mut out = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+        while let Some(c) = clip.checked_sub(1).and_then(|i| self.clips.get(i as usize)) {
+            out = [out[0].max(c.x), out[1].max(c.y), out[2].min(c.x + c.width), out[3].min(c.y + c.height)];
+            clip = c.around;
+        }
+        out
+    }
+
+    /// The link at this place of the page.
+    pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        let inside = |clip| { let c = self.clip(clip); x >= c[0] && x < c[2] && y >= c[1] && y < c[3] };
+        let run = self.runs.iter().rev().find(|r| r.href.is_some() && x >= r.x && x <= r.x + r.width && y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45 && inside(r.clip));
+        let image = self.images.iter().rev().find(|r| r.href.is_some() && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height && inside(r.clip));
+        match (run, image) {
+            (Some(r), Some(i)) if i.layer > r.layer => i.href.as_deref(),
+            (Some(r), _) => r.href.as_deref(),
+            (None, i) => i.and_then(|i| i.href.as_deref()),
         }
     }
+}
+
+/// The parts of one layer. The lists are in the order of their layers.
+fn part<T>(all: &[T], layer: i64, of: impl Fn(&T) -> i64) -> &[T] {
+    &all[all.partition_point(|a| of(a) < layer)..all.partition_point(|a| of(a) <= layer)]
 }
 
 #[cfg(test)]
@@ -158,7 +209,7 @@ mod tests {
     }
     #[test] fn clips_pixels() {
         let mut pixels = [0; 16];
-        let mut c = Canvas { pixels: &mut pixels, width: 4, height: 4, clip_top: 1, clip_bottom: 3 };
+        let mut c = Canvas::new(&mut pixels, 4, 4, 1, 3);
         c.round_rect(-1, -1, 8, 8, 0, 0xffffff, 255);
         assert_eq!(pixels.iter().filter(|&&p| p == 0xffffff).count(), 8);
     }

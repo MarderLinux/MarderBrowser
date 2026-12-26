@@ -63,6 +63,10 @@ pub struct Style {
     pub grid_area: u32,
     /// The number for `Stylesheet::areas`
     pub grid_areas: u16,
+    /// What does not fit into the box is not to be seen
+    pub cut: bool,
+    /// `z-index`
+    pub level: i16,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -75,7 +79,7 @@ impl Default for Style {
             auto_margins: [false; 2], text_align: TextAlign::Left, underline: false, italic: false, uppercase: false,
             preformatted: false, nowrap: false, radius: 0.0, float: Float::None, clear: false, borders: [0.0; 4],
             flex_grow: 0.0, flex_wrap: false, list_marker: true, flex_from_zero: false, border_box: false,
-            grid_column: (0, 0), grid_area: 0, grid_areas: 0 }
+            grid_column: (0, 0), grid_area: 0, grid_areas: 0, cut: false, level: 0 }
     }
 }
 impl Style {
@@ -249,6 +253,7 @@ impl Stylesheet {
         for (_, d) in matching.iter().filter(|(_, d)| !matches!(d.name.as_str(), "font-size" | "color")) { set.apply(&mut style, &d.name, &d.value); }
         // The background is only the color of a symbol that is cut out of it
         if hidden.masked { style.background = None; }
+        style.cut = hidden.cut;
         if hidden.is(&style) { style.display = Display::None; }
         style
     }
@@ -279,11 +284,13 @@ fn substitute(text: &str, variables: &HashMap<String, String>, depth: usize) -> 
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, masked: bool }
+struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, masked: bool, fixed: bool, moved: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
         self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
-            || (s.position == Position::Absolute && s.offsets.iter().flatten().any(|n| *n < -900.0))
+            // Menus wait beside the window until they are opened
+            || (self.moved && (self.fixed || s.position == Position::Absolute))
+            || s.offsets.iter().flatten().any(|n| *n < if self.fixed { -100.0 } else if s.position == Position::Absolute { -900.0 } else { f32::MIN })
     }
 }
 
@@ -527,10 +534,15 @@ impl Setter<'_> {
             }
             "max-height" => self.hidden.flat = !v.contains('%') && self.length(v, em) == Some(0.0),
             // Fixed elements would cover the page, so they stay at their place in it
-            "position" => match v { "static" | "fixed" | "sticky" | "-webkit-sticky" => s.position = Position::Static, "relative" => s.position = Position::Relative, "absolute" => s.position = Position::Absolute, _ => {} },
+            "z-index" => s.level = v.parse::<f32>().map_or(0, |n| n.clamp(-30_000.0, 30_000.0) as i16),
+            "transform" | "translate" => {
+                let inner = if name == "translate" { Some(v) } else { v.split_once("translate").and_then(|(_, r)| r.split_once('(')).and_then(|(_, r)| r.split_once(')')).map(|(r, _)| r) };
+                self.hidden.moved = inner.is_some_and(|r| r.split([',', ' ']).any(|n| n.trim().strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).is_some_and(|n| n.abs() >= 100.0)));
+            }
+            "position" => { self.hidden.fixed = v == "fixed"; match v { "static" | "fixed" | "sticky" | "-webkit-sticky" => s.position = Position::Static, "relative" => s.position = Position::Relative, "absolute" => s.position = Position::Absolute, _ => {} } }
             "top" | "right" | "bottom" | "left" => {
                 let i = match name { "top" => 0, "right" => 1, "bottom" => 2, _ => 3 };
-                if v == "auto" { s.offsets[i] = None; } else if let Some(n) = self.length(v, em) { s.offsets[i] = Some(n.clamp(-4096.0, 4096.0)); }
+                if v == "auto" { s.offsets[i] = None; } else if v.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).is_some_and(|n| n <= -99.0) { s.offsets[i] = Some(-4096.0); } else if let Some(n) = self.length(v, em) { s.offsets[i] = Some(n.clamp(-4096.0, 4096.0)); }
             }
             "inset" => for (i, n) in split(v, None).iter().zip([[0, 1, 2, 3], [1, 3, 9, 9], [2, 9, 9, 9], [3, 9, 9, 9]]).flat_map(|(n, to)| to.map(|i| (i, *n))) {
                 if i < 4 { s.offsets[i] = self.length(n, em).map(|n| n.clamp(-4096.0, 4096.0)); }
@@ -726,10 +738,10 @@ mod tests {
         assert!(style("p{flex:1}", "p", "").flex_from_zero && !style("p{flex:1 1 auto}", "p", "").flex_from_zero && style("p{flex:1 0 0%}", "p", "").flex_from_zero);
     }
     #[test] fn invisible_things_are_left_out() {
-        for css in ["position:absolute;width:1px;height:1px;overflow:hidden", "visibility:hidden", "opacity:0", "clip:rect(0 0 0 0)", "position:absolute;left:-9999px", "max-height:0;overflow:hidden", "display:none"] {
+        for css in ["position:absolute;width:1px;height:1px;overflow:hidden", "visibility:hidden", "opacity:0", "clip:rect(0 0 0 0)", "position:absolute;left:-9999px", "max-height:0;overflow:hidden", "display:none", "position:fixed;left:-300px", "position:fixed;transform:translateX(-100%)", "position:absolute;transform:translate3d(0,100%,0)", "position:absolute;right:-100%"] {
             assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::None, "{css}");
         }
-        for css in ["width:1px;height:1px", "opacity:.5", "max-height:0", "position:fixed;top:0"] { assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::Block, "{css}"); }
+        for css in ["width:1px;height:1px", "opacity:.5", "max-height:0", "position:fixed;top:0", "transform:translate(100%)", "position:absolute;transform:translate(-50%,-50%)", "position:absolute;transform:translate(100%);transform:none"] { assert_eq!(style(&format!("p{{{css}}}"), "p", "").display, Display::Block, "{css}"); }
     }
     #[test] fn symbols_are_not_boxes() {
         assert_eq!(style("p{background:red;mask-image:url(a.svg)}", "p", "").background, None);

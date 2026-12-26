@@ -358,7 +358,7 @@ impl Scene {
         self.scroll = self.scroll.clamp(0.0, (total - (h - CHROME) as f32).max(0.0));
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let top = CHROME - self.scroll as i32;
-        let mut c = Canvas { pixels: &mut self.pixels, width: self.width, height: self.height, clip_top: CHROME, clip_bottom: h };
+        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         c.round_rect(0, CHROME, w, h - CHROME, 0, 0x160e1c, 18);
         {
             c.round_rect(panel_x, top + 12, panel_w, 163, 24, 0xd5a982, 85);
@@ -396,7 +396,7 @@ impl Scene {
         self.scroll = self.scroll.clamp(0.0, (self.layout.height + 24.0 - view).max(0.0));
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let (bar_top, bar_length) = self.bar();
-        let mut c = Canvas { pixels: &mut self.pixels, width: self.width, height: self.height, clip_top: CHROME, clip_bottom: h };
+        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
         self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
         if self.layout.height + 24.0 > view {
@@ -431,9 +431,7 @@ impl Scene {
         if y < CHROME as f32 { return None; }
         let margin = 32.min(self.width as i32 / 12).max(8) as f32;
         let (left, top) = if home { (margin + 24.0, CHROME as f32 - self.scroll + 203.0) } else { (0.0, CHROME as f32 - self.scroll) };
-        let (x, y) = (x - left, y - top);
-        self.layout.runs.iter().rev().find(|r| r.href.is_some() && x >= r.x && x <= r.x + r.width && y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45).and_then(|r| r.href.clone())
-            .or_else(|| self.layout.images.iter().rev().find(|r| r.href.is_some() && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).and_then(|r| r.href.clone()))
+        self.layout.link_at(x - left, y - top).map(str::to_owned)
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
         if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {

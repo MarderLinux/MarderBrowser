@@ -12,6 +12,10 @@ pub struct Run {
     pub x: f32, pub y: f32, pub size: usize, pub text: String, pub color: u32,
     pub family: Family, pub bold: bool, pub href: Option<String>,
     pub width: f32, pub italic: bool, pub underline: bool,
+    /// Higher layers cover lower ones
+    pub layer: i64,
+    /// The number of the clip in the layout, counted from 1
+    pub clip: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,6 +24,15 @@ pub struct BoxPaint {
     pub background: Option<u32>, pub border: f32, pub border_color: u32,
     /// Widths of the borders when they differ: top, right, bottom, left
     pub borders: [f32; 4], pub radius: f32,
+    pub layer: i64, pub clip: u32,
+}
+
+/// A box that hides what does not fit into it.
+#[derive(Clone, Copy, Debug)]
+pub struct Clip {
+    pub x: f32, pub y: f32, pub width: f32, pub height: f32,
+    /// The number of the clip around this one, 0 for none
+    pub around: u32,
 }
 
 #[derive(Default)]
@@ -29,20 +42,26 @@ pub struct Layout {
     pub anchors: Vec<(String, f32)>,
     /// The background of the page itself
     pub background: Option<u32>,
+    pub clips: Vec<Clip>,
+    /// All layers from the lowest to the highest
+    pub layers: Vec<i64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImageRun {
     pub src: String, pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub href: Option<String>,
+    pub layer: i64, pub clip: u32,
 }
 
-type Mark = (usize, usize, usize, usize);
+type Mark = (usize, usize, usize, usize, usize);
 
 enum Kind<'a> { Element, Text(&'a str), Break, Image(&'a ImageInfo), Field(String, Option<String>) }
 
 struct Item<'a> {
     kind: Kind<'a>, style: Style, tag: &'a str, id: Option<&'a str>, href: Option<&'a str>,
     span: usize, rows: usize, marker: Option<String>, areas: Option<Areas>, children: Vec<Item<'a>>,
+    /// The place in the document
+    order: u32,
     sizes: Cell<Option<(f32, f32)>>,
 }
 
@@ -71,10 +90,14 @@ fn has_blocks(item: &Item<'_>) -> bool {
     })
 }
 
-struct Builder<'s> { sheet: &'s Stylesheet, budget: usize }
+struct Builder<'s, 'a> {
+    sheet: &'s Stylesheet, budget: usize,
+    /// The addresses that open and close parts of the page, by the place of their elements in memory
+    addresses: HashMap<usize, &'a str>,
+}
 
-impl Builder<'_> {
-    fn nodes<'a>(&mut self, nodes: &'a [Node], path: &[Place<'_>], parent: Style, href: Option<&'a str>) -> Vec<Item<'a>> {
+impl<'a> Builder<'_, 'a> {
+    fn nodes(&mut self, nodes: &'a [Node], path: &[Place<'_>], parent: Style, href: Option<&'a str>) -> Vec<Item<'a>> {
         let elements: Vec<Element<'_>> = nodes.iter().filter_map(|n| match n {
             Node::Element { tag, id, class, attrs, .. } => Some(Element { tag, id: id.as_deref(), class: class.as_deref(), attrs }), Node::Text(_) => None,
         }).collect();
@@ -83,7 +106,8 @@ impl Builder<'_> {
         for node in nodes {
             if self.budget == 0 { break; }
             self.budget -= 1;
-            let new = |kind, style, tag, id, href| Item { kind, style, tag, id, href, span: 1, rows: 1, marker: None, areas: None, children: Vec::new(), sizes: Cell::new(None) };
+            let order = u32::MAX - self.budget as u32;
+            let new = |kind, style, tag, id, href| Item { order, kind, style, tag, id, href, span: 1, rows: 1, marker: None, areas: None, children: Vec::new(), sizes: Cell::new(None) };
             match node {
                 Node::Text(text) => out.push(new(Kind::Text(text), parent.inherited(), "", None, href)),
                 Node::Element { tag, id, style, href: link, image, control, attrs, children, .. } => {
@@ -91,8 +115,11 @@ impl Builder<'_> {
                     index += 1;
                     let mut s = self.sheet.compute_at(&path, style.as_deref(), parent);
                     if s.display != Display::None {
-                        let href = if tag == "a" { link.as_deref().filter(|v| !v.starts_with("marder:field/")) } else { href };
+                        let href = if tag == "a" { link.as_deref().filter(|v| !v.starts_with("marder:field/") && !v.starts_with("marder:details/")) } else { href };
                         let get = |name: &str| attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+                        // The title of a part that can be folded opens and closes it
+                        let folded = path.len().checked_sub(2).map(|i| path[i].element()).filter(|e| tag == "summary" && e.tag == "details");
+                        let href = folded.and_then(|e| self.addresses.get(&(e as *const Element<'_> as usize)).copied()).or(href);
                         let kind = match tag.as_str() {
                             "br" => Some(Kind::Break),
                             "img" | "svg" => image.as_ref().map(Kind::Image),
@@ -126,8 +153,25 @@ impl Builder<'_> {
                                 item.marker = Some(if numbered { format!("{number}.") } else { "•".into() });
                                 number += 1;
                             }
+                            if let Some(e) = folded.filter(|_| s.list_marker && matches!(s.display, Display::Block)) {
+                                item.style.padding.left += s.size;
+                                s.padding.left += s.size;
+                                item.marker = Some(if e.attrs.iter().any(|(n, _)| n == "open") { "–".into() } else { "+".into() });
+                            }
                             item.areas = self.sheet.areas(&s);
-                            if matches!(item.kind, Kind::Element) { item.children = self.nodes(children, &path, s, href); }
+                            if matches!(item.kind, Kind::Element) {
+                                let mut children = &children[..];
+                                if tag == "details" {
+                                    let own = &elements[index - 1] as *const Element<'_> as usize;
+                                    if let Some(address) = get("marder-details") { self.addresses.insert(own, address); }
+                                    // Closed parts only show their title
+                                    if get("open").is_none() {
+                                        let title = children.iter().position(|c| matches!(c, Node::Element { tag, .. } if tag == "summary"));
+                                        children = title.map_or(&[], |i| &children[i..=i]);
+                                    }
+                                }
+                                item.children = self.nodes(children, &path, s, href);
+                            }
                             out.push(item);
                         }
                     }
@@ -204,21 +248,41 @@ impl Floats {
 #[derive(Clone, Copy)]
 struct Holder { x: f32, y: f32, width: f32 }
 
-struct Flow<'f> { font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout }
+struct Flow<'f> { font: &'f Typeface, images: &'f HashMap<String, (u32, u32)>, result: Layout, layer: i64, clip: u32 }
 
 type Waiting<'i, 'a> = Vec<(&'i Item<'a>, f32, f32)>;
 
 impl Flow<'_> {
     fn measure(&self, text: &str, s: &Style) -> f32 { self.font.measure_with(text, s.size.round() as usize, s.family, s.bold) }
 
-    fn mark(&self) -> Mark { (self.result.runs.len(), self.result.boxes.len(), self.result.images.len(), self.result.anchors.len()) }
+    fn mark(&self) -> Mark { (self.result.runs.len(), self.result.boxes.len(), self.result.images.len(), self.result.anchors.len(), self.result.clips.len()) }
 
     fn shift(&mut self, start: Mark, dx: f32, dy: f32) {
+        self.shift_part(start, self.mark(), dx, dy);
+    }
+
+    fn shift_part(&mut self, start: Mark, end: Mark, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 { return; }
-        for r in &mut self.result.runs[start.0..] { r.x += dx; r.y += dy; }
-        for b in &mut self.result.boxes[start.1..] { b.x += dx; b.y += dy; }
-        for i in &mut self.result.images[start.2..] { i.x += dx; i.y += dy; }
-        for a in &mut self.result.anchors[start.3..] { a.1 += dy; }
+        for r in &mut self.result.runs[start.0..end.0] { r.x += dx; r.y += dy; }
+        for b in &mut self.result.boxes[start.1..end.1] { b.x += dx; b.y += dy; }
+        for i in &mut self.result.images[start.2..end.2] { i.x += dx; i.y += dy; }
+        for a in &mut self.result.anchors[start.3..end.3] { a.1 += dy; }
+        for c in &mut self.result.clips[start.4..end.4] { c.x += dx; c.y += dy; }
+    }
+
+    /// Everything that is added by `work` belongs to this layer and is cut by this clip.
+    fn inside<T>(&mut self, layer: i64, clip: u32, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = (self.layer, self.clip);
+        (self.layer, self.clip) = (layer, clip);
+        let result = work(self);
+        (self.layer, self.clip) = before;
+        result
+    }
+
+    /// The layer of an element with a position. It is above the page or, with a negative level, below it.
+    fn layer_of(&self, item: &Item<'_>) -> i64 {
+        let level = if self.layer >> 32 != 0 { self.layer >> 32 } else { item.style.level as i64 };
+        (level << 32) + item.order as i64 + 1
     }
 
     fn image_size(&self, info: &ImageInfo, s: &Style, room: f32) -> Option<(f32, f32)> {
@@ -499,7 +563,7 @@ impl Flow<'_> {
                     let last = *space && pen + width > x + fits + 0.05;
                     if text != "\n" && !last && (!*space || (s.underline && item.href.is_some())) {
                         self.result.runs.push(Run { x: pen, y: base - s.size, size: s.size.round() as usize, text: text.clone(), color: s.color, family: s.family, bold: s.bold,
-                            href: item.href.map(str::to_owned), width: *width, italic: s.italic, underline: s.underline });
+                            href: item.href.map(str::to_owned), width: *width, italic: s.italic, underline: s.underline, layer: self.layer, clip: self.clip });
                     }
                     if !last && text != "\n" { pen += width; }
                 }
@@ -507,10 +571,7 @@ impl Flow<'_> {
                 Bit::Box { item, width, margin } => {
                     if let Some((start, end, up)) = boxes.next() {
                         let dx = pen + if matches!(item.kind, Kind::Image(_)) { item.style.margin.left } else { 0.0 };
-                        for r in &mut self.result.runs[start.0..end.0] { r.x += dx; r.y += base - up; }
-                        for b in &mut self.result.boxes[start.1..end.1] { b.x += dx; b.y += base - up; }
-                        for i in &mut self.result.images[start.2..end.2] { i.x += dx; i.y += base - up; }
-                        for a in &mut self.result.anchors[start.3..end.3] { a.1 += base - up; }
+                        self.shift_part(start, end, dx, base - up);
                     }
                     pen += width + margin;
                 }
@@ -528,7 +589,7 @@ impl Flow<'_> {
             let frame = if s.border > 0.0 { [s.border; 4] } else { s.borders };
             let top = base - size - s.padding.top - frame[0];
             self.result.boxes.push(BoxPaint { x: from, y: top, width: to - from, height: size * s.line_height.min(1.4) + s.padding.top + s.padding.bottom + frame[0] + frame[2],
-                background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius });
+                background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip });
         }
         above + below
     }
@@ -540,7 +601,7 @@ impl Flow<'_> {
             Kind::Image(info) => {
                 let height = self.image_size(info, &Style { max_width: None, width: Some(Width::Pixels(width)), ..*s }, width).map_or(0.0, |z| z.1);
                 let height = if let (Some(h), Some(_)) = (s.height.filter(|h| *h > 0.0), s.width) { h } else { height };
-                self.result.images.push(ImageRun { src: info.src.clone(), x: 0.0, y: s.margin.top, width, height, href: item.href.map(str::to_owned) });
+                self.result.images.push(ImageRun { src: info.src.clone(), x: 0.0, y: s.margin.top, width, height, href: item.href.map(str::to_owned), layer: self.layer, clip: self.clip });
                 let all = height + s.margin.top + s.margin.bottom;
                 (all, all)
             }
@@ -549,18 +610,20 @@ impl Flow<'_> {
                 let inner = s.size * s.line_height.min(1.4);
                 let height = inner + frame[0] + frame[2];
                 let outer = (width - s.margin.left - s.margin.right).max(1.0);
-                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius }); }
+                if s.background.is_some() { self.result.boxes.push(BoxPaint { x: s.margin.left, y: s.margin.top, width: outer, height, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip }); }
                 let room = (outer - frame[1] - frame[3]).max(1.0);
                 let mut text = label.clone();
                 while text.chars().nth(1).is_some() && self.measure(&text, s) > room + 0.5 { text.pop(); }
                 let w = self.measure(&text, s);
                 let x = s.margin.left + frame[3] + if s.text_align == TextAlign::Center { ((room - w) / 2.0).max(0.0) } else { 0.0 };
-                self.result.runs.push(Run { x, y: s.margin.top + frame[0], size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false });
+                self.result.runs.push(Run { x, y: s.margin.top + frame[0], size: s.size.round() as usize, text, color: s.color, family: s.family, bold: s.bold, href: target.clone().or_else(|| item.href.map(str::to_owned)), width: w.max(room), italic: false, underline: false, layer: self.layer, clip: self.clip });
                 (height + s.margin.top + s.margin.bottom, s.margin.top + frame[0] + s.size)
             }
             _ => {
                 let start = self.mark();
-                let height = self.block(item, 0.0, 0.0, width, true, &mut Floats::default(), &mut Vec::new());
+                let mut own = Vec::new();
+                let height = self.block(item, 0.0, 0.0, width, true, &mut Floats::default(), &mut own);
+                self.loose(own, Holder { x: 0.0, y: 0.0, width }, height);
                 let up = self.result.runs[start.0..].iter().map(|r| r.y + r.size as f32).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.max(b))));
                 (height, up.unwrap_or(height).min(height))
             }
@@ -569,7 +632,7 @@ impl Flow<'_> {
 
     /// Places a floating box, false when there is nothing to see.
     #[allow(clippy::too_many_arguments)]
-    fn float<'i, 'a>(&mut self, item: &'i Item<'a>, used: f32, x: f32, y: f32, width: f32, floats: &mut Floats, _waiting: &mut Waiting<'i, 'a>) -> bool {
+    fn float<'i, 'a>(&mut self, item: &'i Item<'a>, used: f32, x: f32, y: f32, width: f32, floats: &mut Floats, waiting: &mut Waiting<'i, 'a>) -> bool {
         let (least, most) = self.sizes(item);
         let s = &item.style;
         let wide = match s.width { Some(Width::Percent(n)) => (width * n / 100.0).max(1.0), _ => most.min(width.max(least)) };
@@ -582,7 +645,7 @@ impl Flow<'_> {
             (left, right) = floats.room(at, 1.0, x, x + width);
         }
         let to = if s.float == Float::Right { (right - wide).max(x) } else { left };
-        let height = self.block(item, to, at, wide, true, &mut Floats::default(), &mut Vec::new());
+        let height = self.block(item, to, at, wide, true, &mut Floats::default(), waiting);
         if s.float == Float::Right { floats.right.push((at, at + height, to)); } else { floats.left.push((at, at + height, to + wide)); }
         true
     }
@@ -605,6 +668,13 @@ impl Flow<'_> {
     /// Places a box with its margins and returns its height. `exact` boxes use all of the width.
     #[allow(clippy::too_many_arguments)]
     fn block<'i, 'a>(&mut self, item: &'i Item<'a>, x: f32, y: f32, width: f32, exact: bool, floats: &mut Floats, waiting: &mut Waiting<'i, 'a>) -> f32 {
+        if item.style.position == Position::Static { return self.place(item, x, y, width, exact, floats, waiting); }
+        let (layer, clip) = (self.layer_of(item), self.clip);
+        self.inside(layer, clip, |flow| flow.place(item, x, y, width, exact, floats, waiting))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place<'i, 'a>(&mut self, item: &'i Item<'a>, x: f32, y: f32, width: f32, exact: bool, floats: &mut Floats, waiting: &mut Waiting<'i, 'a>) -> f32 {
         if matches!(item.kind, Kind::Image(_) | Kind::Field(..)) { return self.single(item, x, y, width); }
         let s = &item.style;
         let frame = item.frame();
@@ -623,14 +693,21 @@ impl Flow<'_> {
         if let Some(id) = item.id { self.result.anchors.push((id.to_owned(), by)); }
         let paint = s.background.is_some() || s.border > 0.0 || s.borders != [0.0; 4];
         let index = self.result.boxes.len();
-        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius }); }
+        if paint { self.result.boxes.push(BoxPaint { x: bx, y: by, width: outer, height: 0.0, background: s.background, border: s.border, border_color: s.border_color, borders: s.borders, radius: s.radius, layer: self.layer, clip: self.clip }); }
         let (ix, iy, iw) = (bx + frame[3], by + frame[0], (outer - sides).max(1.0));
         let holder = s.position != Position::Static;
         let mut own = Vec::new();
         let list = if holder { &mut own } else { &mut *waiting };
         if let Some(marker) = &item.marker {
             let w = self.measure(marker, s);
-            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy, size: s.size.round() as usize, text: marker.clone(), color: s.color, family: s.family, bold: s.bold, href: None, width: w, italic: false, underline: false });
+            self.result.runs.push(Run { x: (ix - w - s.size * 0.4).max(0.0), y: iy, size: s.size.round() as usize, text: marker.clone(), color: s.color, family: s.family, bold: s.bold, href: item.href.map(str::to_owned), width: w, italic: false, underline: false, layer: self.layer, clip: self.clip });
+        }
+        // The page itself is never cut, it can be scrolled
+        let cut = s.cut && !matches!(item.tag, "html" | "body");
+        let (outside, number) = (self.clip, self.result.clips.len());
+        if cut {
+            self.result.clips.push(Clip { x: bx, y: by, width: outer, height: 0.0, around: outside });
+            self.clip = number as u32 + 1;
         }
         let bottom = match (&item.kind, s.display) {
             (Kind::Text(_) | Kind::Break, _) => self.lines(&[item], s.text_align, ix, iy, iw, &mut Floats::default(), &mut Vec::new()),
@@ -640,9 +717,13 @@ impl Flow<'_> {
             _ => self.children(&item.children, s.text_align, ix, iy, iw, floats, list),
         };
         let mut height = bottom - by + frame[2];
-        if let Some(h) = s.height { height = height.max(if s.border_box { h } else { h + frame[0] + frame[2] }); }
+        if let Some(h) = s.height {
+            let h = if s.border_box { h } else { h + frame[0] + frame[2] };
+            height = if cut { h } else { height.max(h) };
+        }
         if paint { self.result.boxes[index].height = height; }
         if holder { self.loose(own, Holder { x: bx, y: by, width: outer }, height); }
+        if cut { self.result.clips[number].height = height; self.clip = outside; }
         if s.position == Position::Relative {
             let [top, right, bottom, left] = s.offsets;
             self.shift(start, left.or(right.map(|n| -n)).unwrap_or(0.0), top.or(bottom.map(|n| -n)).unwrap_or(0.0));
@@ -794,10 +875,7 @@ impl Flow<'_> {
     fn settle(&mut self, start: Mark, end: Mark, align: Align, tall: f32, height: f32, item: &Item<'_>) {
         let down = match align { Align::Center => (tall - height) / 2.0, Align::End => tall - height, _ => 0.0 };
         if down > 0.0 {
-            for r in &mut self.result.runs[start.0..end.0] { r.y += down; }
-            for b in &mut self.result.boxes[start.1..end.1] { b.y += down; }
-            for i in &mut self.result.images[start.2..end.2] { i.y += down; }
-            for a in &mut self.result.anchors[start.3..end.3] { a.1 += down; }
+            self.shift_part(start, end, 0.0, down);
         } else if item.style.background.is_some() || item.style.border > 0.0 || item.style.borders != [0.0; 4] {
             if let Some(b) = self.result.boxes[start.1..end.1].first_mut() { b.height += (tall - height).max(0.0); }
         }
@@ -935,7 +1013,7 @@ impl Flow<'_> {
         for (r, row) in rows.iter().enumerate() {
             let index = self.result.boxes.len();
             let paint = row.style.background.is_some();
-            if paint { self.result.boxes.push(BoxPaint { x, y, width: wide.iter().sum(), height: 0.0, background: row.style.background, ..BoxPaint::default() }); }
+            if paint { self.result.boxes.push(BoxPaint { x, y, width: wide.iter().sum(), height: 0.0, background: row.style.background, layer: self.layer, clip: self.clip, ..BoxPaint::default() }); }
             if let Some(id) = row.id { self.result.anchors.push((id.to_owned(), y)); }
             let mut placed = Vec::new();
             while i < cells.len() && cells[i].0 == r {
@@ -1004,8 +1082,8 @@ fn arrange(doc: &Document, width: f32, font: &Typeface, images: &HashMap<String,
     std::thread::scope(|scope| {
         let work = move || {
             let sheet = Stylesheet::parse_for(&sheets, media);
-            let items = Builder { sheet: &sheet, budget: 400_000 }.nodes(&doc.children, &[], first, None);
-            let mut flow = Flow { font, images, result: Layout::default() };
+            let items = Builder { sheet: &sheet, budget: 400_000, addresses: HashMap::new() }.nodes(&doc.children, &[], first, None);
+            let mut flow = Flow { font, images, result: Layout::default(), layer: 0, clip: 0 };
             let width = width.max(40.0);
             let (mut floats, mut waiting) = (Floats::default(), Vec::new());
             let bottom = flow.children(&items, TextAlign::Left, 0.0, 0.0, width, &mut floats, &mut waiting).max(floats.bottom());
@@ -1014,8 +1092,15 @@ fn arrange(doc: &Document, width: f32, font: &Typeface, images: &HashMap<String,
             let body = page.map_or(&items, |p| &p.children).iter().find(|i| i.tag == "body");
             let mut result = flow.result;
             result.background = page.and_then(|p| p.style.background).or(body.and_then(|b| b.style.background));
+            result.runs.sort_by_key(|r| r.layer);
+            result.boxes.sort_by_key(|b| b.layer);
+            result.images.sort_by_key(|i| i.layer);
+            let mut layers: Vec<i64> = result.runs.iter().map(|r| r.layer).chain(result.boxes.iter().map(|b| b.layer)).chain(result.images.iter().map(|i| i.layer)).collect();
+            layers.sort_unstable();
+            layers.dedup();
+            result.layers = layers;
             let low = |a: f32, b: f32| if b.is_finite() { a.max(b) } else { a };
-            result.height = result.runs.iter().map(|r| r.y + r.size as f32 * 1.3).chain(result.images.iter().map(|i| i.y + i.height)).fold(bottom, low);
+            result.height = result.runs.iter().filter(|r| r.clip == 0).map(|r| r.y + r.size as f32 * 1.3).chain(result.images.iter().filter(|i| i.clip == 0).map(|i| i.y + i.height)).fold(bottom, low);
             result
         };
         std::thread::Builder::new().stack_size(128 * 1024 * 1024).spawn_scoped(scope, work).ok().and_then(|t| t.join().ok()).unwrap_or_default()
@@ -1200,5 +1285,42 @@ mod tests {
         page(&"<div style='display:flex'>".repeat(120), 500.0);
         let l = page(&"<div class=a><p>Some words in a <a href=x>page</a> that is long</p><ul><li>One<li>Two</ul></div>".repeat(4000), 700.0);
         assert!(l.runs.len() > 40_000 && start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+    #[test] fn boxes_cut_what_does_not_fit() {
+        let l = page("<style>.a{height:24px;width:100px;overflow:hidden}</style><div class=a><p>One</p><p><a href=/x>Two</a></p></div><p><a href=/y>Next</a></p>", 400.0);
+        let (two, next) = (at(&l, "Two"), at(&l, "Next"));
+        assert!(two.clip == 1 && next.clip == 0 && next.y < two.y + 20.0, "{two:?} {next:?}");
+        assert_eq!((l.clips[0].width, l.clips[0].height), (100.0, 24.0));
+        assert_eq!(l.link_at(two.x + 2.0, two.y + 2.0).filter(|h| *h == "/x"), None);
+        assert_eq!(l.link_at(next.x + 2.0, next.y + 2.0), Some("/y"));
+        let mut pixels = vec![0; 400 * 200];
+        let l = page("<div style='width:50px;height:20px;overflow:hidden'><div style='width:300px;height:90px;background:red'></div></div>", 400.0);
+        l.paint(&mut crate::Canvas::new(&mut pixels, 400, 200, 0, 200), &Typeface::fallback(), 0, 0, |_, _, _, _| {});
+        assert_eq!(pixels.iter().filter(|p| **p == 0xff0000).count(), 50 * 20);
+    }
+    #[test] fn positioned_boxes_cover_the_page() {
+        let color = |html: &str| {
+            let mut pixels = vec![0xffffff; 100 * 100];
+            page(html, 100.0).paint(&mut crate::Canvas::new(&mut pixels, 100, 100, 0, 100), &Typeface::fallback(), 0, 0, |_, _, _, _| {});
+            pixels[5 * 100 + 50]
+        };
+        let (a, b) = ("<div style='position:absolute;top:0;left:0;width:100px;height:50px;background:#ff0000", "<div style='height:50px;background:#00ff00");
+        assert_eq!(color(&format!("{a}'></div>{b}'></div>")), 0xff0000);
+        assert_eq!(color(&format!("{a};z-index:-1'></div>{b}'></div>")), 0x00ff00);
+        assert_eq!(color(&format!("{a}'></div>{b};position:relative'></div>")), 0x00ff00);
+        assert_eq!(color(&format!("{a};z-index:2'></div>{b};position:relative;z-index:1'></div>")), 0xff0000);
+    }
+    #[test] fn closed_parts_show_their_title() {
+        let mut doc = marder_html::parse("<details><summary>Menu</summary><p>Inside</p></details><details open><summary>B</summary>Open</details>").unwrap();
+        let show = |doc: &Document| layout_page(doc, Media { width: 400.0, ..Media::default() }, &Typeface::fallback(), &HashMap::new());
+        let l = show(&doc);
+        assert!(!l.runs.iter().any(|r| r.text == "Inside"));
+        at(&l, "Open");
+        let link = at(&l, "Menu").href.clone().unwrap();
+        assert!(link.starts_with("marder:details/") && doc.toggle_details(&link));
+        at(&show(&doc), "Inside");
+        assert!(doc.toggle_details(&link) && !show(&doc).runs.iter().any(|r| r.text == "Inside"));
+        // A page cannot name such an address itself
+        assert_eq!(at(&show(&marder_html::parse("<a href='marder:details/1'>x</a>").unwrap()), "x").href, None);
     }
 }

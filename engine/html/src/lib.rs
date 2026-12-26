@@ -89,6 +89,23 @@ impl Document {
         update(&mut self.children, id, value)
     }
 
+    /// Opens or closes a part of the page that can be folded.
+    pub fn toggle_details(&mut self, address: &str) -> bool {
+        fn update(nodes: &mut [Node], address: &str) -> bool {
+            nodes.iter_mut().any(|node| {
+                let Node::Element { tag, attrs, children, .. } = node else { return false; };
+                if tag == "details" && attrs.iter().any(|(n, v)| n == "marder-details" && v == address) {
+                    let before = attrs.len();
+                    attrs.retain(|(n, _)| n != "open");
+                    if attrs.len() == before { attrs.push(("open".into(), String::new())); }
+                    return true;
+                }
+                update(children, address)
+            })
+        }
+        update(&mut self.children, address)
+    }
+
     pub fn forms(&self) -> Vec<Form> {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
             for node in nodes {
@@ -244,10 +261,28 @@ fn old_style(tag: &str, attrs: &str) -> String {
     css
 }
 
+/// Of several sizes of a picture the smallest one that is large enough.
+fn best_of_set(set: &str) -> Option<String> {
+    let mut words = set.split_whitespace();
+    let mut best: Option<(f32, String)> = None;
+    while let Some(word) = words.next() {
+        let address = word.trim_end_matches(',');
+        // Densities count as if one were 800 pixels wide
+        let size = if word.ends_with(',') { 800.0 } else {
+            let d = words.next().unwrap_or("").trim_end_matches(',');
+            let n = |c| d.strip_suffix(c).and_then(|d| d.parse::<f32>().ok()).filter(|n| n.is_finite());
+            n('w').or(n('x').map(|n| n * 800.0)).unwrap_or(800.0)
+        };
+        let better = match &best { None => true, Some((old, _)) => if *old < 700.0 { size > *old } else { size >= 700.0 && size < *old } };
+        if better && !address.is_empty() { best = Some((size, address.to_owned())); }
+    }
+    best.map(|b| b.1)
+}
+
 /// The address of a picture. Pages that load pictures later have it in other attributes.
 fn picture(attrs: &str) -> Option<String> {
     let usable = |v: &String| !v.trim().is_empty() && !v.starts_with("data:") && v.len() <= 2048;
-    let from_set = |v: String| v.split(',').next().and_then(|v| v.split_whitespace().next().map(str::to_owned));
+    let from_set = |v: String| best_of_set(&v);
     let main = attribute(attrs, "src");
     main.clone().filter(usable)
         .or_else(|| attribute(attrs, "data-src").filter(usable))
@@ -282,6 +317,8 @@ pub fn parse(input: &str) -> Result<Document, Error> {
     // The number of options and the chosen one of the open list
     let mut options: (usize, Option<usize>) = (0, None);
     let mut endless: Vec<String> = Vec::new();
+    // The picture that the element around the next image names, with the depth of that element
+    let mut around: Option<(usize, String)> = None;
     while !rest.is_empty() {
         count += 1;
         // The beginning of a huge page is better than nothing
@@ -407,7 +444,10 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         let style = match (attribute(attrs, "style"), old.is_empty()) { (own, true) => own, (own, false) => Some(old + &own.unwrap_or_default()) };
         let image = if tag == "img" {
             let size = |name| attribute(attrs, name).and_then(|v: String| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n as u32);
-            picture(attrs).map(|src| ImageInfo {
+            let other = around.take().filter(|(depth, _)| *depth == stack.len()).map(|(_, src)| src);
+            let own = picture(attrs);
+            let own = if own.as_ref().is_none_or(|v| v.starts_with("data:")) { other.or(own) } else { own };
+            own.map(|src| ImageInfo {
                 src, alt: attribute(attrs, "alt").unwrap_or_default().chars().take(256).collect(), width: size("width"), height: size("height"),
             })
         } else { None };
@@ -430,12 +470,21 @@ pub fn parse(input: &str) -> Result<Document, Error> {
             stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: others(attrs), children: vec![Node::Text(text)] });
             continue;
         }
+        if tag == "source" && around.is_none() && stack.last().is_some_and(|f| f.tag == "picture")
+            && attribute(attrs, "type").is_none_or(|t| matches!(t.trim(), "image/webp" | "image/jpeg" | "image/png" | "image/gif" | "image/svg+xml")) {
+            around = picture(attrs).filter(|v| !v.starts_with("data:")).map(|v| (stack.len(), v));
+        }
+        let mut attrs_kept = others(attrs);
+        attrs_kept.retain(|(n, _)| n != "marder-details");
+        if tag == "details" { attrs_kept.push(("marder-details".into(), format!("marder:details/{count}"))); }
         let void = matches!(tag.as_str(), "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
         // At the deepest level the content continues in the element around it
         if void || stack.len() >= MAX_DEPTH {
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: others(attrs), children: vec![] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: attrs_kept, children: vec![] });
         } else {
-            stack.push(Frame { tag, href, id, class, style, control, attrs: others(attrs), children: vec![] });
+            let own = if tag.contains('-') { picture(attrs).filter(|v| !v.starts_with("data:")) } else { None };
+            stack.push(Frame { tag, href, id, class, style, control, attrs: attrs_kept, children: vec![] });
+            if let Some(own) = own { around = Some((stack.len(), own)); }
         }
     }
     while stack.len() > 1 { close(&mut stack); }
@@ -531,7 +580,15 @@ mod tests {
         assert_eq!((i.src.as_str(), i.width), ("a.jpg", Some(40)));
         assert!(matches!(&d.children[1], Node::Element { style: Some(s), .. } if s == "color:red;font-size:x-small;"));
         assert!(matches!(&d.children[2], Node::Element { style: Some(s), .. } if s == "display:none;color:blue"));
-        assert!(matches!(&d.children[3], Node::Element { image: Some(i), .. } if i.src == "b.png"));
+        assert!(matches!(&d.children[3], Node::Element { image: Some(i), .. } if i.src == "c.png"));
+        // The element around an image can know the real address
+        for (html, want) in [("<a-img src='a.png'><img src='data:x'></a-img>", "a.png"), ("<a-img src='a.png'><img src='b.png'></a-img>", "b.png"),
+            ("<picture><source type='image/avif' srcset='a.avif'><source srcset='s.webp 300w, m.webp 900w, l.webp 2000w' type='image/webp'><img></picture>", "m.webp"),
+            ("<picture><source srcset='a.webp'></picture><img src='data:x'>", "data:x")] {
+            let d = parse(html).unwrap();
+            fn first(nodes: &[Node]) -> Option<String> { nodes.iter().find_map(|n| match n { Node::Element { image: Some(i), .. } => Some(i.src.clone()), Node::Element { children, .. } => first(children), _ => None }) }
+            assert_eq!(first(&d.children).as_deref(), Some(want), "{html}");
+        }
     }
     #[test] fn sheets_for_paper_are_left_out() {
         let d = parse("<link rel=stylesheet media=print href=a><link rel='alternate stylesheet' href=b><link rel=stylesheet href=c><style media=print>x</style>").unwrap();

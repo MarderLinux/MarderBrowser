@@ -97,6 +97,8 @@ impl Editor {
 pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
     pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
+    /// How often a part of a page was opened or closed
+    folds: u64,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
     sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
 }
@@ -104,7 +106,7 @@ impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
-            form_edit: None, form_values: std::collections::HashMap::new(),
+            form_edit: None, form_values: std::collections::HashMap::new(), folds: 0,
             next_id: 1, next_token: 1, inflight: None, sender, receiver }
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
@@ -211,6 +213,12 @@ impl Browser {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
             self.form_control(id); return;
         }
+        if href.starts_with("marder:details/") {
+            if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
+                if page.doc.toggle_details(href) { self.folds = self.folds.wrapping_add(1 << 32); }
+            }
+            return;
+        }
         if href == "marder:home" { self.navigate(href, false); return; }
         let base = &self.tab().entry().page.address;
         let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| direct(&u))
@@ -221,7 +229,7 @@ impl Browser {
     /// Changes whenever a field has another content.
     pub fn form_state(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        self.form_values.iter().fold(0, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
+        self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
     }
     fn form_control(&mut self, id: usize) {
         let forms = self.tab().entry().page.doc.forms();
