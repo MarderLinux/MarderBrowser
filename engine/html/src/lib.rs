@@ -1,7 +1,7 @@
 //! A bounded HTML reader. It follows the rules for tags that may be left out and never fails on a broken page.
 
 mod entity;
-use entity::entities;
+use entity::{attribute_entities, entities};
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NODES: usize = 300_000;
