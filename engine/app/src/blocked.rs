@@ -19,9 +19,54 @@ pub fn blocked(part: &url::Url, page: &url::Url) -> bool {
     page.host_str() != Some(host) && SERVERS.iter().any(|s| host.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('.')))
 }
 
+#[derive(Default)]
+struct Shield { off: bool, hosts: std::collections::HashSet<String> }
+static PAGES: std::sync::Mutex<std::collections::VecDeque<(String, Shield)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn key(page: &url::Url) -> String {
+    let mut page = page.clone(); page.set_fragment(None); page.into()
+}
+
+fn with_shield<T>(page: &url::Url, f: impl FnOnce(&mut Shield) -> T) -> Option<T> {
+    let key = key(page);
+    let mut pages = PAGES.lock().ok()?;
+    let index = if let Some(i) = pages.iter().position(|(k, _)| *k == key) { i } else {
+        if pages.len() >= 128 { pages.pop_front(); }
+        pages.push_back((key, Shield::default())); pages.len() - 1
+    };
+    Some(f(&mut pages[index].1))
+}
+
+pub fn start(page: &url::Url) { with_shield(page, |s| s.hosts.clear()); }
+pub fn status(page: &url::Url) -> (bool, usize) {
+    with_shield(page, |s| (!s.off, s.hosts.len())).unwrap_or((true, 0))
+}
+pub fn toggle(page: &url::Url) { with_shield(page, |s| s.off = !s.off); }
+
+pub fn denies(part: &url::Url, page: &url::Url) -> bool {
+    if !blocked(part, page) { return false; }
+    with_shield(page, |s| {
+        if s.off { return false; }
+        if s.hosts.len() < 256 { if let Some(host) = part.host_str() { s.hosts.insert(host.into()); } }
+        true
+    }).unwrap_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn shield_counts_hosts_and_toggles_per_page() {
+        let page = url::Url::parse("https://shield-test.example/article").unwrap();
+        let other = url::Url::parse("https://shield-test.example/other").unwrap();
+        let ad = url::Url::parse("https://hotjar.com/a.js").unwrap();
+        start(&page);
+        assert!(denies(&ad, &page)); assert!(denies(&ad, &page));
+        assert_eq!(status(&page), (true, 1));
+        toggle(&page);
+        assert!(!denies(&ad, &page)); assert!(denies(&ad, &other));
+        start(&page); assert_eq!(status(&page), (false, 0));
+        toggle(&page); start(&page);
+    }
     #[test] fn only_parts_of_other_pages() {
         let at = |a: &str| url::Url::parse(a).unwrap();
         let page = at("https://news.example.org/");

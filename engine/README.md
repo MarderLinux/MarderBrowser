@@ -66,11 +66,11 @@ Bottom offsets are supported for relative positioning only. Fixed and sticky pos
 
 HTML tables support rows, header cells and data cells inside optional row groups. Columns currently share the available width equally, with up to 12 columns and 512 rows. Cell padding, borders and backgrounds are painted. Row spans, column spans, intrinsic sizing and border collapse remain unimplemented. Open `table-example.html` with `--file` to view the sample.
 
-The address field accepts search terms. Submitting a search opens DuckDuckGo's HTML search over HTTPS. Search terms are URL-encoded and are limited to 2048 bytes. General HTML form submission and cookies remain unimplemented.
+The address field accepts search terms. Submitting a search opens DuckDuckGo's HTML search over HTTPS. Search terms are URL-encoded and are limited to 2048 bytes.
 
 ## Form controls
 
-Select a text or search field to edit it in the address bar. Press Enter to save the field, then select the submit button. GET forms submit only to the same HTTPS origin. Hidden fields are included. Password fields, POST and other control types are unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
+Select a text, search or password field to edit it over the page. Enter saves the field and submits the form when a submit button is available. GET and URL-encoded POST forms submit only to the same HTTPS origin. Hidden fields are included. POST redirects cannot replay the body. Passwords are masked, cannot be copied from the field, and are held in memory until leaving the page or submitting. Password forms require POST. There is no password manager. Other control types remain unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
 
 ## Web pages and navigation
 
@@ -81,6 +81,14 @@ Use `--snapshot-url HTTPS_URL PATH.png [WIDTH]` to capture a live page. Mouse-wh
 Text and search fields can be edited over the page. Enter saves the field and submits the form if it has a submit button. The address bar remains visible while editing.
 
 Use Ctrl+F to search the current page. Enter advances to the next match. Drag over text to select words, then press Ctrl+C to copy. Ctrl+A selects the page text. Middle-click a link to open it in a new tab.
+
+Use Ctrl+mouse wheel or Ctrl+plus/minus to zoom web pages. Ctrl+0 restores 100%. The supported range is 75% to 200%.
+
+Right-click a link to request a download. Confirm with Enter or cancel with Escape. Files are saved to Downloads without overwriting existing files or opening them. Downloads are limited to 64 MiB.
+
+The shield beside the address field counts distinct blocked advertising and tracking hosts for the current page. Click it to switch protection for that page and reload. The setting lasts for the browser session. The list covers known hosts and cannot block every tracker.
+
+Ctrl+D adds or removes the current HTTPS address from bookmarks. Saved links appear on the home page. Bookmarks are stored in the user's application data directory. HTML documents support UTF-8, UTF-16 with a byte order mark and Windows-1252, including common Latin-1 labels.
 
 ## Session cookies
 

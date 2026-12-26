@@ -43,10 +43,11 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
         c.pixel(155 + col, 65 + row, 0xffc46b, 255);
     }}
     if w > 200 {
-        c.round_rect(180, 53, w - 192, 42, 18, if browser.editor.focused { 0x765573 } else { 0x49364c }, 255);
+        let shield_space = if w >= 340 { 70 } else { 0 };
+        c.round_rect(180, 53, w - 192 - shield_space, 42, 18, if browser.editor.focused { 0x765573 } else { 0x49364c }, 255);
         let address_focused = browser.editor.focused && browser.form_edit.is_none();
         let value = if address_focused { browser.editor.value() } else { browser.tab().entry().page.address.clone() };
-        let max = (w - 216).max(10) as f32;
+        let max = (w - 216 - shield_space).max(10) as f32;
         let mut chars: Vec<char> = value.chars().collect();
         let mut skipped = 0;
         while !chars.is_empty() && font.measure(&chars.iter().collect::<String>(), 17) > max {
@@ -63,6 +64,17 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
             let x = 194 + font.measure(&visible, 17).min(max) as i32;
             c.round_rect(x, 63, 2, 24, 0, 0xffc46b, 255);
         }
+    }
+    if w >= 340 {
+        let (enabled, count) = browser.shield().unwrap_or((false, 0));
+        let x = w - 70;
+        c.round_rect(x, 53, 60, 42, 14, 0x49364c, 255);
+        let color = if enabled { 0x91d5ab } else { 0x887586 };
+        for dy in 0..18 {
+            let half = if dy < 10 { 7 } else { 17 - dy };
+            for dx in -half..=half { c.pixel(x + 13 + dx, 65 + dy, color, 255); }
+        }
+        c.text(font, (x + 25) as f32, 65.0, 15, &count.to_string(), color);
     }
     let message = if !browser.notice.is_empty() { browser.notice.as_str() }
         else if browser.tab().pending.is_some() { "Seite wird geladen …" } else { "" };
@@ -90,6 +102,7 @@ pub fn click(browser: &mut Browser, x: i32, y: i32, width: usize) -> bool {
             56..=89 => browser.history(false),
             96..=129 => browser.history(true),
             136..=169 => browser.reload(),
+            _ if width >= 340 && x >= width as i32 - 70 => browser.toggle_shield(),
             180.. => browser.focus(),
             _ => {}
         }

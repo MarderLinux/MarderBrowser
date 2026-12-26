@@ -8,6 +8,8 @@ use url::Url;
 
 mod blocked;
 mod browser;
+mod bookmarks;
+mod downloads;
 mod chrome;
 mod cookies;
 use browser::Browser;
@@ -74,26 +76,47 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(String, String), String> {
-    let (bytes, address) = fetch_bytes(input, origin, limit, deadline)?;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), address))
+    let (bytes, address, charset) = fetch_for(input, origin, None, false, limit, deadline)?;
+    Ok((document_text(&bytes, charset.as_deref()), address))
 }
 
-fn fetch_bytes(input: &str, origin: Option<&Url>, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
-    fetch_for(input, origin, None, false, limit, deadline)
+fn charset_label(value: &str) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let rest = lower.split_once("charset")?.1.trim_start().strip_prefix('=')?.trim_start();
+    let rest = rest.trim_start_matches(['\'', '"']);
+    let label: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(40).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+fn document_text(bytes: &[u8], header: Option<&str>) -> String {
+    if let Some(data) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) { return String::from_utf8_lossy(data).into_owned(); }
+    let utf16 = if bytes.starts_with(&[0xff, 0xfe]) { Some(true) } else if bytes.starts_with(&[0xfe, 0xff]) { Some(false) } else { None };
+    if let Some(little) = utf16 {
+        let units: Vec<_> = bytes[2..].chunks_exact(2).map(|p| if little { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) }).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let meta = || {
+        let prefix: String = bytes.iter().take(1024).map(|b| if b.is_ascii() { *b as char } else { ' ' }).collect();
+        prefix.split('<').filter(|s| s.to_ascii_lowercase().starts_with("meta")).filter_map(|s| charset_label(s.split('>').next().unwrap_or(""))).next()
+    };
+    let label = header.and_then(charset_label).or_else(meta).unwrap_or_default();
+    if matches!(label.as_str(), "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" | "us-ascii") {
+        const C1: [char; 32] = ['€','\u{81}','‚','ƒ','„','…','†','‡','ˆ','‰','Š','‹','Œ','\u{8d}','Ž','\u{8f}','\u{90}','‘','’','“','”','•','–','—','˜','™','š','›','œ','\u{9d}','ž','Ÿ'];
+        return bytes.iter().map(|b| if (0x80..=0x9f).contains(b) { C1[(b - 0x80) as usize] } else { *b as char }).collect();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Loads a part of a page. Other servers get no cookies and cannot set any.
 fn fetch_part(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    fetch_for(input, None, Some(page), false, limit, deadline).ok().map(|(bytes, _)| bytes)
+    fetch_for(input, None, Some(page), false, limit, deadline).ok().map(|(bytes, _, _)| bytes)
 }
 
-/// Loads something that the scripts of a page can read. Other servers have to agree to that.
 fn fetch_data(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    if Url::parse(input).is_ok_and(|u| blocked::blocked(&u, page)) { return None; }
-    fetch_for(input, None, Some(page), true, limit, deadline).ok().map(|(bytes, _)| bytes)
+    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
+    fetch_for(input, None, Some(page), true, limit, deadline).ok().map(|(bytes, _, _)| bytes)
 }
 
-/// Whether the answer of another server may be read by the scripts of this page.
 fn agrees(header: Option<&str>, page: &Url) -> bool {
     header.map(str::trim).is_some_and(|h| h == "*" || h == page.origin().ascii_serialization())
 }
@@ -105,8 +128,8 @@ static PARTS: std::sync::Mutex<Parts> = std::sync::Mutex::new(Parts::new());
 const PARTS_AGE: Duration = Duration::from_secs(600);
 const PARTS_BYTES: usize = 64 * 1024 * 1024;
 fn fetch_kept(input: &str, page: &Url, limit: usize, deadline: Instant) -> Option<Vec<u8>> {
-    if Url::parse(input).is_ok_and(|u| blocked::blocked(&u, page)) { return None; }
-    let key = format!("{} {input}", page.origin().ascii_serialization());
+    if Url::parse(input).is_ok_and(|u| blocked::denies(&u, page)) { return None; }
+    let key = format!("{} {} {input}", page, blocked::status(page).0);
     if let Ok(parts) = PARTS.lock() {
         if let Some((_, _, bytes)) = parts.iter().find(|(k, at, b)| *k == key && at.elapsed() < PARTS_AGE && b.len() <= limit) { return Some(bytes.to_vec()); }
     }
@@ -128,17 +151,26 @@ fn resolve(server: &str) -> io::Result<Vec<std::net::SocketAddr>> {
     Ok(all)
 }
 
-fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String), String> {
+fn cookie_jar() -> &'static std::sync::Mutex<cookies::Jar> {
     static COOKIES: std::sync::OnceLock<std::sync::Mutex<cookies::Jar>> = std::sync::OnceLock::new();
-    let jar = COOKIES.get_or_init(Default::default);
+    COOKIES.get_or_init(Default::default)
+}
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build())
+}
+
+fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, limit: usize, deadline: Instant) -> Result<(Vec<u8>, String, Option<String>), String> {
+    let jar = cookie_jar();
     let mut url = https(input)?;
     for _ in 0..6 {
+        if page.is_some_and(|p| blocked::denies(&url, p)) { return Err("Resource blocked".into()); }
         if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin resource blocked".into()); }
         let timeout = remaining(deadline)?.min(if origin.is_some() || page.is_some() { Duration::from_secs(5) } else { LOAD_TIMEOUT });
         let own = page.is_none_or(|p| p.origin() == url.origin());
         // Open connections are used again
-        static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-        let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).build());
+        let agent = http_agent();
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = agent.get(url.as_str()).timeout(timeout);
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
@@ -154,17 +186,56 @@ fn fetch_for(input: &str, origin: Option<&Url>, page: Option<&Url>, data: bool, 
             continue;
         }
         if page.is_some_and(|p| data && !own && !agrees(response.header("Access-Control-Allow-Origin"), p)) { return Err("The server does not agree".into()); }
+        let charset = response.header("Content-Type").map(str::to_owned);
         let mut bytes = Vec::new();
         response.into_reader().take((limit + 1) as u64)
             .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
         remaining(deadline)?;
         if bytes.len() > limit { return Err("Response is too large".into()); }
-        return Ok((bytes, url.to_string()));
+        return Ok((bytes, url.to_string(), charset));
     }
     Err("Too many redirects".into())
 }
 
-fn load_url(address: &str) -> Result<Page, String> { load_page(address, PARTS_TIMEOUT / 2, SCRIPT_TIME * 2).map(|p| p.0) }
+fn load_url(address: &str) -> Result<Page, String> {
+    let (mut page, mut later) = load_page(address, PARTS_TIMEOUT / 2, SCRIPT_TIME * 2)?;
+    // Command-line captures should include updates that arrive after the first frame.
+    for _ in 0..4 {
+        let Some((updated, next)) = later.take().and_then(|work| work.0(page.images.clone())) else { break; };
+        page = updated;
+        later = next;
+    }
+    Ok(page)
+}
+
+/// Submit a bounded form to its own HTTPS origin. Never replay a POST on redirect.
+fn post_page(address: &str, body: &str) -> Result<Done, String> {
+    let url = https(address)?;
+    if body.len() > 8192 { return Err("Form is too large".into()); }
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    let cookie = cookie_jar().lock().ok().and_then(|mut j| j.header(&url));
+    let mut request = http_agent().post(url.as_str()).timeout(remaining(deadline)?)
+        .set("Content-Type", "application/x-www-form-urlencoded");
+    if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
+    let response = request.send_string(body).map_err(|_| "Form submission failed".to_string())?;
+    if let Ok(mut jar) = cookie_jar().lock() {
+        for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
+    }
+    if (300..400).contains(&response.status()) {
+        if !matches!(response.status(), 301 | 302 | 303) { return Err("Form redirect blocked".into()); }
+        let next = url.join(response.header("Location").ok_or("Missing redirect address")?).map_err(|_| "Invalid redirect")?;
+        if https(next.as_str()).is_err() || next.origin() != url.origin() { return Err("Form redirect blocked".into()); }
+        return load_page(next.as_str(), PICTURE_WAIT, SCRIPT_PATIENCE);
+    }
+    let charset = response.header("Content-Type").map(str::to_owned);
+    let mut bytes = Vec::new();
+    response.into_reader().take((marder_html::MAX_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
+    remaining(deadline)?;
+    if bytes.len() > marder_html::MAX_BYTES { return Err("Response is too large".into()); }
+    let html = document_text(&bytes, charset.as_deref());
+    blocked::start(&url);
+    finish(html, url.into(), None, PICTURE_WAIT, None)
+}
 
 /// Work that makes a page better after it is shown. It gets the pictures of the page and returns the new one.
 struct Later(Box<dyn FnOnce(Pictures) -> Option<Done> + Send>);
@@ -177,6 +248,7 @@ fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, 
     for hop in 0..4 {
         let (html, at) = fetch_scoped(&address, None, marder_html::MAX_BYTES, deadline)?;
         address = at;
+        if let Ok(url) = https(&address) { blocked::start(&url); }
         let Ok(url) = https(&address) else { return finish(html, address, None, wait, None); };
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
@@ -461,9 +533,27 @@ fn whole_sheet(css: &str, base: &Url, depth: usize, load: &(dyn Fn(&Url) -> Opti
 struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
+    password_fields: std::collections::HashSet<usize>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
+}
+
+/// Give the renderer an empty text control for each password field.
+fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>) {
+    for node in nodes {
+        if let Node::Element { tag, control, attrs, children, .. } = node {
+            if tag == "input" {
+                if let Some(c) = control.as_mut().filter(|c| c.kind == "password") {
+                    fields.insert(c.id);
+                    c.kind = "text".into(); c.value.clear();
+                    attrs.retain(|(name, _)| name != "value");
+                    if !attrs.iter().any(|(name, _)| name == "placeholder") { attrs.push(("placeholder".into(), "Passwort".into())); }
+                }
+            }
+            prepare_passwords(children, fields);
+        }
+    }
 }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
@@ -472,6 +562,8 @@ impl Page {
     /// Pictures of `old`, an earlier state of the page, are used again. Tells whether some were too late.
     fn new_until(html: &str, address: String, home: bool, deadline: Instant, wait: Duration, old: Option<&Pictures>) -> Result<(Self, bool), String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
+        let mut password_fields = std::collections::HashSet::new();
+        prepare_passwords(&mut doc.children, &mut password_fields);
         let base = https(&address).ok();
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
         let part = |link: &str, limit: usize, until: Instant| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, until));
@@ -507,9 +599,11 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((Self { id, doc, address, home, images, dimensions, session: Default::default() }, late))
+        Ok((Self { id, doc, address, home, password_fields, images, dimensions, session: Default::default() }, late))
     }
-    fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
+    fn home() -> Self {
+        Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
+    }
     fn error(address: &str) -> Self {
         Self::new("<img src='marder:logo' width='64' alt='Marder'><h1>Seite nicht erreichbar</h1><p>Die HTTPS-Verbindung konnte nicht hergestellt werden.</p><p><a href='marder:home'>Zur Startseite</a></p>",
             address.into(), false).unwrap()
@@ -566,6 +660,7 @@ fn background_at(width: usize, height: usize, hour: u32) -> Vec<u32> {
 
 struct Scene {
     width: usize, height: usize, hour: u32, bg: Vec<u32>, pixels: Vec<u32>, layout: Layout, scroll: f32,
+    zoom: f32,
     /// The page and the state of its fields that the layout is for
     laid: Option<(u64, u64)>,
     hover: Option<String>,
@@ -579,24 +674,65 @@ fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, brows
     let Some(run) = layout.runs.iter().find(|r| r.href.as_deref() == Some(target.as_str())) else { return; };
     let left = x + run.x as i32;
     let top = y + run.y as i32;
-    let value = browser.editor.value();
+    let value = if browser.password_edit() { "•".repeat(browser.editor.value().chars().count()) } else { browser.editor.value() };
     let width = (font.measure(&value, run.size) as i32 + 18).max(130).min((c.width as i32 - left - 12).max(20));
     c.round_rect(left - 4, top - 3, width, run.size as i32 + 10, 4, 0x49364c, 255);
     if browser.editor.selected() {
         c.round_rect(left, top, (font.measure(&value, run.size) as i32 + 2).min(width - 8), run.size as i32 + 3, 2, 0x996c8d, 255);
     }
     c.text(font, left as f32, top as f32, run.size, &value, 0xf6e8d8);
-    let caret = left + font.measure(&browser.editor.before_caret(), run.size) as i32;
+    let before = if browser.password_edit() { "•".repeat(browser.editor.before_caret().chars().count()) } else { browser.editor.before_caret() };
+    let caret = left + font.measure(&before, run.size) as i32;
     if caret < left + width - 8 { c.round_rect(caret, top, 2, run.size as i32 + 3, 0, 0xffc46b, 255); }
 }
+
+fn paint_contents(c: &mut Canvas<'_>, font: &Typeface, page: &Page, browser: &Browser, layout: &Layout,
+    top: i32, show_marks: bool, hits: &[usize], index: usize, selection: Option<(usize, usize)>) {
+    layout.paint(c, font, 0, top, |image, c, x, y| draw_picture(page, image, c, x, y));
+    if show_marks {
+        if let Some((a, b)) = selection {
+            for r in layout.runs.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
+                c.round_rect(r.x as i32, top + r.y as i32, r.width as i32, r.size as i32 + 3, 2, 0x996c8d, 90);
+            }
+        }
+        if let Some(run) = hits.get(index).and_then(|&i| layout.runs.get(i)) {
+            c.round_rect(run.x as i32, top + run.y as i32, run.width as i32, run.size as i32 + 3, 2, 0xffc46b, 85);
+        }
+    }
+    draw_field_editor(c, font, layout, browser, 0, top);
+}
+
+fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
+    let Some((address, name)) = &browser.download_prompt else { return; };
+    let (w, h) = (scene.width as i32, scene.height as i32);
+    let width = (w - 24).min(440).max(1);
+    let (x, y) = ((w - width) / 2, (h - 120) / 2);
+    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, h);
+    c.round_rect(x, y, width, 120, 12, 0x281a2b, 255);
+    c.text(font, (x + 16) as f32, (y + 10) as f32, 18, "Datei herunterladen?", 0xffe6c6);
+    let name: String = name.chars().take((width as usize / 10).saturating_sub(3)).collect();
+    let host = Url::parse(address).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    let host: String = host.chars().take((width as usize / 10).saturating_sub(3)).collect();
+    c.text(font, (x + 16) as f32, (y + 38) as f32, 15, &name, 0xf6e8d8);
+    c.text(font, (x + 16) as f32, (y + 58) as f32, 14, &host, 0xf6e8d8);
+    c.text(font, (x + 16) as f32, (y + 88) as f32, 14, "Enter: Downloads   Esc: Abbrechen", 0xffc46b);
+}
 impl Scene {
+    fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = (zoom.clamp(0.75, 2.0) * 100.0).round() / 100.0;
+        self.laid = None;
+        self.selection = None;
+        self.find_hits.clear();
+        self.find_query.clear();
+    }
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, laid: None, hover: None,
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, zoom: 1.0, laid: None, hover: None,
             find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None }
     }
     fn run_at(&self, x: f32, y: f32) -> Option<usize> {
-        let y = y - CHROME as f32 + self.scroll;
+        let x = x / self.zoom;
+        let y = (y - CHROME as f32) / self.zoom + self.scroll;
         self.layout.runs.iter().enumerate().find(|(_, r)| x >= r.x && x <= r.x + r.width &&
             y >= r.y - 2.0 && y < r.y + r.size as f32 * 1.45).map(|(i, _)| i)
     }
@@ -671,10 +807,10 @@ impl Scene {
     /// A page of the web uses the whole window. It is only laid out again when something has changed.
     fn draw_page(&mut self, page: &Page, browser: &mut Browser, font: &Typeface) {
         let (w, h) = (self.width as i32, self.height as i32);
-        let view = (h - CHROME).max(1) as f32;
+        let view = (h - CHROME).max(1) as f32 / self.zoom;
         let key = (page.id, browser.form_state());
         if self.laid != Some(key) {
-            let media = Media { width: (w - BAR).max(40) as f32, height: view, dark: false };
+            let media = Media { width: (w - BAR).max(40) as f32 / self.zoom, height: view, dark: false };
             self.layout = layout_page(&page.doc, media, font, &page.dimensions);
             // A new page begins at the place that its address names
             if self.laid.is_none_or(|old| old.0 != page.id) && self.scroll == 0.0 {
@@ -685,25 +821,28 @@ impl Scene {
         self.scroll = self.scroll.clamp(0.0, (self.layout.height + 24.0 - view).max(0.0));
         browser.tab_mut().entry_mut().scroll = self.scroll;
         let (bar_top, bar_length) = self.bar();
-        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
-        c.round_rect(0, CHROME, w, h - CHROME, 0, 0xffffff, 255);
-        if let Some(color) = self.layout.background { c.round_rect(0, CHROME, w, h - CHROME, 0, color, 255); }
-        self.layout.paint(&mut c, font, 0, CHROME - self.scroll as i32, |image, c, x, y| draw_picture(page, image, c, x, y));
-        if self.find_page == page.id {
-            if let Some((a, b)) = self.selection {
-                for r in self.layout.runs.iter().skip(a.min(b)).take(a.abs_diff(b) + 1) {
-                    c.round_rect(r.x as i32, CHROME + r.y as i32 - self.scroll as i32,
-                        r.width as i32, r.size as i32 + 3, 2, 0x996c8d, 90);
+        if self.find_page != page.id { self.selection = None; }
+        if self.zoom == 1.0 {
+            let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
+            c.round_rect(0, CHROME, w, h - CHROME, 0, self.layout.background.unwrap_or(0xffffff), 255);
+            paint_contents(&mut c, font, page, browser, &self.layout, CHROME - self.scroll as i32,
+                self.find_page == page.id, &self.find_hits, self.find_index, self.selection);
+        } else {
+            let vw = ((w as f32 / self.zoom).ceil() as usize).max(1);
+            let vh = (view.ceil() as usize).max(1);
+            let mut pixels = vec![self.layout.background.unwrap_or(0xffffff); vw * vh];
+            let mut canvas = Canvas::new(&mut pixels, vw, vh, 0, vh as i32);
+            paint_contents(&mut canvas, font, page, browser, &self.layout, -(self.scroll as i32),
+                self.find_page == page.id, &self.find_hits, self.find_index, self.selection);
+            for y in 0..(h - CHROME).max(0) as usize {
+                let sy = ((y as f32 / self.zoom) as usize).min(vh - 1);
+                for x in 0..self.width {
+                    let sx = ((x as f32 / self.zoom) as usize).min(vw - 1);
+                    self.pixels[(y + CHROME as usize) * self.width + x] = pixels[sy * vw + sx];
                 }
             }
-        } else { self.selection = None; }
-        if self.find_page == page.id {
-            if let Some(run) = self.find_hits.get(self.find_index).and_then(|&i| self.layout.runs.get(i)) {
-                c.round_rect(run.x as i32, CHROME + run.y as i32 - self.scroll as i32,
-                    run.width as i32, run.size as i32 + 3, 2, 0xffc46b, 85);
-            }
         }
-        draw_field_editor(&mut c, font, &self.layout, browser, 0, CHROME - self.scroll as i32);
+        let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         if self.layout.height + 24.0 > view {
             c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
             c.round_rect(w - BAR + 2, bar_top as i32, BAR - 4, bar_length as i32, 4, 0x6b5870, 220);
@@ -719,10 +858,11 @@ impl Scene {
 
     /// Where the bar for scrolling begins and how long it is.
     fn bar(&self) -> (f32, f32) {
-        let view = (self.height as f32 - CHROME as f32).max(1.0);
+        let view = (self.height as f32 - CHROME as f32).max(1.0) / self.zoom;
+        let screen = view * self.zoom;
         let all = (self.layout.height + 24.0).max(view);
-        let length = (view * view / all).max(30.0).min(view);
-        (CHROME as f32 + (view - length) * (self.scroll / (all - view).max(1.0)).clamp(0.0, 1.0), length)
+        let length = (screen * view / all).max(30.0).min(screen);
+        (CHROME as f32 + (screen - length) * (self.scroll / (all - view).max(1.0)).clamp(0.0, 1.0), length)
     }
 
     /// The height of the element with this id. The name may come from an address.
@@ -735,8 +875,9 @@ impl Scene {
     fn link_at(&self, x: f32, y: f32, home: bool) -> Option<String> {
         if y < CHROME as f32 { return None; }
         let margin = 32.min(self.width as i32 / 12).max(8) as f32;
-        let (left, top) = if home { (margin + 24.0, CHROME as f32 - self.scroll + 203.0) } else { (0.0, CHROME as f32 - self.scroll) };
-        self.layout.link_at(x - left, y - top).map(str::to_owned)
+        let (x, y) = if home { (x - margin - 24.0, y - CHROME as f32 + self.scroll - 203.0) }
+            else { (x / self.zoom, (y - CHROME as f32) / self.zoom + self.scroll) };
+        self.layout.link_at(x, y).map(str::to_owned)
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
         if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {
@@ -890,10 +1031,12 @@ fn run() -> Result<(), String> {
     let mut scene = Scene::new(1000, 720);
     let mut pressed = false;
     let mut middle_pressed = false;
+    let mut right_pressed = false;
     let mut last_progress = 0;
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
     let mut dirty = true;
+    let mut shield = browser.shield();
     let started = Instant::now();
     let mut last_minute = Local::now().timestamp() / 60;
     let mut last_hour = Local::now().hour();
@@ -914,13 +1057,30 @@ fn run() -> Result<(), String> {
         }
         let changed = browser.poll();
         dirty |= changed;
+        let current_shield = browser.shield();
+        if current_shield != shield { shield = current_shield; dirty = true; }
         let pressed_key = |key| window.is_key_pressed(key, KeyRepeat::No);
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
+        if browser.download_prompt.is_some() {
+            if pressed_key(Key::Escape) { browser.answer_download(false); }
+            else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_download(true); }
+            scene.draw(&mut browser, &font);
+            download_dialog(&mut scene, &browser, &font);
+            window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
+            dirty = true;
+            continue;
+        }
         if pressed_key(Key::Escape) {
-            if browser.editor.focused { browser.editor.focused = false; browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
-        } else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
+            if browser.editor.focused { browser.editor.clear(); browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
+        } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Equal) || pressed_key(Key::NumPadPlus)) {
+            scene.set_zoom(scene.zoom + 0.25); dirty = true;
+        } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Minus) || pressed_key(Key::NumPadMinus)) {
+            scene.set_zoom(scene.zoom - 0.25); dirty = true;
+        } else if ctrl && pressed_key(Key::Key0) { scene.set_zoom(1.0); dirty = true; }
+        else if ctrl && pressed_key(Key::D) { browser.bookmark(); dirty = true; }
+        else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
         else if ctrl && pressed_key(Key::F) {
             browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
             browser.notice = "Seitensuche: Enter für nächsten Treffer".into(); dirty = true;
@@ -942,7 +1102,7 @@ fn run() -> Result<(), String> {
                 dirty = true;
             } else if ctrl && pressed_key(Key::A) { browser.editor.select_all(); dirty = true; }
             else if ctrl && (pressed_key(Key::C) || pressed_key(Key::X)) {
-                if browser.editor.selected() {
+                if browser.editor.selected() && !browser.password_edit() {
                     if clipboard.is_none() { clipboard = arboard::Clipboard::new().ok(); }
                     let copied = clipboard.as_mut().is_some_and(|c| c.set_text(browser.editor.selection()).is_ok());
                     if copied && pressed_key(Key::X) { browser.editor.backspace(); }
@@ -974,7 +1134,7 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0);
+            let view = (scene.height as f32 - CHROME as f32 - 48.0).max(48.0) / if browser.tab().entry().page.home { 1.0 } else { scene.zoom };
             let again = |key| window.is_key_pressed(key, KeyRepeat::Yes);
             let way = if again(Key::PageDown) || again(Key::Space) { view } else if again(Key::PageUp) { -view }
                 else if again(Key::Down) { 56.0 } else if again(Key::Up) { -56.0 }
@@ -983,12 +1143,19 @@ fn run() -> Result<(), String> {
         }
         let (w, h) = window.get_size();
         if w == 0 || h == 0 || w > 4096 || h > 4096 { window.update(); continue; }
-        if (w, h) != (scene.width, scene.height) { scene = Scene::new(w, h); dirty = true; }
+        if (w, h) != (scene.width, scene.height) {
+            let zoom = scene.zoom; scene = Scene::new(w, h); scene.set_zoom(zoom); dirty = true;
+        }
         if let Some((_, dy)) = window.get_scroll_wheel() {
-            let tab = browser.tab().id;
-            let base = wheel_target.filter(|(id, _)| *id == tab).map_or(browser.tab().entry().scroll, |(_, y)| y);
-            let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32)).max(0.0);
-            wheel_target = Some((tab, (base - dy * 64.0).clamp(0.0, max)));
+            if ctrl && !browser.tab().entry().page.home {
+                if dy != 0.0 { scene.set_zoom(scene.zoom + dy.signum() * 0.25); wheel_target = None; dirty = true; }
+            } else {
+                let tab = browser.tab().id;
+                let base = wheel_target.filter(|(id, _)| *id == tab).map_or(browser.tab().entry().scroll, |(_, y)| y);
+                let zoom = if browser.tab().entry().page.home { 1.0 } else { scene.zoom };
+                let max = (scene.layout.height + 24.0 - (h as f32 - CHROME as f32) / zoom).max(0.0);
+                wheel_target = Some((tab, (base - dy * 64.0 / zoom).clamp(0.0, max)));
+            }
         }
         // Smooth while something moves, and little work when nothing does
         window.set_target_fps(if wheel_target.is_some() || dragging { 60 } else { 30 });
@@ -1021,6 +1188,15 @@ fn run() -> Result<(), String> {
         }
         let over = mouse.filter(|_| !dirty && !changed).map(|(x, y)| scene.link_at(x, y, home));
         let middle = window.get_mouse_down(MouseButton::Middle);
+        let right = window.get_mouse_down(MouseButton::Right);
+        if right && !right_pressed {
+            if let Some((x, y)) = mouse {
+                if let Some(link) = scene.link_at(x, y, home) {
+                    browser.request_download(&link); dirty = true;
+                }
+            }
+        }
+        right_pressed = right;
         if middle && !middle_pressed {
             if let Some((x, y)) = mouse {
                 if let Some(link) = scene.link_at(x, y, home) {
@@ -1042,7 +1218,7 @@ fn run() -> Result<(), String> {
                 let view = (h as f32 - CHROME as f32).max(1.0);
                 let (_, length) = scene.bar();
                 let part = ((y - CHROME as f32 - length / 2.0) / (view - length).max(1.0)).clamp(0.0, 1.0);
-                browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view).max(0.0); dirty = true;
+                browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view / scene.zoom).max(0.0); dirty = true;
             } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
                 else if let Some(Some(link)) = over {
@@ -1056,7 +1232,7 @@ fn run() -> Result<(), String> {
             }
         }
         pressed = down;
-        if dirty { scene.draw(&mut browser, &font); dirty = false; }
+        if dirty { scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); dirty = false; }
         window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1068,6 +1244,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn document_encodings_follow_bom_header_and_meta() {
+        assert_eq!(document_text(b"<meta charset=windows-1252>Gr\xf6\xdfe", None), "<meta charset=windows-1252>Größe");
+        assert_eq!(document_text(b"\x80", Some("text/html; charset=ISO-8859-1")), "€");
+        assert_eq!(document_text(&[0xff, 0xfe, 0x41, 0, 0xe4, 0], Some("text/html; charset=windows-1252")), "Aä");
+        assert_eq!(document_text("Grüße".as_bytes(), None), "Grüße");
+    }
+    #[test] fn zoom_preserves_link_hit_testing_and_limits() {
+        let page = Page::new("<p><a href='/next'>Next</a></p>", "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        let mut scene = Scene::new(400, 300);
+        scene.set_zoom(3.0);
+        assert_eq!(scene.zoom, 2.0);
+        scene.draw(&mut browser, &Typeface::fallback());
+        let run = scene.layout.runs.iter().find(|r| r.href.as_deref() == Some("/next")).unwrap();
+        assert_eq!(scene.link_at((run.x + 2.0) * 2.0, CHROME as f32 + (run.y + 2.0) * 2.0, false).as_deref(), Some("/next"));
+        scene.set_zoom(0.1);
+        assert_eq!(scene.zoom, 0.75);
+    }
     use super::*;
     #[test] fn other_servers_have_to_agree() {
         let page = Url::parse("https://example.org/a").unwrap();
