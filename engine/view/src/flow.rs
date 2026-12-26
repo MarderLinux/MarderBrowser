@@ -167,7 +167,7 @@ impl<'a> Builder<'_, 'a> {
             Node::Element { tag, id, class, attrs, .. } => Some(Element { tag, id: id.as_deref(), class: class.as_deref(), attrs }), Node::Text(_) => None,
         }).collect();
         let mut path = path.to_vec();
-        let (mut out, mut index, mut number) = (Vec::new(), 0, 1);
+        let (mut out, mut index, mut number) = (Vec::new(), 0, 1i32);
         for node in nodes {
             if self.budget == 0 { break; }
             self.budget -= 1;
