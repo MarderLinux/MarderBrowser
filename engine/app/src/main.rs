@@ -534,13 +534,16 @@ struct Page {
     id: u64,
     doc: Document, address: String, home: bool,
     password_fields: std::collections::HashSet<usize>,
+    checks: HashMap<usize, Check>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
 }
 
-/// Give the renderer an empty text control for each password field.
-fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>) {
+struct Check { radio: bool, name: String, value: String, checked: bool }
+
+/// Prepare controls for rendering without exposing passwords.
+fn prepare_controls(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>, checks: &mut HashMap<usize, Check>) {
     for node in nodes {
         if let Node::Element { tag, control, attrs, children, .. } = node {
             if tag == "input" {
@@ -549,13 +552,30 @@ fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<
                     c.kind = "text".into(); c.value.clear();
                     attrs.retain(|(name, _)| name != "value");
                     if !attrs.iter().any(|(name, _)| name == "placeholder") { attrs.push(("placeholder".into(), "Passwort".into())); }
+                } else if let Some(c) = control.as_mut().filter(|c| matches!(c.kind.as_str(), "checkbox" | "radio")) {
+                    let checked = attrs.iter().any(|(n, _)| n == "checked");
+                    let radio = c.kind == "radio";
+                    let value = if attrs.iter().any(|(n, _)| n == "value") { c.value.clone() } else { "on".into() };
+                    checks.insert(c.id, Check { radio, name: c.name.clone(), value, checked });
+                    c.kind = "text".into(); c.value = check_label(radio, checked).into();
+                    attrs.retain(|(n, _)| n != "marder-click");
                 }
             }
-            prepare_passwords(children, fields);
+            prepare_controls(children, fields, checks);
         }
     }
 }
+
+fn check_label(radio: bool, checked: bool) -> &'static str {
+    match (radio, checked) { (true, true) => "◉", (true, false) => "○", (false, true) => "☑", (false, false) => "☐" }
+}
 impl Page {
+    fn restore_field(&mut self, id: usize, value: &str) {
+        if let Some(check) = self.checks.get_mut(&id) {
+            check.checked = value == check_label(check.radio, true);
+        }
+        self.doc.set_field_value(id, value);
+    }
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
         Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT, PARTS_TIMEOUT, None).map(|p| p.0)
     }
@@ -563,7 +583,8 @@ impl Page {
     fn new_until(html: &str, address: String, home: bool, deadline: Instant, wait: Duration, old: Option<&Pictures>) -> Result<(Self, bool), String> {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let mut password_fields = std::collections::HashSet::new();
-        prepare_passwords(&mut doc.children, &mut password_fields);
+        let mut checks = HashMap::new();
+        prepare_controls(&mut doc.children, &mut password_fields, &mut checks);
         let base = https(&address).ok();
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
         let part = |link: &str, limit: usize, until: Instant| base.as_ref().and_then(|b| fetch_kept(b.join(link).ok()?.as_str(), b, limit, until));
@@ -599,7 +620,7 @@ impl Page {
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok((Self { id, doc, address, home, password_fields, images, dimensions, session: Default::default() }, late))
+        Ok((Self { id, doc, address, home, password_fields, checks, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self {
         Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()

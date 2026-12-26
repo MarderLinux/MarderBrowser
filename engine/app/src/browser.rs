@@ -35,6 +35,25 @@ fn form_target(base: &str, action: &str, method: &str, query: String) -> Option<
     Some((target, (method == "post").then_some(query)))
 }
 
+fn form_query(page: &Page, form: &marder_html::Form, index: usize,
+    passwords: &std::collections::HashMap<usize, String>, values: &std::collections::HashMap<usize, String>) -> Option<String> {
+    let submit_id = form.fields.get(index)?.id;
+    let mut encoded = form.clone();
+    encoded.method = "get".into();
+    encoded.fields.retain_mut(|f| {
+        if let Some(c) = page.checks.get(&f.id) {
+            if !c.checked { return false; }
+            f.kind = "hidden".into();
+            f.value = c.value.clone();
+        }
+        true
+    });
+    let submit = encoded.fields.iter().position(|f| f.id == submit_id);
+    let edits: Vec<_> = encoded.fields.iter().enumerate().filter(|(_, f)| !page.checks.contains_key(&f.id))
+        .filter_map(|(i, f)| passwords.get(&f.id).or_else(|| values.get(&f.id)).map(|v| (i, v.clone()))).collect();
+    encoded.get_query(&edits, submit)
+}
+
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
@@ -311,7 +330,7 @@ impl Browser {
         // While the scripts work on a click, a new page is on its way
         let session = match entry.page.session.lock() { Ok(mut s) => s.take(), Err(_) => None };
         let had = page.doc.forms().iter().any(|f| !f.fields.is_empty());
-        if had { for (id, value) in &self.form_values { page.doc.set_field_value(*id, value); } }
+        if had { for (id, value) in &self.form_values { page.restore_field(*id, value); } }
         if page.session.lock().is_ok_and(|s| s.is_none()) { page.session = std::sync::Mutex::new(session); }
         entry.page = Arc::new(page);
         true
@@ -350,7 +369,7 @@ impl Browser {
             Mode::Push => { tab.push(page); if tab.id == self.tabs[self.active].id { self.form_values.clear(); } }
             Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
             Mode::Keep => {
-                for (id, value) in &self.form_values { page.doc.set_field_value(*id, value); }
+                for (id, value) in &self.form_values { page.restore_field(*id, value); }
                 tab.entry_mut().page = Arc::new(page);
             }
         }
@@ -387,6 +406,29 @@ impl Browser {
         self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
     }
     fn form_control(&mut self, id: usize) {
+        if self.tab().entry().page.checks.contains_key(&id) {
+            if self.form_edit.is_some() { self.save_form_edit(); }
+            let group = self.tab().entry().page.doc.forms().into_iter()
+                .find(|f| f.fields.iter().any(|c| c.id == id))
+                .map(|f| f.fields.into_iter().map(|c| c.id).collect::<Vec<_>>())
+                .unwrap_or_else(|| vec![id]);
+            let mut labels = Vec::new();
+            if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
+                let check = &page.checks[&id];
+                let (radio, name, checked) = (check.radio, check.name.clone(), check.checked);
+                for member in group {
+                    if let Some(c) = page.checks.get_mut(&member) {
+                        if member == id { c.checked = radio || !checked; }
+                        else if radio && !name.is_empty() && c.radio && c.name == name { c.checked = false; }
+                        let label = crate::check_label(c.radio, c.checked);
+                        page.doc.set_field_value(member, label);
+                        labels.push((member, label.into()));
+                    }
+                }
+            }
+            self.form_values.extend(labels);
+            return;
+        }
         if self.form_edit == Some(id) { return; }
         if self.form_edit.is_some() { self.save_form_edit(); }
         let forms = self.tab().entry().page.doc.forms();
@@ -405,14 +447,11 @@ impl Browser {
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
                     self.notice = "Password forms require HTTPS POST".into(); return;
                 }
-                let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
-                    self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id)).map(|v| (i, v.clone()))).collect();
                 if !matches!(form.method.as_str(), "get" | "post") {
                     self.notice = "Unsupported form method".into(); return;
                 }
-                let mut encoded = form.clone();
-                encoded.method = "get".into();
-                let Some(query) = encoded.get_query(&edits, Some(index)) else {
+                let page = self.tab().entry().page.as_ref();
+                let Some(query) = form_query(page, &form, index, &self.passwords, &self.form_values) else {
                     self.notice = "Form is too large".into(); return;
                 };
                 let base = &self.tab().entry().page.address;
@@ -452,6 +491,22 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn checks_toggle_and_only_selected_values_are_sent() {
+        let page = Page::new("<form><input type=checkbox name=news checked><input type=checkbox name=updates value=yes><input type=radio name=color value=red checked><input type=radio name=color value=blue><button name=go value=ok>Go</button></form>",
+            "https://example.org/".into(), false).unwrap();
+        let fields = page.doc.forms()[0].fields.clone();
+        let mut b = Browser::new(page);
+        b.form_control(fields[0].id);
+        b.form_control(fields[1].id);
+        b.form_control(fields[3].id);
+        let page = b.tab().entry().page.as_ref();
+        let form = &page.doc.forms()[0];
+        assert_eq!(form_query(page, form, 4, &b.passwords, &b.form_values).as_deref(),
+            Some("updates=yes&color=blue&go=ok"));
+        assert!(!page.checks[&fields[0].id].checked);
+        assert!(!page.checks[&fields[2].id].checked);
+        assert!(page.checks[&fields[3].id].checked);
+    }
     #[test] fn password_edits_are_masked_and_only_postable() {
         let page = Page::new("<form method=post action='/login'><input type=password name=p value=ignored><button>Go</button></form>",
             "https://example.org/".into(), false).unwrap();
