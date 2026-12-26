@@ -19,7 +19,8 @@ impl Jar {
             || !value.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b';' && b != b',') { return; }
         let default_path = url.path().rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
         let mut path = default_path.to_owned();
-        let mut expires = None;
+        let mut max_age = None;
+        let mut expires_date = None;
         let mut secure = false;
         for part in parts {
             let (key, val) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
@@ -27,14 +28,21 @@ impl Jar {
                 "domain" => return,
                 "path" if val.starts_with('/') && val.len() <= 1024 => path = val.to_owned(),
                 "secure" => secure = true,
-                "max-age" => if let Ok(seconds) = val.parse::<i64>() {
-                    expires = Some(Instant::now() + Duration::from_secs(seconds.clamp(0, 86400 * 30) as u64));
-                },
+                "max-age" => if let Ok(seconds) = val.parse::<i64>() { max_age = Some(seconds); },
+                "expires" => {
+                    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(val) {
+                        expires_date = Some(date.timestamp());
+                    } else if let Ok(date) = chrono::NaiveDateTime::parse_from_str(val, "%a, %d %b %Y %H:%M:%S GMT") {
+                        expires_date = Some(date.and_utc().timestamp());
+                    }
+                }
                 _ => {}
             }
         }
         if name.starts_with("__Secure-") && !secure { return; }
         if name.starts_with("__Host-") && (!secure || path != "/") { return; }
+        let seconds = max_age.or_else(|| expires_date.map(|t| t.saturating_sub(chrono::Utc::now().timestamp())));
+        let expires = seconds.map(|n| Instant::now() + Duration::from_secs(n.clamp(0, 86400 * 30) as u64));
         let origin = url.origin().ascii_serialization();
         self.cookies.retain(|c| !(c.origin == origin && c.path == path && c.name == name));
         if expires.is_some_and(|t| t <= Instant::now()) { return; }
@@ -66,6 +74,16 @@ impl Jar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn expiry_and_max_age_precedence() {
+        let mut jar = Jar::default();
+        let url = Url::parse("https://example.org/").unwrap();
+        jar.store(&url, "a=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        assert!(jar.header(&url).is_none());
+        jar.store(&url, "a=2; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=60");
+        assert_eq!(jar.header(&url).as_deref(), Some("a=2"));
+        jar.store(&url, "a=3; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Max-Age=0");
+        assert!(jar.header(&url).is_none());
+    }
     #[test] fn cookies_are_host_and_path_scoped() {
         let mut jar = Jar::default();
         let url = Url::parse("https://example.org/a/page").unwrap();
