@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 marder-html = { path = "../html" }
+marder-css = { path = "../css" }
 fontdue = "0.9"
 font8x8 = "0.3"

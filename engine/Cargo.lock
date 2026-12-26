@@ -539,6 +539,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "marder-css"
+version = "0.1.0"
+
+[[package]]
 name = "marder-html"
 version = "0.1.0"
 
@@ -548,6 +552,7 @@ version = "0.1.0"
 dependencies = [
  "font8x8",
  "fontdue",
+ "marder-css",
  "marder-html",
 ]
 

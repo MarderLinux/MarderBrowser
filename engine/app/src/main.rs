@@ -1,7 +1,7 @@
 use chrono::{Local, Timelike};
 use image::ImageReader;
-use marder_html::Document;
-use marder_view::{layout, Canvas, Layout, Typeface};
+use marder_html::{Document, StyleSource};
+use marder_view::{layout, Canvas, Family, Layout, Typeface};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use std::{env, fs, io::{self, Read, Write}, path::Path, time::{Duration, Instant}};
 use url::Url;
@@ -13,14 +13,26 @@ const NIGHT: &[u8] = include_bytes!("../../assets/Night.jpg");
 const LOGO: &[u8] = include_bytes!("../../assets/marder.png");
 
 fn font() -> Typeface {
+    let mut font = Typeface::fallback();
     for path in [
         "C:/Windows/Fonts/segoeui.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
     ] {
-        if let Ok(bytes) = fs::read(path) { return Typeface::from_bytes(&bytes); }
+        if let Ok(bytes) = fs::read(path) { font = Typeface::from_bytes(&bytes); break; }
     }
-    Typeface::fallback()
+    for (family, bold, paths) in [
+        (Family::Sans, true, ["C:/Windows/Fonts/segoeuib.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]),
+        (Family::Serif, false, ["C:/Windows/Fonts/georgia.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]),
+        (Family::Serif, true, ["C:/Windows/Fonts/georgiab.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"]),
+        (Family::Mono, false, ["C:/Windows/Fonts/consola.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]),
+        (Family::Mono, true, ["C:/Windows/Fonts/consolab.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"]),
+    ] {
+        for path in paths {
+            if let Ok(bytes) = fs::read(path) { font.add_variant(family, bold, &bytes); break; }
+        }
+    }
+    font
 }
 
 fn https(input: &str) -> Result<Url, String> {
@@ -32,9 +44,15 @@ fn https(input: &str) -> Result<Url, String> {
 }
 
 fn fetch(input: &str) -> Result<(String, String), String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build();
+    fetch_scoped(input, None, marder_html::MAX_BYTES)
+}
+
+fn fetch_scoped(input: &str, origin: Option<&Url>, limit: usize) -> Result<(String, String), String> {
+    let timeout = if origin.is_some() { 5 } else { 15 };
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).redirects(0).build();
     let mut url = https(input)?;
     for _ in 0..6 {
+        if origin.is_some_and(|o| o.origin() != url.origin()) { return Err("Cross-origin stylesheet blocked".into()); }
         let response = agent.get(url.as_str()).call().map_err(|_| "HTTPS request failed".to_string())?;
         if (300..400).contains(&response.status()) {
             let location = response.header("Location").ok_or("Missing redirect address")?;
@@ -42,9 +60,9 @@ fn fetch(input: &str) -> Result<(String, String), String> {
             continue;
         }
         let mut bytes = Vec::new();
-        response.into_reader().take((marder_html::MAX_BYTES + 1) as u64)
+        response.into_reader().take((limit + 1) as u64)
             .read_to_end(&mut bytes).map_err(|_| "Could not read response")?;
-        if bytes.len() > marder_html::MAX_BYTES { return Err("Page is too large".into()); }
+        if bytes.len() > limit { return Err("Response is too large".into()); }
         return Ok((String::from_utf8_lossy(&bytes).into_owned(), url.to_string()));
     }
     Err("Too many redirects".into())
@@ -61,7 +79,30 @@ fn read_file(path: &Path) -> Result<String, String> {
 struct Page { doc: Document, address: String, home: bool }
 impl Page {
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
-        let doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
+        let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
+        let base = https(&address).ok();
+        let mut loaded = 0;
+        let mut total = 0;
+        let mut sheets = Vec::new();
+        for source in doc.styles.drain(..) {
+            let css = match source {
+                StyleSource::Inline(css) => Some(css),
+                StyleSource::Link(link) if loaded < 8 => {
+                    loaded += 1;
+                    base.as_ref().and_then(|b| b.join(&link).ok())
+                        .and_then(|u| fetch_scoped(u.as_str(), base.as_ref(), 65_536).ok())
+                        .map(|(css, _)| css)
+                }
+                _ => None,
+            };
+            if let Some(css) = css {
+                if total + css.len() <= 65_536 {
+                    total += css.len();
+                    sheets.push(StyleSource::Inline(css));
+                }
+            }
+        }
+        doc.styles = sheets;
         Ok(Self { doc, address, home })
     }
     fn home() -> Self { Self::new(HOME, "marder:home".into(), true).unwrap() }
@@ -120,10 +161,24 @@ impl Scene {
         }
         let body_y = top + hero;
         c.round_rect(panel_x, body_y, panel_w, (self.layout.height as i32 + 44).max(60), 22, 0x201424, 220);
+        for b in &self.layout.boxes {
+            let x = panel_x + 24 + b.x.round() as i32;
+            let y = body_y + 18 + b.y.round() as i32;
+            let width = b.width.round() as i32;
+            let height = b.height.round() as i32;
+            if let Some(color) = b.background { c.round_rect(x, y, width, height, 0, color, 255); }
+            let border = b.border.ceil() as i32;
+            if border > 0 && width > 0 && height > 0 {
+                for (dx, dy, w, h) in [(0,0,width,border), (0,height-border,width,border),
+                    (0,0,border,height), (width-border,0,border,height)] {
+                    c.round_rect(x + dx, y + dy, w, h, 0, b.border_color, 255);
+                }
+            }
+        }
         for r in &self.layout.runs {
             let y = body_y as f32 + 18.0 + r.y;
             if y + r.size as f32 * 1.5 < 72.0 || y > h as f32 { continue; }
-            c.text(font, (panel_x + 24) as f32 + r.x, y, r.size, &r.text, r.color);
+            c.text_with(font, (panel_x + 24) as f32 + r.x, y, r.size, &r.text, r.color, r.family, r.bold);
         }
         c.clip_top = 0;
         c.round_rect(0, 0, w, 72, 0, 0x201526, 255);
@@ -169,6 +224,12 @@ fn run() -> Result<(), String> {
     let mut page = match args.as_slice() {
         [] => Page::home(),
         [flag] if flag == "--smoke-window" => Page::home(),
+        [flag, path] if flag == "--snapshot-css" => {
+            let mut scene = Scene::new(1000, 720);
+            let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
+            scene.draw(&page, &font());
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
         [flag, path] if flag == "--file" => Page::new(&read_file(Path::new(path))?, path.clone(), false)?,
         [flag, url] if flag == "--url" => { let (html, address) = fetch(url)?; Page::new(&html, address, false)? },
         [flag, path] if flag == "--snapshot" => {
@@ -198,7 +259,7 @@ fn run() -> Result<(), String> {
                 let margin = 32.min(w as i32 / 12).max(8) as f32;
                 let body_y = 72.0 - scene.scroll + if page.home { 185.0 } else { 20.0 } + 18.0;
                 let link = scene.layout.runs.iter().find(|r| r.href.is_some() && x >= margin + 24.0 + r.x
-                    && x <= margin + 24.0 + r.x + font.measure(&r.text, r.size)
+                    && x <= margin + 24.0 + r.x + font.measure_with(&r.text, r.size, r.family, r.bold)
                     && y >= 72.0 && y >= body_y + r.y && y < body_y + r.y + r.size as f32 * 1.45)
                     .and_then(|r| r.href.clone());
                 if let Some(link) = link {
@@ -229,6 +290,11 @@ mod tests {
         for url in ["http://example.org", "file:///etc/passwd", "https://user@example.org", "javascript:alert(1)"] {
             assert!(https(url).is_err());
         }
+    }
+    #[test] fn stylesheet_origin_is_checked_before_network_access() {
+        let origin = https("https://example.org/page").unwrap();
+        assert_eq!(fetch_scoped("https://other.invalid/style.css", Some(&origin), 1024),
+            Err("Cross-origin stylesheet blocked".into()));
     }
     #[test] fn home_renders() {
         let mut scene = Scene::new(320, 240);

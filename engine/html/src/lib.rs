@@ -6,25 +6,31 @@ const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
-    Element { tag: String, href: Option<String>, children: Vec<Node> },
+    Element { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
+        style: Option<String>, children: Vec<Node> },
     Text(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub children: Vec<Node>,
+    pub styles: Vec<StyleSource>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleSource { Inline(String), Link(String) }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { TooLarge, TooDeep, TooManyNodes }
 
-struct Frame { tag: String, href: Option<String>, children: Vec<Node> }
+struct Frame { tag: String, href: Option<String>, id: Option<String>, class: Option<String>,
+    style: Option<String>, children: Vec<Node> }
 
 fn close(stack: &mut Vec<Frame>) {
     if stack.len() <= 1 { return; }
     let f = stack.pop().unwrap();
     stack.last_mut().unwrap().children.push(Node::Element {
-        tag: f.tag, href: f.href, children: f.children,
+        tag: f.tag, href: f.href, id: f.id, class: f.class, style: f.style, children: f.children,
     });
 }
 
@@ -55,7 +61,7 @@ fn entities(text: &str) -> String {
     result
 }
 
-fn href_attribute(mut attrs: &str) -> Option<String> {
+fn attribute(mut attrs: &str, wanted: &str) -> Option<String> {
     while !attrs.trim_start().is_empty() {
         attrs = attrs.trim_start();
         let n = attrs.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(attrs.len());
@@ -77,14 +83,16 @@ fn href_attribute(mut attrs: &str) -> Option<String> {
                 attrs = &attrs[end..];
             }
         }
-        if name.eq_ignore_ascii_case("href") { return Some(entities(value)); }
+        if name.eq_ignore_ascii_case(wanted) { return Some(entities(value)); }
     }
     None
 }
 
 pub fn parse(input: &str) -> Result<Document, Error> {
     if input.len() > MAX_BYTES { return Err(Error::TooLarge); }
-    let mut stack = vec![Frame { tag: String::new(), href: None, children: vec![] }];
+    let mut stack = vec![Frame { tag: String::new(), href: None, id: None, class: None, style: None, children: vec![] }];
+    let mut styles = Vec::new();
+    let mut style_bytes = 0;
     let mut rest = input;
     let mut count = 0;
     while !rest.is_empty() {
@@ -131,21 +139,38 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         // Raw text cannot introduce visible elements.
         if tag == "script" || tag == "style" {
             let closing = format!("</{tag}");
-            rest = rest.as_bytes().windows(closing.len()).position(|w| w.eq_ignore_ascii_case(closing.as_bytes()))
-                .map(|i| &rest[i..]).unwrap_or("");
+            let end = rest.as_bytes().windows(closing.len()).position(|w| w.eq_ignore_ascii_case(closing.as_bytes()));
+            if tag == "style" {
+                let css = &rest[..end.unwrap_or(rest.len())];
+                if style_bytes + css.len() <= 65_536 && styles.len() < 64 {
+                    style_bytes += css.len();
+                    styles.push(StyleSource::Inline(css.to_owned()));
+                }
+            }
+            rest = end.map(|i| &rest[i..]).unwrap_or("");
             continue;
         }
-        let href = if tag == "a" { href_attribute(&raw[n..]) } else { None };
+        let attrs = &raw[n..];
+        let href = if tag == "a" || tag == "link" { attribute(attrs, "href") } else { None };
+        if tag == "link" && attribute(attrs, "rel").is_some_and(|r|
+            r.split_whitespace().any(|v| v.eq_ignore_ascii_case("stylesheet"))) && styles.len() < 64 {
+            if let Some(url) = href.as_ref().filter(|v| v.len() <= 2048) {
+                styles.push(StyleSource::Link(url.clone()));
+            }
+        }
+        let id = attribute(attrs, "id");
+        let class = attribute(attrs, "class");
+        let style = attribute(attrs, "style");
         let void = matches!(tag.as_str(), "br" | "hr" | "img" | "input" | "meta" | "link" | "source" | "wbr");
         if void || raw.ends_with('/') {
-            stack.last_mut().unwrap().children.push(Node::Element { tag, href, children: vec![] });
+            stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, children: vec![] });
         } else {
             if stack.len() >= MAX_DEPTH { return Err(Error::TooDeep); }
-            stack.push(Frame { tag, href, children: vec![] });
+            stack.push(Frame { tag, href, id, class, style, children: vec![] });
         }
     }
     while stack.len() > 1 { close(&mut stack); }
-    Ok(Document { children: stack.pop().unwrap().children })
+    Ok(Document { children: stack.pop().unwrap().children, styles })
 }
 
 #[cfg(test)]
@@ -163,5 +188,10 @@ mod tests {
         assert_eq!(parse(&"<div>".repeat(130)), Err(Error::TooDeep));
         assert!(parse("<p>unfinished <a href='").is_ok());
         assert!(parse("<!-- x --> <script>bad <p></script><p>ok").is_ok());
+    }
+    #[test] fn collects_styles_in_document_order() {
+        let d = parse("<style>p{color:red}</style><link rel='stylesheet' href='a.css'><style>b{color:blue}</style>").unwrap();
+        assert_eq!(d.styles, vec![StyleSource::Inline("p{color:red}".into()),
+            StyleSource::Link("a.css".into()), StyleSource::Inline("b{color:blue}".into())]);
     }
 }

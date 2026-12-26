@@ -1,10 +1,27 @@
 <!doctype html>
 <html lang="en">
-<head><title>Marder sample</title></head>
+<head>
+  <title>Marder CSS sample</title>
+  <style>
+    body { color: #f6e8d8; font-family: sans-serif; }
+    h1 { color: #ffc46b; font-family: serif; margin-bottom: 8px; }
+    .card { background: #38283c; border: 2px solid #b77c48; padding: 18px; margin-bottom: 16px; }
+    .note { color: #ffc46b; font-weight: bold; }
+    .label { background: #59405a; border: 1px solid #d5a06c; padding: 3px 7px; }
+    #sample .note { color: #a9e4ca; }
+    .hidden { display: none; }
+  </style>
+</head>
 <body>
   <h1>First Marder page</h1>
-  <p>This page is read and drawn by the Marder engine.</p>
+  <div class="card" id="sample">
+    <p>This page uses the Marder CSS reader and its own layout.</p>
+    <p class="note">Color, font and spacing are inherited by child text.</p>
+    <p>Inline <span class="label">painted label</span> and ordinary text.</p>
+  </div>
+  <h2>Supported content</h2>
   <ul><li>Headings</li><li>Paragraphs</li><li>Lists</li></ul>
   <p><a href="https://example.org/">Open example.org over HTTPS</a></p>
+  <p class="hidden">This text is hidden.</p>
 </body>
 </html>

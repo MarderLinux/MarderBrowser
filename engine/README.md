@@ -24,6 +24,12 @@ The script supplies the Rust distribution's GCC runtime libraries to LLVM-MinGW.
 
 ## Current limits
 
-The reader supports a small subset of HTML. Headings, paragraphs, lists and links are displayed. CSS, scripts, images within pages, forms, cookies, tabs and an editable address bar are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
+The reader supports a small subset of HTML. Headings, paragraphs, lists and links are displayed. Scripts, images within pages, forms, cookies, tabs and an editable address bar are not implemented. UTF-8 is assumed. The parser is not an implementation of the complete HTML parsing standard. Pages are limited to 2 MiB, 50,000 tokens and 128 levels. Network requests time out and redirects must remain HTTPS.
+
+## CSS
+
+The engine reads style elements, inline declarations and up to eight same-origin HTTPS stylesheets. Linked stylesheets in local files are skipped. The combined stylesheet limit is 64 KiB. Type, class, ID and descendant selectors support source order, specificity and `!important`. Text color, font size, generic font families, weight and line height inherit. Block and inline layout support margins, padding, solid borders, background colors and visibility through `display: none`.
+
+Lengths support pixels, em and rem within bounded ranges. The engine has no media queries, positioning, margin collapsing, flexbox, grid or general CSS error recovery. Inline decorations are approximated across wrapped lines. The sample in `example.html` exercises the supported subset. Use `--snapshot-css PATH.ppm` to render it without opening a window.
 
 The home background photographs are user-provided Marder images. They are selected by local time. The home snapshot uses the same software renderer as the window. Screen capture does not verify the native window itself.

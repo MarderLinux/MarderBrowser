@@ -1,5 +1,5 @@
 [workspace]
-members = ["html", "view", "app"]
+members = ["html", "css", "view", "app"]
 resolver = "2"
 
 [workspace.package]

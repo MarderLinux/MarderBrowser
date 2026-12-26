@@ -1,99 +1,36 @@
 //! Text layout and a software rasterizer. All coordinates are in pixels.
 use font8x8::UnicodeFonts;
 use fontdue::{Font, FontSettings};
-use marder_html::{Document, Node};
+pub use marder_css::Family;
 
-pub struct Typeface(Option<Font>);
+mod flow;
+pub use flow::{layout, BoxPaint, Layout, Run};
+
+pub struct Typeface(Option<Font>, Vec<(Family, bool, Font)>);
 impl Typeface {
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Font::from_bytes(bytes, FontSettings::default()).ok())
+        Self(Font::from_bytes(bytes, FontSettings::default()).ok(), Vec::new())
     }
-    pub fn fallback() -> Self { Self(None) }
-    fn advance(&self, c: char, size: usize) -> f32 {
-        self.0.as_ref().map(|f| f.metrics(c, size as f32).advance_width)
+    pub fn fallback() -> Self { Self(None, Vec::new()) }
+    pub fn add_variant(&mut self, family: Family, bold: bool, bytes: &[u8]) {
+        if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+            self.1.push((family, bold, font));
+        }
+    }
+    fn select(&self, family: Family, bold: bool) -> Option<&Font> {
+        self.1.iter().find(|(f, b, _)| *f == family && *b == bold).map(|(_, _, f)| f)
+            .or(self.0.as_ref())
+    }
+    fn advance(&self, c: char, size: usize, family: Family, bold: bool) -> f32 {
+        self.select(family, bold).map(|f| f.metrics(c, size as f32).advance_width)
             .unwrap_or(size as f32 * 0.75)
     }
     pub fn measure(&self, s: &str, size: usize) -> f32 {
-        s.chars().map(|c| self.advance(c, size)).sum()
+        self.measure_with(s, size, Family::Sans, false)
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Run {
-    pub x: f32, pub y: f32, pub size: usize, pub text: String,
-    pub color: u32, pub href: Option<String>,
-}
-#[derive(Default)]
-pub struct Layout { pub runs: Vec<Run>, pub height: f32 }
-
-struct Flow<'a> {
-    font: &'a Typeface, width: f32, x: f32, y: f32, line: f32,
-    space: bool, result: Layout,
-}
-impl Flow<'_> {
-    fn newline(&mut self, gap: f32) {
-        if self.line > 0.0 { self.y += self.line; }
-        self.y += gap;
-        self.x = 0.0;
-        self.line = 0.0;
-        self.space = false;
+    pub fn measure_with(&self, s: &str, size: usize, family: Family, bold: bool) -> f32 {
+        s.chars().map(|c| self.advance(c, size, family, bold)).sum()
     }
-    fn text(&mut self, text: &str, size: usize, color: u32, href: Option<&str>, bullet: bool) {
-        let mut words = text.split_whitespace().peekable();
-        if text.starts_with(char::is_whitespace) { self.space = true; }
-        while let Some(word) = words.next() {
-            let mut word_width = self.font.measure(word, size);
-            let space = if self.space && self.x > 0.0 { self.font.measure(" ", size) } else { 0.0 };
-            if self.x > 0.0 && self.x + space + word_width > self.width { self.newline(0.0); }
-            else { self.x += space; }
-            // Split unusually long words so they cannot escape the viewport.
-            if word_width > self.width {
-                for c in word.chars() {
-                    let w = self.font.advance(c, size);
-                    if self.x + w > self.width { self.newline(0.0); }
-                    self.push(&c.to_string(), size, color, href, w);
-                }
-            } else {
-                if bullet && self.x == 0.0 { self.x += self.font.measure("• ", size); }
-                word_width = self.font.measure(word, size);
-                self.push(word, size, color, href, word_width);
-            }
-            self.space = words.peek().is_some();
-        }
-        if text.ends_with(char::is_whitespace) { self.space = true; }
-    }
-    fn push(&mut self, text: &str, size: usize, color: u32, href: Option<&str>, width: f32) {
-        if self.result.runs.len() >= 100_000 { return; }
-        self.result.runs.push(Run { x: self.x, y: self.y, size, text: text.into(),
-            color, href: href.map(str::to_owned) });
-        self.x += width;
-        self.line = self.line.max(size as f32 * 1.45);
-    }
-    fn visit(&mut self, node: &Node, size: usize, color: u32, link: Option<&str>) {
-        match node {
-            Node::Text(s) => self.text(s, size, color, link, false),
-            Node::Element { tag, href, children } => {
-                if matches!(tag.as_str(), "head" | "title" | "script" | "style" | "template" | "noscript") { return; }
-                if tag == "br" { self.newline(0.0); return; }
-                let heading = match tag.as_str() { "h1" => Some(36), "h2" => Some(28), "h3" => Some(23), "h4" | "h5" | "h6" => Some(20), _ => None };
-                let block = heading.is_some() || matches!(tag.as_str(), "p" | "div" | "section" | "article" | "ul" | "ol" | "li" | "blockquote" | "pre" | "header" | "footer");
-                if block { self.newline(if self.line > 0.0 { 10.0 } else { 0.0 }); }
-                if tag == "li" { self.text("• ", size, color, link, false); }
-                let link = if tag == "a" { href.as_deref() } else { link };
-                let color = if link.is_some() { 0xffc46b } else { color };
-                for child in children { self.visit(child, heading.unwrap_or(size), color, link); }
-                if block { self.newline(if tag == "li" { 2.0 } else { 12.0 }); }
-            }
-        }
-    }
-}
-
-pub fn layout(doc: &Document, width: f32, font: &Typeface) -> Layout {
-    let mut flow = Flow { font, width: width.max(40.0), x: 0.0, y: 0.0, line: 0.0,
-        space: false, result: Layout::default() };
-    for node in &doc.children { flow.visit(node, 19, 0xf2e9e3, None); }
-    flow.result.height = flow.y + flow.line;
-    flow.result
 }
 
 pub struct Canvas<'a> {
@@ -128,9 +65,13 @@ impl Canvas<'_> {
         }
     }
     pub fn text(&mut self, font: &Typeface, x: f32, y: f32, size: usize, text: &str, color: u32) {
+        self.text_with(font, x, y, size, text, color, Family::Sans, false);
+    }
+    pub fn text_with(&mut self, font: &Typeface, x: f32, y: f32, size: usize, text: &str,
+        color: u32, family: Family, bold: bool) {
         let mut pen = x;
         for c in text.chars() {
-            if let Some(f) = &font.0 {
+            if let Some(f) = font.select(family, bold) {
                 let (m, bitmap) = f.rasterize(c, size as f32);
                 let left = pen.round() as i32 + m.xmin;
                 let top = y as i32 + size as i32 - m.ymin - m.height as i32;
@@ -147,7 +88,7 @@ impl Canvas<'_> {
                     }
                 }}
             }
-            pen += font.advance(c, size);
+            pen += font.advance(c, size, family, bold);
         }
     }
 }
