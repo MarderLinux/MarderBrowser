@@ -31,6 +31,60 @@ struct Flow<'a> {
 }
 
 impl Flow<'_> {
+    fn table<'a>(&mut self, children: &'a [Node], ancestors: &mut Vec<Element<'a>>, s: Style,
+        href: Option<&'a str>) {
+        fn rows<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
+            for node in nodes {
+                if out.len() >= 512 { break; }
+                if let Node::Element { tag, children, .. } = node {
+                    if tag == "tr" { out.push(node); }
+                    else if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") { rows(children, out); }
+                }
+            }
+        }
+        let mut row_nodes = Vec::new();
+        rows(children, &mut row_nodes);
+        let cells = |row: &'a Node| -> Vec<&'a Node> {
+            match row {
+                Node::Element { children, .. } => children.iter().filter(|n|
+                    matches!(n, Node::Element { tag, .. } if tag == "td" || tag == "th")
+                ).take(12).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let count = row_nodes.iter().map(|r| cells(r).len()).max().unwrap_or(0);
+        if count == 0 { return; }
+        let (left, right) = (self.left, self.right);
+        let width = ((right - left) / count as f32).max(1.0);
+        for row in row_nodes {
+            let Node::Element { tag, id, class, style, .. } = row else { continue; };
+            let element = Element { tag, id: id.as_deref(), class: class.as_deref() };
+            let rs = self.sheet.compute(&element, ancestors, style.as_deref(), s);
+            if rs.display == Display::None { continue; }
+            ancestors.push(element);
+            let top = self.y;
+            let mut bottom = top;
+            let mut boxes = Vec::new();
+            for (i, cell) in cells(row).iter().enumerate() {
+                let x = left + i as f32 * width;
+                self.left = x; self.right = x + width; self.x = x; self.y = top;
+                self.line = 0.0; self.space = false;
+                let start = self.result.boxes.len();
+                self.visit_as(cell, ancestors, rs, href, None, true);
+                self.newline();
+                bottom = bottom.max(self.y);
+                if self.result.boxes.len() > start { boxes.push(start); }
+            }
+            for index in boxes {
+                let bx = &mut self.result.boxes[index];
+                bx.height = bx.height.max(bottom - bx.y);
+            }
+            ancestors.pop();
+            self.left = left; self.right = right; self.x = left; self.y = bottom;
+            self.line = 0.0; self.space = false;
+        }
+    }
+
     fn mark(&self) -> (usize, usize, usize) {
         (self.result.runs.len(), self.result.boxes.len(), self.result.images.len())
     }
@@ -318,7 +372,7 @@ impl Flow<'_> {
                 if flex_item && s.display == Display::Inline { s.display = Display::Block; }
                 let href = if tag == "a" { link.as_deref() } else { href };
                 ancestors.push(element);
-                if matches!(s.display, Display::Block | Display::Flex | Display::Grid) {
+                if matches!(s.display, Display::Block | Display::Flex | Display::Grid | Display::Table) {
                     self.newline();
                     let (left, right) = (self.left, self.right);
                     self.y += s.margin.top;
@@ -345,6 +399,7 @@ impl Flow<'_> {
                     if tag == "li" { self.text("• ", s, href, None); }
                     if s.display == Display::Flex { self.flex(children, ancestors, s, href); }
                     else if s.display == Display::Grid { self.grid(children, ancestors, s, href); }
+                    else if s.display == Display::Table { self.table(children, ancestors, s, href); }
                     else { for child in children { self.visit(child, ancestors, s, href, None); } }
                     self.newline();
                     self.y += s.padding.bottom + s.border;
@@ -468,5 +523,16 @@ mod tests {
         assert_eq!(run("Overlay").x, 100.0);
         assert_eq!(run("B").x, 100.0);
         assert_eq!(run("A").y, run("B").y);
+    }
+    #[test] fn tables_align_columns_and_advance_rows() {
+        let doc = marder_html::parse("<table><thead><tr><th>A<th>B</tr></thead><tbody><tr><td>C<td>D</tr><tr><td>E<td>F</tr></tbody></table><p>After</p>").unwrap();
+        let l = layout(&doc, 300.0, &Typeface::fallback());
+        let run = |t| l.runs.iter().find(|r| r.text == t).unwrap();
+        assert_eq!(run("A").x, run("C").x);
+        assert_eq!(run("B").x, run("D").x);
+        assert_eq!(run("A").y, run("B").y);
+        assert!(run("C").y > run("A").y);
+        assert!(run("After").y > run("E").y);
+        assert!(run("A").bold);
     }
 }

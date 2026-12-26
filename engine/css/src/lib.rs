@@ -1,7 +1,7 @@
 //! A bounded CSS subset for the Marder engine.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display { Block, Inline, Flex, Grid, None }
+pub enum Display { Block, Inline, Flex, Grid, Table, None }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { Row, Column }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,9 +173,11 @@ fn defaults(tag: &str, parent: Style) -> Style {
     let mut s = Style { color: parent.color, size: parent.size, family: parent.family,
         bold: parent.bold, line_height: parent.line_height, ..Style::default() };
     if matches!(tag, "html" | "body" | "div" | "p" | "section" | "article" | "header" | "footer" |
-        "ul" | "ol" | "li" | "blockquote" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        "ul" | "ol" | "li" | "blockquote" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+        "thead" | "tbody" | "tfoot" | "tr" | "td" | "th") {
         s.display = Display::Block;
     }
+    if tag == "table" { s.display = Display::Table; }
     if matches!(tag, "head" | "title" | "script" | "style" | "template" | "noscript" | "meta" | "link") {
         s.display = Display::None;
     }
@@ -188,6 +190,10 @@ fn defaults(tag: &str, parent: Style) -> Style {
         "p" | "blockquote" | "ul" | "ol" => s.margin.bottom = 12.0,
         "a" => s.color = 0xffc46b,
         "b" | "strong" => s.bold = true,
+        "td" | "th" => {
+            s.padding = Edges { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 };
+            if tag == "th" { s.bold = true; }
+        }
         "pre" | "code" => s.family = Family::Mono,
         _ => {}
     }
@@ -313,6 +319,7 @@ fn apply(s: &mut Style, parent: Style, name: &str, value: &str) {
             "block" => s.display = Display::Block, "inline" => s.display = Display::Inline,
             "flex" => s.display = Display::Flex,
             "grid" => s.display = Display::Grid,
+            "table" => s.display = Display::Table,
             "none" => s.display = Display::None, _ => {}
         },
         "width" => {

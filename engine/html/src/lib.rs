@@ -141,6 +141,16 @@ pub fn parse(input: &str) -> Result<Document, Error> {
         if tag == "p" || tag == "li" {
             if stack.last().unwrap().tag == tag { close(&mut stack); }
         }
+        if matches!(tag.as_str(), "td" | "th" | "tr") {
+            if let Some(table) = stack.iter().rposition(|f| f.tag == "table") {
+                let target = if tag == "tr" {
+                    stack.iter().enumerate().skip(table + 1).find(|(_, f)| f.tag == "tr").map(|(i, _)| i)
+                } else {
+                    stack.iter().enumerate().skip(table + 1).find(|(_, f)| matches!(f.tag.as_str(), "td" | "th")).map(|(i, _)| i)
+                };
+                if let Some(i) = target { while stack.len() > i { close(&mut stack); } }
+            }
+        }
         // Raw text cannot introduce visible elements.
         if tag == "script" || tag == "style" {
             let closing = format!("</{tag}");

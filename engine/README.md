@@ -61,3 +61,7 @@ Open `grid-example.html` with `--file` or use `--snapshot-file grid-example.html
 Relative positioning shifts painted content without changing its place in the document flow. Absolute positioning removes an element from the flow and uses the nearest positioned ancestor for top, left and right offsets. Widths accept pixels or percentages. Offsets accept pixels, em and rem, including negative values.
 
 Bottom offsets are supported for relative positioning only. Fixed and sticky positioning, stacking contexts, z-index and percentage offsets remain unimplemented. Inline containing blocks are approximated. Open `position-example.html` with `--file` to view the sample.
+
+## Tables
+
+HTML tables support rows, header cells and data cells inside optional row groups. Columns currently share the available width equally, with up to 12 columns and 512 rows. Cell padding, borders and backgrounds are painted. Row spans, column spans, intrinsic sizing and border collapse remain unimplemented. Open `table-example.html` with `--file` to view the sample.
