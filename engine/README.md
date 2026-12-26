@@ -72,6 +72,14 @@ The address field accepts search terms. Submitting a search opens DuckDuckGo's H
 
 Select a text or search field to edit it in the address bar. Press Enter to save the field, then select the submit button. GET forms submit only to the same HTTPS origin. Hidden fields are included. Password fields, POST and other control types are unsupported. Local files cannot submit. Open `form-example.html` with `--file` to try editing.
 
+## Web pages and navigation
+
+Web pages use the full window width with a light background by default. The page renderer supports CSS media sizes and loads HTTPS stylesheets and pictures, including from other hosts. External hosts receive no cookies. Images may be PNG, JPEG, GIF, WebP or SVG. SVG rendering does not load external files.
+
+Use `--snapshot-url HTTPS_URL PATH.png [WIDTH]` to capture a live page. Mouse-wheel scrolling eases toward its target. Page Up, Page Down, Space, arrow keys, Home and End also scroll.
+
+Text and search fields can be edited over the page. Enter saves the field and submits the form if it has a submit button. The address bar remains visible while editing.
+
 ## Session cookies
 
 HTTPS responses can set host-only cookies in memory. Cookies are scoped to the exact origin and path and are discarded when the process exits. Domain cookies are rejected. Expires and Max-Age are supported, with Max-Age taking precedence and a 30-day limit. SameSite and persistent storage are not implemented. Cookie values are never written to disk or logs.
