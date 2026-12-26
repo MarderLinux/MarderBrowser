@@ -254,7 +254,7 @@ fn picture(attrs: &str) -> Option<String> {
         .or_else(|| attribute(attrs, "data-original").filter(usable))
         .or_else(|| attribute(attrs, "srcset").and_then(from_set).filter(usable))
         .or_else(|| attribute(attrs, "data-srcset").and_then(from_set).filter(usable))
-        .or(main.filter(|v| v.len() <= 2048))
+        .or(main.filter(|v| v.len() <= if v.starts_with("data:") { 262_144 } else { 2048 }))
 }
 
 /// Of a list to choose from only the chosen line is to be seen.
@@ -372,6 +372,16 @@ pub fn parse(input: &str) -> Result<Document, Error> {
                 if fits && style_bytes + css.len() <= MAX_STYLE && styles.len() < 256 {
                     style_bytes += css.len();
                     styles.push(StyleSource::Inline(css.to_owned()));
+                }
+            }
+            // A drawing inside of the page is an image that is already there
+            if let (Some(i), "svg") = (end, tag.as_str()) {
+                if i <= 65_536 {
+                    let space = if raw.contains("xmlns=") { "" } else { " xmlns=\"http://www.w3.org/2000/svg\"" };
+                    let size = |name| attribute(attrs, name).and_then(|v: String| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|n| (1.0..=8192.0).contains(n)).map(|n| n as u32);
+                    let image = ImageInfo { src: format!("data:image/svg+xml,<svg{space}{attrs}>{}</svg>", &rest[..i]), alt: String::new(), width: size("width"), height: size("height") };
+                    stack.last_mut().unwrap().children.push(Node::Element { tag: tag.clone(), href: None, id: attribute(attrs, "id"), class: attribute(attrs, "class"),
+                        style: attribute(attrs, "style"), image: Some(image), control: None, attrs: others(attrs), children: vec![] });
                 }
             }
             // Without an end only the tag itself is lost, except for text that is never to be seen
@@ -510,7 +520,7 @@ mod tests {
     }
     #[test] fn text_and_hidden_parts() {
         for (html, want) in [
-            ("a < b && c <3", "a < b && c <3"), ("<script>if (a</b/.test(x)) '<p>'</script>x", "x"), ("a<svg><title>t</title><path/></svg>b", "ab"),
+            ("a < b && c <3", "a < b && c <3"), ("<script>if (a</b/.test(x)) '<p>'</script>x", "x"), ("a<svg><title>t</title><path/></svg>b", "asvg()b"),
             ("<noscript>a</noscript>", "noscript(a)"), ("<textarea><b>x</b></textarea>", "textarea(<b>x</b>)"), ("<div/>a", "div(a)"), ("a<!-->b<!-- c -- > -->d", "abd"),
             ("<iframe>x", "x"), ("<p title=\"a > b\">c", "p(c)"), ("<p class=it's>a</p>b", "p(a)b"), ("&eacute;&nbsp;&hellip;&#8364;&#x41;&nix;&amp", "\u{e9}\u{a0}\u{2026}\u{20ac}A&nix;&"),
         ] { assert_eq!(short(html), want, "{html}"); }

@@ -95,7 +95,7 @@ impl Builder<'_> {
                         let get = |name: &str| attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
                         let kind = match tag.as_str() {
                             "br" => Some(Kind::Break),
-                            "img" => image.as_ref().map(Kind::Image),
+                            "img" | "svg" => image.as_ref().map(Kind::Image),
                             "input" | "button" | "textarea" | "select" => control_label(tag, control.as_ref(), get("placeholder"), children).map(|label| {
                                 let target = control.as_ref().filter(|c| matches!(c.kind.as_str(), "text" | "search" | "submit")).map(|c| format!("marder:field/{}", c.id));
                                 Kind::Field(label, target)
@@ -289,14 +289,17 @@ impl Flow<'_> {
 
     /// Measures blocks and lines that follow each other.
     fn sizes_of_run(&self, items: &[Item<'_>]) -> (f32, f32) {
-        let (mut least, mut most) = (0.0f32, 0.0f32);
+        // Floating boxes stand beside each other
+        let (mut least, mut most, mut beside) = (0.0f32, 0.0f32, 0.0f32);
         let mut i = 0;
         while i < items.len() {
             let item = &items[i];
             if item.is_loose() { i += 1; continue; }
             if matches!(item.kind, Kind::Element) && !item.is_inline() {
                 let (a, b) = self.sizes(item);
-                least = least.max(a); most = most.max(b); i += 1; continue;
+                if item.style.clear { beside = 0.0; }
+                if item.style.float != Float::None { beside += b; most = most.max(beside); } else { most = most.max(b); }
+                least = least.max(a); i += 1; continue;
             }
             let end = items[i..].iter().position(|c| !c.is_inline() && !c.is_loose()).map_or(items.len(), |n| i + n);
             let mut pieces = Vec::new();
@@ -1134,6 +1137,10 @@ mod tests {
         assert!(l.runs.iter().any(|r| r.y > 40.0 && r.x + r.width > 100.0));
         let l = page("<style>li{float:left}</style><ul><li>A</li><li>B</li></ul><p style='clear:both'>C</p>", 200.0);
         assert!(at(&l, "A").y == at(&l, "B").y && at(&l, "B").x > at(&l, "A").x && at(&l, "C").y > at(&l, "A").y);
+    }
+    #[test] fn floating_menus_are_as_wide_as_their_items() {
+        let l = page("<style>.m{float:right}li{float:left;list-style:none}ul{padding:0}</style><ul class=m><li>AB</li><li>CD</li></ul>", 400.0);
+        assert_eq!((at(&l, "AB").x, at(&l, "CD").x, at(&l, "AB").y), (352.0, 376.0, at(&l, "CD").y));
     }
     #[test] fn tables_measure_their_columns_and_know_spans() {
         let l = page("<table><tr><td>1<td>A long text in here<tr><td colspan=2>wide<tr><td rowspan=2>r<td>x<tr><td>y</table>", 600.0);

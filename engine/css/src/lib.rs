@@ -297,7 +297,7 @@ fn defaults(tag: &str, parent: Style) -> Style {
         s.display = Display::Block;
     }
     if matches!(tag, "head" | "title" | "script" | "style" | "template" | "meta" | "link" | "dialog" | "datalist" | "colgroup" | "col" |
-        "svg" | "iframe" | "audio" | "video" | "canvas" | "object" | "source" | "track" | "param" | "area" | "map" | "rp" | "base") {
+        "iframe" | "audio" | "video" | "canvas" | "object" | "source" | "track" | "param" | "area" | "map" | "rp" | "base") {
         s.display = Display::None;
     }
     let bright = (s.color >> 16 & 255) + (s.color >> 8 & 255) + (s.color & 255) > 384;

@@ -16,7 +16,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_SHEETS: usize = 24;
 const MAX_SHEET_BYTES: usize = 2 * 1024 * 1024;
-const MAX_IMAGES: usize = 48;
+const MAX_IMAGES: usize = 160;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// The width of the bar for scrolling
 const BAR: i32 = 12;
@@ -163,6 +163,19 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The content of an address that begins with `data:`.
+fn inside(data: &str) -> Option<Vec<u8>> {
+    let (kind, body) = data.split_once(',')?;
+    if !kind.ends_with(";base64") { return Some(if body.trim_start().starts_with('<') { body.to_owned() } else { decode(body) }.into_bytes()); }
+    let (mut out, mut bits, mut count) = (Vec::new(), 0u32, 0);
+    for c in body.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        let n = match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' | b'-' => 62, b'/' | b'_' => 63, _ => return None };
+        bits = bits << 6 | n as u32; count += 6;
+        if count >= 8 { count -= 8; out.push((bits >> count) as u8); }
+    }
+    Some(out)
+}
+
 fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i32) {
     let Some(picture) = page.images.get(&image.src) else { return; };
     let (width, height) = ((image.width.round() as i32).max(1), (image.height.round() as i32).max(1));
@@ -186,7 +199,24 @@ fn draw_picture(page: &Page, image: &ImageRun, c: &mut Canvas<'_>, x: i32, y: i3
 
 struct Picture { width: u32, height: u32, rgba: Vec<u8> }
 impl Picture {
+    /// Drawings are made of lines. They cannot load anything, no files and no addresses.
+    fn draw(bytes: &[u8]) -> Option<Self> {
+        use resvg::{tiny_skia, usvg};
+        if bytes.len() > 1024 * 1024 { return None; }
+        let mut options = usvg::Options::default();
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        let tree = usvg::Tree::from_data(bytes, &options).ok()?;
+        let (w, h) = (tree.size().width(), tree.size().height());
+        let scale = (2048.0 / w.max(h)).min(1.0);
+        let (width, height) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
+        let mut canvas = tiny_skia::Pixmap::new(width, height)?;
+        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut canvas.as_mut());
+        let rgba = canvas.pixels().iter().flat_map(|p| { let p = p.demultiply(); [p.red(), p.green(), p.blue(), p.alpha()] }).collect();
+        Some(Self { width, height, rgba })
+    }
     fn decode(bytes: &[u8]) -> Option<Self> {
+        let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+        if start.trim_start_matches('\u{feff}').trim_start().starts_with('<') && start.contains("<svg") { return Self::draw(bytes); }
         let mut reader = ImageReader::new(io::Cursor::new(bytes)).with_guessed_format().ok()?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(8192);
@@ -232,7 +262,7 @@ impl Page {
         }).into_iter().map(StyleSource::Inline).collect();
         let mut sources = Vec::new();
         image_sources(&doc.children, &mut sources);
-        let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
+        let pictures = parallel(&sources, |src| if src == "marder:logo" { Picture::decode(LOGO) } else if let Some(data) = src.strip_prefix("data:") { inside(data).as_deref().and_then(Picture::decode) } else { part(src, 8 * 1024 * 1024).as_deref().and_then(Picture::decode) });
         let (mut images, mut dimensions, mut decoded_bytes) = (HashMap::new(), HashMap::new(), 0usize);
         for (src, picture) in sources.into_iter().zip(pictures) {
             let Some(picture) = picture.filter(|p| decoded_bytes + p.rgba.len() <= MAX_IMAGE_BYTES) else { continue; };
@@ -666,6 +696,15 @@ mod tests {
         scene.draw(&mut browser, &Typeface::fallback());
         assert_eq!(scene.link_at(5.0, CHROME as f32 + 5.0, false).as_deref(), Some("/next"));
         assert_eq!(scene.bar().0, CHROME as f32);
+    }
+    #[test] fn drawings_and_data_are_images() {
+        let html = "<svg width='20' height='10' viewBox='0 0 20 10'><rect width='20' height='10' fill='red'/></svg><img src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiLz4='><img src='data:image/png;base64,!!'>";
+        let page = Page::new(html, "https://example.org/".into(), false).unwrap();
+        let mut sizes: Vec<_> = page.dimensions.values().copied().collect(); sizes.sort();
+        assert_eq!(sizes, [(4, 4), (20, 10)]);
+        assert!(page.images.values().any(|p| p.rgba[..4] == [255, 0, 0, 255]));
+        assert!(Picture::decode(b"<svg xmlns='http://www.w3.org/2000/svg'><image href='C:/Windows/win.ini' width='9' height='9'/></svg>").is_some());
+        assert!(Picture::decode(b"<svg").is_none());
     }
     #[test] fn parts_keep_their_order() {
         let items: Vec<u64> = (0..50).collect();
