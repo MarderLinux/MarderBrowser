@@ -14,6 +14,7 @@ mod chrome;
 mod cookies;
 use browser::Browser;
 const CHROME: i32 = 112;
+const HOME_CONTENT_Y: f32 = 203.0;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Stylesheets and images may take this long, then the page is shown without the rest
 const PARTS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -903,6 +904,18 @@ struct Scene {
 }
 #[derive(Clone)]
 struct FocusTarget { href: String, x: f32, y: f32, width: f32, height: f32 }
+impl FocusTarget {
+    fn outline(&self, c: &mut Canvas<'_>, left: i32, top: i32, scroll: f32, zoom: f32) {
+        let x = left + (self.x * zoom) as i32;
+        let y = top + ((self.y - scroll) * zoom) as i32;
+        let width = (self.width * zoom).ceil().max(3.0) as i32;
+        let height = (self.height * zoom).ceil().max(3.0) as i32;
+        for (x, y, w, h) in [(x, y, width, 2), (x, y + height - 2, width, 2),
+            (x, y, 2, height), (x + width - 2, y, 2, height)] {
+            c.round_rect(x, y, w, h, 0, 0xb45c00, 255);
+        }
+    }
+}
 fn focus_targets(layout: &Layout) -> Vec<FocusTarget> {
     let mut targets: Vec<_> = layout.runs.iter().filter_map(|r| Some(FocusTarget {
         href: r.href.clone()?, x: r.x, y: r.y, width: r.width, height: r.size as f32 * 1.45,
@@ -1086,7 +1099,7 @@ impl Scene {
             focus_targets: Vec::new(), focus_index: None, focus_page: 0 }
     }
     fn focus_step(&mut self, browser: &mut Browser, backwards: bool) {
-        if browser.tab().entry().page.home || self.focus_page != browser.tab().entry().page.id || self.focus_targets.is_empty() { return; }
+        if self.focus_page != browser.tab().entry().page.id || self.focus_targets.is_empty() { return; }
         if browser.editor.focused && browser.form_edit.is_none() { self.focus_index = None; }
         if let Some(id) = browser.form_edit {
             let href = format!("marder:field/{id}");
@@ -1104,10 +1117,12 @@ impl Scene {
         self.focus_index = Some(index);
         let target = &self.focus_targets[index];
         let href = target.href.clone();
-        let view = (self.height as f32 - CHROME as f32).max(1.0) / self.zoom;
+        let home = browser.tab().entry().page.home;
+        let view = (self.height as f32 - CHROME as f32).max(1.0) / if home { 1.0 } else { self.zoom };
+        let y = target.y + if home { HOME_CONTENT_Y } else { 0.0 };
         let entry = browser.tab_mut().entry_mut();
-        if target.y < entry.scroll { entry.scroll = target.y.max(0.0); }
-        else if target.y + target.height > entry.scroll + view { entry.scroll = (target.y + target.height - view).max(0.0); }
+        if y < entry.scroll { entry.scroll = y.max(0.0); }
+        else if y + target.height > entry.scroll + view { entry.scroll = (y + target.height - view).max(0.0); }
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
             let editable = browser.tab().entry().page.doc.forms().iter().flat_map(|f| &f.fields)
                 .any(|f| f.id == id && matches!(f.kind.as_str(), "text" | "search" | "textarea"));
@@ -1163,7 +1178,7 @@ impl Scene {
         self.scroll = browser.tab().entry().scroll;
         self.shown = page.id;
         if !page.home { self.draw_page(&page, browser, font); return; }
-        self.focus_index = None; self.focus_page = 0; self.focus_targets.clear();
+        if self.focus_page != page.id { self.focus_index = None; self.focus_page = page.id; }
         self.laid = None;
         self.pixels.copy_from_slice(&self.bg);
         let w = self.width as i32;
@@ -1173,6 +1188,8 @@ impl Scene {
         let home_width = if !(6..21).contains(&self.hour) { 260 } else { 360 };
         let panel_w = (w - margin * 2).min(home_width);
         self.layout = layout_with_images(&page.doc, (panel_w - 48).max(40) as f32, font, &page.dimensions);
+        self.focus_targets = focus_targets(&self.layout);
+        if self.focus_index.is_some_and(|i| i >= self.focus_targets.len()) { self.focus_index = None; }
         let hero = 185;
         let total = hero as f32 + self.layout.height + 64.0;
         self.scroll = self.scroll.clamp(0.0, (total - (h - CHROME) as f32).max(0.0));
@@ -1197,6 +1214,9 @@ impl Scene {
         c.round_rect(panel_x + 1, body_y + 1, panel_w - 2, body_h - 2, 21, 0x281a2b, 135);
         self.layout.paint(&mut c, font, panel_x + 24, body_y + 18, |image, c, x, y| draw_picture(&page, image, c, x, y));
         draw_field_editor(&mut c, font, &self.layout, browser, panel_x + 24, body_y + 18);
+        if let Some(target) = self.focus_index.and_then(|i| self.focus_targets.get(i)) {
+            target.outline(&mut c, panel_x + 24, CHROME + HOME_CONTENT_Y as i32, self.scroll, 1.0);
+        }
         chrome::draw(&mut c, browser, font);
     }
 
@@ -1244,14 +1264,7 @@ impl Scene {
         let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
         if self.focus_page == page.id {
             if let Some(target) = self.focus_index.and_then(|i| self.focus_targets.get(i)) {
-                let x = (target.x * self.zoom) as i32;
-                let y = CHROME + ((target.y - self.scroll) * self.zoom) as i32;
-                let width = (target.width * self.zoom).ceil().max(3.0) as i32;
-                let height = (target.height * self.zoom).ceil().max(3.0) as i32;
-                for (x, y, w, h) in [(x, y, width, 2), (x, y + height - 2, width, 2),
-                    (x, y, 2, height), (x + width - 2, y, 2, height)] {
-                    c.round_rect(x, y, w, h, 0, 0xb45c00, 255);
-                }
+                target.outline(&mut c, 0, CHROME, self.scroll, self.zoom);
             }
         }
         if self.layout.height + 24.0 > view {
@@ -1762,6 +1775,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn keyboard_focus_uses_home_content_coordinates() {
+        let html = format!("<p><a href='https://example.org/one'>One</a></p>{}<p><a href='https://example.org/two'>Two</a></p>", "<p>Text</p>".repeat(30));
+        let page = Page::new(&html, "marder:home".into(), true).unwrap();
+        let mut browser = Browser::new(page);
+        let mut scene = Scene::new(500, 300);
+        scene.draw(&mut browser, &Typeface::fallback());
+        scene.focus_step(&mut browser, true);
+        assert_eq!(scene.focus_index.and_then(|i| scene.focus_targets.get(i)).map(|t| t.href.as_str()), Some("https://example.org/two"));
+        assert!(browser.tab().entry().scroll > HOME_CONTENT_Y);
+        scene.draw(&mut browser, &Typeface::fallback());
+        assert!(scene.focus_index.is_some());
+        scene.focus_step(&mut browser, false);
+        assert_eq!(scene.focus_index.and_then(|i| scene.focus_targets.get(i)).map(|t| t.href.as_str()), Some("https://example.org/one"));
+    }
     #[test] fn keyboard_focus_visits_links_and_editable_fields() {
         let html = format!("<p><a href='/one'>First</a></p><form><input name=q></form>{}<p><a href='/two'>Last</a></p>", "<p>Text</p>".repeat(60));
         let page = Page::new(&html, "https://example.org/".into(), false).unwrap();

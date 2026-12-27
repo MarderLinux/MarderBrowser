@@ -30,7 +30,7 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 | Alt+Left, Alt+Right | Back and forward |
 | F5, Ctrl+R | Load again |
 | Escape | Stop showing a pending page load, or leave the active field |
-| Tab, Shift+Tab | Move between links and fields on a web page. Enter activates a focused link or control |
+| Tab, Shift+Tab | Move between links and fields on a web page or the home page. Enter activates a focused link or control |
 | Ctrl+F | Search in the page, Enter goes on |
 | Ctrl+D | Add or remove a bookmark |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Zoom from 75 % to 200 % |
