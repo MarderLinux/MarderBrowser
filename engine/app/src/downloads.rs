@@ -2,17 +2,21 @@ use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::{atomic::{Ato
 use url::Url;
 
 /// Letters that nobody sees, some of them turn the order of the others around.
-fn hidden(c: char) -> bool { matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') }
+fn hidden(c: char) -> bool { matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}') }
+
+fn reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$") { return true; }
+    let suffix = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    suffix.is_some_and(|s| matches!(s, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
 
 pub fn filename(url: &Url) -> String {
     let raw = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
     let decoded = crate::decode(raw);
     let name: String = decoded.chars().take(100).filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c) && !hidden(*c)).collect();
     let name = name.trim_matches([' ', '.']);
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") ||
-        (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    if name.is_empty() || reserved { "download.bin".into() } else { name.into() }
+    if name.is_empty() || reserved_name(name) { "download.bin".into() } else { name.into() }
 }
 
 fn folder() -> Option<PathBuf> {
@@ -161,6 +165,16 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn windows_device_names_and_hidden_controls_are_safe() {
+        for name in ["CON.txt", "con .txt", "COM¹.log", "LPT³.txt", "CONIN$.txt", "CONOUT$.txt", "CLOCK$.txt"] {
+            assert!(reserved_name(name), "{name}");
+            let url = Url::parse(&format!("https://example.org/{name}")).unwrap();
+            assert_eq!(filename(&url), "download.bin");
+        }
+        for name in ["COM12.txt", "LPT9notes.txt", "console.txt"] { assert!(!reserved_name(name)); }
+        let url = Url::parse("https://example.org/report%E2%80%A8%E2%80%AEtxt.exe").unwrap();
+        assert_eq!(filename(&url), "reporttxt.exe");
+    }
     #[test] fn publishing_never_replaces_an_existing_file() {
         struct Folder(PathBuf);
         impl Drop for Folder {
