@@ -11,12 +11,48 @@ fn reserved_name(name: &str) -> bool {
     suffix.is_some_and(|s| matches!(s, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
-pub fn filename(url: &Url) -> String {
-    let raw = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
-    let decoded = crate::decode(raw);
-    let name: String = decoded.chars().take(100).filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c) && !hidden(*c)).collect();
+fn safe_name(raw: &str) -> String {
+    let name: String = raw.chars().take(100).filter(|c| !c.is_control() && !"<>:\"/\\|?*".contains(*c) && !hidden(*c))
+        .scan(0usize, |bytes, c| { *bytes += c.len_utf8(); (*bytes <= 200).then_some(c) }).collect();
     let name = name.trim_matches([' ', '.']);
     if name.is_empty() || reserved_name(name) { "download.bin".into() } else { name.into() }
+}
+fn header_name(raw: &str) -> String { safe_name(raw.rsplit(['/', '\\']).next().unwrap_or("")) }
+pub fn filename(url: &Url) -> String {
+    let raw = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+    safe_name(&crate::decode(raw))
+}
+
+/// Prefer the UTF-8 extended filename when the server supplies one.
+pub fn suggested_name(response: &ureq::Response, url: &Url) -> String {
+    let Some(header) = response.header("Content-Disposition").filter(|h| h.len() <= 4096) else { return filename(url); };
+    let mut parts = Vec::new();
+    let (mut part, mut quoted, mut escaped) = (String::new(), false, false);
+    for c in header.chars() {
+        if escaped { part.push(c); escaped = false; }
+        else if quoted && c == '\\' { escaped = true; }
+        else if c == '"' { quoted = !quoted; }
+        else if c == ';' && !quoted { parts.push(std::mem::take(&mut part)); }
+        else { part.push(c); }
+    }
+    if quoted || escaped { return filename(url); }
+    parts.push(part);
+    let value = |key: &str| parts.iter().skip(1).filter_map(|p| p.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(key)).map(|(_, v)| v.trim());
+    if let Some(ext) = value("filename*") {
+        if let Some((charset, rest)) = ext.split_once('\'') {
+            if charset.eq_ignore_ascii_case("utf-8") {
+                if let Some((_, encoded)) = rest.split_once('\'') {
+                    let bytes = encoded.as_bytes();
+                    let valid = bytes.iter().enumerate().all(|(i, b)| *b != b'%' ||
+                        (bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)));
+                    let decoded = crate::decode(encoded);
+                    if valid && !decoded.is_empty() && !decoded.contains('\u{fffd}') { return header_name(&decoded); }
+                }
+            }
+        }
+    }
+    value("filename").filter(|v| !v.is_empty()).map(header_name).unwrap_or_else(|| filename(url))
 }
 
 fn folder() -> Option<PathBuf> {
@@ -130,10 +166,11 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
 pub(super) fn save_to_using(address: &str, name: &str, folder: &Path, transfer: &Transfer, files: &ureq::Agent) -> Result<String, String> {
     if transfer.cancelled() { return Err("Download abgebrochen".into()); }
     let url = crate::https(address)?;
-    if filename(&url) != name { return Err("Ungültiger Dateiname".into()); }
+    if safe_name(name) != name { return Err("Ungültiger Dateiname".into()); }
     if !folder.is_dir() { return Err("Der Ordner Downloads fehlt".into()); }
     let deadline = deadline();
     let (response, from) = crate::open_with_file_agent(url.as_str(), crate::Want::File, deadline, Some(files)).map_err(|_| "Der Server antwortet nicht")?;
+    if filename(&url) != name && suggested_name(&response, &from) != name { return Err("Ungültiger Dateiname".into()); }
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
     if response.status() == 206 { return Err("Der Server hat nur einen Teil der Datei geschickt".into()); }
     let identity = response.header("Content-Encoding").is_none_or(|v| v.eq_ignore_ascii_case("identity"));
@@ -172,6 +209,23 @@ pub(super) fn save_to_using(address: &str, name: &str, folder: &Path, transfer: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn disposition_names_are_decoded_and_sanitized() {
+        let url = Url::parse("https://example.org/download?id=1").unwrap();
+        for (disposition, expected) in [
+            ("attachment; filename=plain.pdf; filename*=UTF-8''R%C3%A9sum%C3%A9.pdf", "Résumé.pdf"),
+            ("attachment; filename=plain.pdf; filename*=UTF-8''bad%ZZ", "plain.pdf"),
+            ("attachment; filename=plain.pdf; filename*=ISO-8859-1''other", "plain.pdf"),
+            ("attachment; filename=\"a;b.pdf\"", "a;b.pdf"),
+            ("attachment; filename=\"../../CON.txt\"", "download.bin"),
+            ("attachment; filename*=UTF-8''..%2Fsafe%E2%80%AE.txt", "safe.txt"),
+            ("attachment; filename=\"unterminated", "download"),
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\nContent-Disposition: {disposition}\r\n\r\n");
+            let response: ureq::Response = raw.parse().unwrap();
+            assert_eq!(suggested_name(&response, &url), expected, "{disposition}");
+        }
+        assert!(safe_name(&"界".repeat(100)).len() <= 200);
+    }
     #[test] fn expired_downloads_do_not_write() {
         let transfer = Transfer::default();
         let mut output = Vec::new();

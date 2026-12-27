@@ -805,14 +805,14 @@ mod tests {
             assert_eq!(line.trim(), "GET /report.pdf HTTP/1.1");
             loop { line.clear(); assert!(reader.read_line(&mut line).unwrap() > 0); if line == "\r\n" { break; } }
             drop(reader);
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=resume.pdf; filename*=UTF-8''R%C3%A9sum%C3%A9.pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").unwrap();
             stream.flush().unwrap();
           }
         });
         let url = Url::parse(&format!("https://localhost:{port}/report.pdf")).unwrap();
         let response = agent.get(url.as_str()).call().unwrap();
         let page = crate::offered_file_page(&response, &url).unwrap().unwrap();
-        assert_eq!(page.download_offer.as_ref().map(|p| p.1.as_str()), Some("report.pdf"));
+        assert_eq!(page.download_offer.as_ref().map(|p| p.1.as_str()), Some("Résumé.pdf"));
         drop(response);
         let mut browser = Browser::new(Page::home());
         browser.tab_mut().pending = Some(1);
@@ -820,7 +820,7 @@ mod tests {
             deadline: Instant::now() + LOAD_TIMEOUT });
         browser.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(page), go: None }).unwrap();
         assert!(browser.poll());
-        assert_eq!(browser.download_prompt.as_ref().map(|p| p.1.as_str()), Some("report.pdf"));
+        assert_eq!(browser.download_prompt.as_ref().map(|p| p.1.as_str()), Some("Résumé.pdf"));
         let parent = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
         let folder = parent.join(format!("file-prompt-test-{}", std::process::id()));
@@ -828,8 +828,8 @@ mod tests {
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = std::fs::remove_file(self.0.join("report.pdf"));
-                let _ = std::fs::remove_file(self.0.join("report.pdf.part"));
+                let _ = std::fs::remove_file(self.0.join("Résumé.pdf"));
+                let _ = std::fs::remove_file(self.0.join("Résumé.pdf.part"));
                 let _ = std::fs::remove_dir(&self.0);
             }
         }
@@ -842,8 +842,8 @@ mod tests {
         }
         assert!(browser.download.is_none(), "Download timed out");
         assert!(browser.notice.starts_with("Gespeichert in Downloads:"), "{}", browser.notice);
-        assert_eq!(std::fs::read(cleanup.0.join("report.pdf")).unwrap(), b"data");
-        assert!(!cleanup.0.join("report.pdf.part").exists());
+        assert_eq!(std::fs::read(cleanup.0.join("Résumé.pdf")).unwrap(), b"data");
+        assert!(!cleanup.0.join("Résumé.pdf.part").exists());
         server.join().unwrap();
     }
     #[cfg(windows)]

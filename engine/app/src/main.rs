@@ -96,7 +96,7 @@ fn response_kind(response: &ureq::Response) -> Shown {
 }
 fn download_offer(response: &ureq::Response, url: &Url) -> Option<(String, String)> {
     (response.status() < 300 && response_kind(response) == Shown::File)
-        .then(|| (url.to_string(), downloads::filename(url)))
+        .then(|| (url.to_string(), downloads::suggested_name(response, url)))
 }
 fn file_notice(url: &Url) -> String {
     let address = escaped(url.as_str());
