@@ -35,13 +35,14 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 - Scripts, with clicks, promises, `fetch` and custom elements
 - Forms with GET and POST to the same server, text fields, passwords and check boxes, also for scripts
 - Single-choice lists can be opened and selected with the mouse or arrow keys and Enter
+- Multiple-choice lists support toggling with the mouse or Space, then confirming with Enter
 - Tabs, history, bookmarks, cookies for the session
 
 ## What is missing
 
 - `position: fixed` and `sticky`, animations, video and sound
 - Module scripts, workers, canvas and WebGL
-- Multiple-choice lists, script events for changed selections, and line breaks in large text fields
+- Script events for changed selections and line breaks in large text fields
 - Limits for the memory of scripts, and a process of their own for them
 - Saved cookies and passwords
 

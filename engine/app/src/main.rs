@@ -603,9 +603,16 @@ struct Page {
 struct Select {
     options: Vec<(String, String)>,
     chosen: usize,
+    selected: Vec<bool>,
+    multiple: bool,
 }
 
 fn choice_label(label: &str) -> String { format!("{label} ▾") }
+fn multiple_label(s: &Select) -> String {
+    let labels: Vec<_> = s.options.iter().zip(&s.selected).filter(|(_, on)| **on).map(|((label, _), _)| label.as_str()).collect();
+    let label: String = if labels.is_empty() { "Keine Auswahl".into() } else { labels.join(", ").chars().take(100).collect() };
+    choice_label(&label)
+}
 
 fn prepare_selects(nodes: &mut [Node], selects: &mut HashMap<usize, Select>, sources: &mut impl Iterator<Item = Vec<Node>>) {
     fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -617,7 +624,7 @@ fn prepare_selects(nodes: &mut [Node], selects: &mut HashMap<usize, Select>, sou
             Node::Element { children, .. } => text(children, out),
         } }
     }
-    fn options(nodes: &[Node], out: &mut Vec<(String, String)>, chosen: &mut Option<usize>) {
+    fn options(nodes: &[Node], out: &mut Vec<(String, String)>, selected: &mut Vec<bool>) {
         for node in nodes {
             if out.len() >= 256 { break; }
             if let Node::Element { tag, attrs, children, .. } = node {
@@ -625,10 +632,10 @@ fn prepare_selects(nodes: &mut [Node], selects: &mut HashMap<usize, Select>, sou
                 if tag == "option" {
                     let mut label = String::new(); text(children, &mut label);
                     let label = attr(attrs, "label").unwrap_or(&label).split_whitespace().collect::<Vec<_>>().join(" ");
-                    if attr(attrs, "selected").is_some() { *chosen = Some(out.len()); }
+                    selected.push(attr(attrs, "selected").is_some());
                     let value = attr(attrs, "value").unwrap_or(&label).to_owned();
                     out.push((label, value));
-                } else { options(children, out, chosen); }
+                } else { options(children, out, selected); }
             }
         }
     }
@@ -636,20 +643,22 @@ fn prepare_selects(nodes: &mut [Node], selects: &mut HashMap<usize, Select>, sou
         if let Node::Element { tag, control, attrs, children, .. } = node {
             if tag == "select" {
                 let source = sources.next();
-                if attr(attrs, "multiple").is_some() { continue; }
-                let mut choices = Vec::new(); let mut chosen = None;
-                if let Some(source) = source { options(&source, &mut choices, &mut chosen); }
+                let multiple = attr(attrs, "multiple").is_some();
+                let mut choices = Vec::new(); let mut selected = Vec::new();
+                if let Some(source) = source { options(&source, &mut choices, &mut selected); }
                 if !choices.is_empty() && choices.len() < 256 && selects.len() < 1024 {
-                    let chosen = chosen.unwrap_or(0);
+                    let chosen = selected.iter().rposition(|on| *on).unwrap_or(0);
+                    if !multiple { selected.fill(false); selected[chosen] = true; }
+                    let selection = Select { options: choices, chosen, selected, multiple };
                     let id = usize::MAX - 1 - selects.len();
                     let name = attr(attrs, "name").unwrap_or("").to_owned();
                     let disabled = attr(attrs, "disabled").is_some();
                     *control = Some(marder_html::FormData { id, action: String::new(), method: String::new(),
-                        name, value: choice_label(&choices[chosen].0), kind: if disabled { "disabled" } else { "text" }.into(), node: None });
+                        name, value: if multiple { multiple_label(&selection) } else { choice_label(&selection.options[chosen].0) }, kind: if disabled { "disabled" } else { "text" }.into(), node: None });
                     *tag = "input".into();
                     attrs.retain(|(n, _)| n != "marder-click");
                     children.clear();
-                    if !disabled { selects.insert(id, Select { options: choices, chosen }); }
+                    if !disabled { selects.insert(id, selection); }
                     continue;
                 }
             }
@@ -887,10 +896,12 @@ fn choice_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     for (row, (label, _)) in s.options.iter().skip(start).take(rows).enumerate() {
         let top = y + 34 + row as i32 * 26;
         if start + row == index { c.round_rect(x + 8, top, width - 16, 25, 4, 0x61445c, 255); }
-        let label: String = label.chars().take((width as usize / 10).saturating_sub(4)).collect();
+        let label: String = label.chars().take((width as usize / 10).saturating_sub(7)).collect();
+        let label = if s.multiple { format!("{} {label}", if browser.choice_checked(start + row) { "☑" } else { "☐" }) } else { label };
         c.text(font, (x + 16) as f32, (top + 3) as f32, 15, if label.is_empty() { "(leer)" } else { &label }, 0xf6e8d8);
     }
-    c.text(font, (x + 14) as f32, (y + 38 + rows as i32 * 26) as f32, 13, "Pfeile: wählen   Enter: OK   Esc: Abbrechen", 0xffc46b);
+    c.text(font, (x + 14) as f32, (y + 38 + rows as i32 * 26) as f32, 13,
+        if s.multiple { "Klick oder Leertaste: wechseln   OK hier klicken" } else { "Pfeile: wählen   Enter: OK   Esc: Abbrechen" }, 0xffc46b);
 }
 impl Scene {
     fn set_zoom(&mut self, zoom: f32) {
@@ -1259,6 +1270,7 @@ fn run() -> Result<(), String> {
             }
             if pressed_key(Key::Escape) { browser.answer_select(false); }
             else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_select(true); }
+            else if pressed_key(Key::Space) { browser.toggle_choice(); }
             else if window.is_key_pressed(Key::Up, KeyRepeat::Yes) { browser.move_choice(-1); }
             else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) { browser.move_choice(1); }
             else if let Some((_, dy)) = window.get_scroll_wheel() {
@@ -1273,6 +1285,10 @@ fn run() -> Result<(), String> {
                             let row = (my as i32 - y - 34) / 26;
                             if mx >= x as f32 && mx < (x + width) as f32 && my >= (y + 34) as f32 && row >= 0 && (row as usize) < rows {
                                 browser.move_choice(start as i32 + row - index as i32);
+                                if browser.multiple_prompt() { browser.toggle_choice(); }
+                                else { browser.answer_select(true); }
+                            } else if browser.multiple_prompt() && mx >= x as f32 && mx < (x + width) as f32
+                                && my >= (y + 34 + rows as i32 * 26) as f32 && my < (y + 68 + rows as i32 * 26) as f32 {
                                 browser.answer_select(true);
                             } else { browser.answer_select(false); }
                         }
