@@ -36,7 +36,10 @@ fn form_target(base: &str, action: &str, method: &str, query: String) -> Option<
 }
 
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
-impl Entry { fn new(page: Page) -> Self { Self { page: Arc::new(page), scroll: 0.0 } } }
+impl Entry {
+    fn new(page: Page) -> Self { Self { page: Arc::new(page), scroll: 0.0 } }
+    pub fn address(&self) -> &str { &self.page.address }
+}
 
 type Values = std::collections::HashMap<usize, String>;
 fn form_lines(value: &str) -> String {
@@ -96,6 +99,21 @@ impl Tab {
         self.entries.push(Entry::new(page));
         if self.entries.len() > MAX_HISTORY { self.entries.remove(0); }
         self.index = self.entries.len() - 1;
+    }
+    fn push_fragment(&mut self, fragment: &str, scroll: f32) -> bool {
+        let Ok(mut address) = Url::parse(self.entry().address()) else { return false; };
+        if address.scheme() != "https" { return false; }
+        address.set_fragment((!fragment.is_empty()).then_some(fragment));
+        if address.as_str() == self.entry().address() {
+            self.entry_mut().scroll = scroll;
+            return true;
+        }
+        let page = self.entry().page.fragment(address.into());
+        self.entries.truncate(self.index + 1);
+        self.entries.push(Entry { page: Arc::new(page), scroll });
+        if self.entries.len() > MAX_HISTORY { self.entries.remove(0); }
+        self.index = self.entries.len() - 1;
+        true
     }
 }
 
@@ -337,7 +355,7 @@ impl Browser {
         std::thread::spawn(move || { let _ = sender.send(save(&address, &name, &transfer)); });
     }
     pub fn bookmark(&mut self) {
-        let address = self.tab().entry().page.address.clone();
+        let address = self.tab().entry().address().to_owned();
         self.notice = match crate::bookmarks::toggle(&address) {
             Ok(true) => "Lesezeichen gespeichert".into(),
             Ok(false) => "Lesezeichen entfernt".into(),
@@ -378,8 +396,13 @@ impl Browser {
         self.find_edit = false;
         self.form_edit = None;
         self.passwords.clear();
-        let address = self.tab().entry().page.address.clone();
+        let address = self.tab().entry().address().to_owned();
         self.editor.focus(&address);
+    }
+    pub fn jump_fragment(&mut self, fragment: &str, scroll: f32) {
+        if self.inflight.is_some() { return; }
+        self.save_form_edit();
+        if self.tab_mut().push_fragment(fragment, scroll) { self.notice.clear(); }
     }
     pub fn history(&mut self, forward: bool) {
         self.leave_fields();
@@ -462,7 +485,7 @@ impl Browser {
     }
     pub fn reload(&mut self) {
         crate::forget_parts();
-        let address = self.tab().entry().page.address.clone();
+        let address = self.tab().entry().address().to_owned();
         if address == "marder:home" || https(&address).is_ok() { self.navigate(&address, true); return; }
         // Only startup arguments can create a local file page.
         if let Ok(html) = read_file(std::path::Path::new(&address)) {
@@ -655,6 +678,29 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn fragment_navigation_keeps_the_document_and_history() {
+        let page = Page::new("<p id='part'>Text</p><form><input name=q></form>",
+            "https://example.org/article".into(), false).unwrap();
+        let field = page.doc.forms()[0].fields[0].id;
+        let mut browser = Browser::new(page);
+        browser.tab_mut().entry_mut().scroll = 120.0;
+        browser.form_control(field);
+        browser.editor.insert("hello");
+        browser.jump_fragment("part", 450.0);
+        assert_eq!(browser.tab().entry().address(), "https://example.org/article#part");
+        assert_eq!(browser.tab().entry().scroll, 450.0);
+        assert_eq!(browser.tab().entry().page.doc.forms()[0].fields[0].value, "hello");
+        assert!(browser.inflight.is_none());
+        browser.jump_fragment("part", 460.0);
+        browser.history(false);
+        assert_eq!(browser.tab().entry().address(), "https://example.org/article");
+        assert_eq!(browser.tab().entry().scroll, 120.0);
+        browser.history(true);
+        assert_eq!(browser.tab().entry().address(), "https://example.org/article#part");
+        assert_eq!(browser.tab().entry().scroll, 460.0);
+        browser.jump_fragment("", 0.0);
+        assert_eq!(browser.tab().entry().address(), "https://example.org/article");
+    }
     use super::*;
     use std::time::Duration;
     #[cfg(windows)]

@@ -614,6 +614,7 @@ struct Page {
     session: std::sync::Mutex<Option<marder_script::Session>>,
 }
 
+#[derive(Clone)]
 struct Select {
     options: Vec<(String, String)>,
     chosen: usize,
@@ -707,6 +708,16 @@ fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<
     }
 }
 impl Page {
+    fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    fn fragment(&self, address: String) -> Self {
+        let session = self.session.lock().ok().and_then(|mut s| s.take());
+        Self { id: Self::next_id(), doc: self.doc.clone(), address, base: self.base.clone(), home: self.home,
+            password_fields: self.password_fields.clone(), selects: self.selects.clone(), images: self.images.clone(),
+            dimensions: self.dimensions.clone(), session: std::sync::Mutex::new(session) }
+    }
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
         Self::new_until(html, address, home, Instant::now() + LOAD_TIMEOUT, PARTS_TIMEOUT, None).map(|p| p.0)
     }
@@ -768,8 +779,7 @@ impl Page {
             let wanted = layout_page(&doc, Media { width: 1280.0, height: 800.0, dark: false }, &Typeface::fallback(), &dimensions).wanted;
             load(wanted, &mut images, &mut dimensions);
         }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = Self::next_id();
         let base = base.map_or_else(|| address.clone(), Into::into);
         Ok((Self { id, doc, address, base, home, password_fields, selects, images, dimensions, session: Default::default() }, late))
     }
@@ -1605,7 +1615,7 @@ fn run() -> Result<(), String> {
                 else if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
                     // A link to a place on the same page only scrolls
                     match link.strip_prefix('#').filter(|_| !home) {
-                        Some(name) => if let Some(place) = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(name) } { browser.tab_mut().entry_mut().scroll = place; },
+                        Some(name) => if let Some(place) = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(name) } { browser.jump_fragment(name, place); },
                         None => browser.link(&link),
                     }
                     dirty = true;

@@ -46,7 +46,7 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
         let shield_space = if w >= 340 { 70 } else { 0 };
         c.round_rect(180, 53, w - 192 - shield_space, 42, 18, if browser.editor.focused { 0x765573 } else { 0x49364c }, 255);
         let address_focused = browser.editor.focused && browser.form_edit.is_none();
-        let value = if address_focused { browser.editor.value() } else { browser.tab().entry().page.address.clone() };
+    let value = if address_focused { browser.editor.value() } else { browser.tab().entry().address().to_owned() };
         let max = (w - 216 - shield_space).max(10) as f32;
         let fits = |text: &str| font.measure(text, 17) <= max;
         let shown = if address_focused { tail(&value, fits) } else { address_line(&value, fits) };
