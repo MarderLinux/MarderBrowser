@@ -404,6 +404,17 @@ impl Browser {
         self.save_form_edit();
         if self.tab_mut().push_fragment(fragment, scroll) { self.notice.clear(); }
     }
+    /// Resolve against the document base before deciding whether a link stays on this page.
+    pub fn fragment_link(&self, href: &str) -> Option<String> {
+        let page = &self.tab().entry().page;
+        let target = Url::parse(&page.base).ok()?.join(href).ok()?;
+        let fragment = target.fragment()?.to_owned();
+        let mut target_document = target;
+        let mut current_document = https(&page.address).ok()?;
+        target_document.set_fragment(None);
+        current_document.set_fragment(None);
+        (target_document == current_document).then_some(fragment)
+    }
     pub fn history(&mut self, forward: bool) {
         self.leave_fields();
         let tab = self.tab_mut();
@@ -678,6 +689,17 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn fragment_links_resolve_against_the_document_base() {
+        let mut page = Page::new("<p>Text</p>", "https://example.org/wiki/page?q=1".into(), false).unwrap();
+        page.base = "https://example.org/wiki/".into();
+        let browser = Browser::new(page);
+        assert_eq!(browser.fragment_link("page?q=1#section").as_deref(), Some("section"));
+        assert_eq!(browser.fragment_link("https://example.org/wiki/page?q=1#").as_deref(), Some(""));
+        assert_eq!(browser.fragment_link("#section"), None);
+        assert_eq!(browser.fragment_link("page?q=2#section"), None);
+        assert_eq!(browser.fragment_link("https://other.example/wiki/page?q=1#section"), None);
+        assert_eq!(browser.fragment_link("page?q=1"), None);
+    }
     #[test] fn fragment_navigation_keeps_the_document_and_history() {
         let page = Page::new("<p id='part'>Text</p><form><input name=q></form>",
             "https://example.org/article".into(), false).unwrap();

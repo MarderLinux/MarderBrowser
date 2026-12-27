@@ -1613,9 +1613,13 @@ fn run() -> Result<(), String> {
             } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
                 else if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
-                    // A link to a place on the same page only scrolls
-                    match link.strip_prefix('#').filter(|_| !home) {
-                        Some(name) => if let Some(place) = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(name) } { browser.jump_fragment(name, place); },
+                    // Resolve links before checking whether they point into this document.
+                    match browser.fragment_link(&link) {
+                        Some(name) => {
+                            let place = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(&name) };
+                            let scroll = place.unwrap_or(browser.tab().entry().scroll);
+                            browser.jump_fragment(&name, scroll);
+                        },
                         None => browser.link(&link),
                     }
                     dirty = true;
