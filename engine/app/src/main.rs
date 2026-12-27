@@ -98,6 +98,16 @@ fn download_offer(response: &ureq::Response, url: &Url) -> Option<(String, Strin
     (response.status() < 300 && response_kind(response) == Shown::File)
         .then(|| (url.to_string(), downloads::filename(url)))
 }
+fn file_notice(url: &Url) -> String {
+    let address = escaped(url.as_str());
+    format!("<h1>Das ist eine Datei</h1><p>Zum Herunterladen mit der rechten Maustaste auf den Namen klicken:</p><p><a href=\"{address}\">{}</a></p>", escaped(&downloads::filename(url)))
+}
+fn offered_file_page(response: &ureq::Response, url: &Url) -> Result<Option<Page>, String> {
+    let Some(offer) = download_offer(response, url) else { return Ok(None); };
+    let mut page = Page::new(&file_notice(url), url.to_string(), false)?;
+    page.download_offer = Some(offer);
+    Ok(Some(page))
+}
 fn shown_as(kind: &str, attached: bool) -> Shown {
     match kind {
         _ if attached => Shown::File,
@@ -115,7 +125,7 @@ fn as_page(response: ureq::Response, url: &Url) -> Result<String, String> {
     let (shown, address, status) = (response_kind(&response), escaped(url.as_str()), response.status());
     if shown == Shown::Picture { return Ok(format!("<img src=\"{address}\">")); }
     if shown == Shown::File {
-        return Ok(format!("<h1>Das ist eine Datei</h1><p>Zum Herunterladen mit der rechten Maustaste auf den Namen klicken:</p><p><a href=\"{address}\">{}</a></p>", escaped(&downloads::filename(url))));
+        return Ok(file_notice(url));
     }
     let text = document_text(&read_body(response, marder_html::MAX_BYTES)?, Some(&header));
     if status >= 400 && text.trim().is_empty() { return Err(format!("The server answered with {status}")); }
@@ -305,15 +315,10 @@ fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) ->
     let mut address = address.to_owned();
     for hop in sent..4 {
         let (response, url) = open(&address, Want::Page, deadline)?;
-        let offer = download_offer(&response, &url);
+        if let Some(page) = offered_file_page(&response, &url)? { return Ok((page, None)); }
         let html = as_page(response, &url)?;
         remaining(deadline)?;
         address = url.to_string();
-        if let Some(offer) = offer {
-            let mut page = Page::new(&html, address, false)?;
-            page.download_offer = Some(offer);
-            return Ok((page, None));
-        }
         blocked::start(&url);
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();

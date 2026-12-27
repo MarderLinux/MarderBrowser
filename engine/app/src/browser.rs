@@ -778,6 +778,51 @@ mod tests {
         (tls, server_config)
     }
     #[cfg(windows)]
+    #[test] fn verified_https_file_response_opens_a_confirmation() {
+        use std::io::{BufRead, Write};
+        let (tls, server_config) = test_tls();
+        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).try_proxy_from_env(false)
+            .resolver(crate::resolve).redirects(0).timeout(Duration::from_secs(10)).build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let socket = loop {
+                if let Ok((socket, _)) = listener.accept() { break socket; }
+                assert!(Instant::now() < deadline, "No test connection");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let connection = ureq::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+            let mut stream = ureq::rustls::StreamOwned::new(connection, socket);
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GET /report.pdf HTTP/1.1");
+            loop { line.clear(); assert!(reader.read_line(&mut line).unwrap() > 0); if line == "\r\n" { break; } }
+            drop(reader);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").unwrap();
+            stream.flush().unwrap();
+        });
+        let url = Url::parse(&format!("https://localhost:{port}/report.pdf")).unwrap();
+        let response = agent.get(url.as_str()).call().unwrap();
+        let page = crate::offered_file_page(&response, &url).unwrap().unwrap();
+        assert_eq!(page.download_offer.as_ref().map(|p| p.1.as_str()), Some("report.pdf"));
+        drop(response);
+        server.join().unwrap();
+        let mut browser = Browser::new(Page::home());
+        browser.tab_mut().pending = Some(1);
+        browser.inflight = Some(Inflight { tab: 0, token: 1, address: url.into(), mode: Mode::Push,
+            deadline: Instant::now() + LOAD_TIMEOUT });
+        browser.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(page), go: None }).unwrap();
+        assert!(browser.poll());
+        assert_eq!(browser.download_prompt.as_ref().map(|p| p.1.as_str()), Some("report.pdf"));
+        browser.answer_download(false);
+        assert!(browser.download.is_none());
+    }
+    #[cfg(windows)]
     #[test] fn password_form_reaches_a_verified_local_https_server() {
         use std::io::{BufRead, Read, Write};
         let (tls, server_config) = test_tls();
