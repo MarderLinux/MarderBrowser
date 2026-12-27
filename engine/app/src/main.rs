@@ -1473,7 +1473,8 @@ fn run() -> Result<(), String> {
             continue;
         }
         if pressed_key(Key::Escape) {
-            if browser.editor.focused { browser.editor.clear(); browser.form_edit = None; browser.find_edit = false; dirty = true; } else { break; }
+            if browser.stop_loading() { dirty = true; }
+            else if browser.editor.focused { browser.editor.clear(); browser.form_edit = None; browser.find_edit = false; dirty = true; }
         } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Equal) || pressed_key(Key::NumPadPlus)) {
             scene.set_zoom(scene.zoom + 0.25); dirty = true;
         } else if ctrl && !browser.tab().entry().page.home && (pressed_key(Key::Minus) || pressed_key(Key::NumPadMinus)) {

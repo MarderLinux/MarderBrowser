@@ -33,15 +33,19 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
         c.text(font, (x + 9) as f32, 58.0, 22, label, if enabled { 0xffc46b } else { 0x887586 });
     }
     c.round_rect(136, 56, 34, 36, 12, 0x49364c, 255);
-    for dy in -9i32..=9 { for dx in -9i32..=9 {
+    if browser.loading() {
+        c.text(font, 145.0, 60.0, 23, "×", 0xffc46b);
+    } else {
+      for dy in -9i32..=9 { for dx in -9i32..=9 {
         let d = dx * dx + dy * dy;
         if (42..=75).contains(&d) && !(dx > 0 && dy < -3) {
             c.pixel(153 + dx, 74 + dy, 0xffc46b, 255);
         }
     }}
-    for row in 0..5 { for col in 0..=row {
+      for row in 0..5 { for col in 0..=row {
         c.pixel(155 + col, 65 + row, 0xffc46b, 255);
-    }}
+      }}
+    }
     if w > 200 {
         let shield_space = if w >= 340 { 70 } else { 0 };
         c.round_rect(180, 53, w - 192 - shield_space, 42, 18, if browser.editor.focused { 0x765573 } else { 0x49364c }, 255);
@@ -110,7 +114,7 @@ pub fn click(browser: &mut Browser, x: i32, y: i32, width: usize) -> bool {
         match x {
             56..=89 => browser.history(false),
             96..=129 => browser.history(true),
-            136..=169 => browser.reload(),
+            136..=169 => { if !browser.stop_loading() { browser.reload(); } },
             _ if width >= 340 && x >= width as i32 - 70 => browser.toggle_shield(),
             180.. => browser.focus(),
             _ => {}

@@ -29,12 +29,16 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 | Ctrl+T, Ctrl+W, Ctrl+Tab | Open, close and change tabs |
 | Alt+Left, Alt+Right | Back and forward |
 | F5, Ctrl+R | Load again |
+| Escape | Stop showing a pending page load, or leave the active field |
 | Ctrl+F | Search in the page, Enter goes on |
 | Ctrl+D | Add or remove a bookmark |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Zoom from 75 % to 200 % |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | Work in the page and in fields |
 
 A middle click opens a link in a new tab. Clicking a file link asks whether to download it. A right click also opens the download confirmation. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
+
+While a page is loading, the reload button becomes a stop button. Stopping
+discards the pending result. A request already sent may continue until its timeout.
 
 Downloads ask for confirmation. The toolbar shows the amount received and offers
 pause, resume and cancel. These controls are checked between reads, so a stalled

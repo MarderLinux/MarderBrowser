@@ -394,6 +394,7 @@ impl Browser {
     }
     pub fn close(&mut self, index: usize) {
         if self.tabs.len() <= 1 || index >= self.tabs.len() { return; }
+        if self.inflight.as_ref().is_some_and(|job| job.tab == self.tabs[index].id) { self.inflight = None; }
         if index == self.active { self.leave_fields(); }
         self.tabs.remove(index);
         if self.active > index { self.active -= 1; }
@@ -423,11 +424,23 @@ impl Browser {
         (target_document == current_document).then_some(fragment)
     }
     pub fn history(&mut self, forward: bool) {
+        self.stop_loading();
         self.leave_fields();
         let tab = self.tab_mut();
         if forward && tab.can_forward() { tab.index += 1; tab.pending = None; }
         else if !forward && tab.can_back() { tab.index -= 1; tab.pending = None; }
         self.notice.clear();
+    }
+    pub fn loading(&self) -> bool {
+        self.inflight.as_ref().is_some_and(|job| job.tab == self.tab().id && self.tab().pending == Some(job.token))
+    }
+    /// Discard the result of an outstanding request. Its worker still has a bounded timeout.
+    pub fn stop_loading(&mut self) -> bool {
+        if !self.loading() { return false; }
+        self.inflight = None;
+        self.tab_mut().pending = None;
+        self.notice = "Laden gestoppt".into();
+        true
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
         self.navigate_request(input, reload, None);
@@ -703,6 +716,24 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn stopping_a_load_ignores_its_late_result() {
+        let mut browser = Browser::new(Page::home());
+        browser.tab_mut().pending = Some(1);
+        browser.inflight = Some(Inflight { tab: 0, token: 1, address: "https://example.org/".into(),
+            mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
+        assert!(browser.loading());
+        assert!(browser.stop_loading());
+        assert!(!browser.loading());
+        assert!(browser.tab().pending.is_none());
+        browser.tab_mut().pending = Some(2);
+        browser.inflight = Some(Inflight { tab: 0, token: 2, address: "https://example.org/new".into(),
+            mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
+        browser.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()), go: None }).unwrap();
+        assert!(!browser.poll());
+        assert!(browser.loading());
+        assert_eq!(browser.tab().pending, Some(2));
+        assert_eq!(browser.tab().entry().address(), "marder:home");
+    }
     #[test] fn file_navigation_asks_before_replacing_the_page() {
         let mut browser = Browser::new(Page::home());
         browser.tab_mut().pending = Some(1);
