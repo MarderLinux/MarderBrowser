@@ -1,4 +1,4 @@
-use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Condvar, Mutex}};
 use url::Url;
 
 /// Letters that nobody sees, some of them turn the order of the others around.
@@ -27,21 +27,38 @@ const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
 pub struct Transfer {
     cancelled: AtomicBool,
     bytes: AtomicU64,
+    paused: Mutex<bool>,
+    wake: Condvar,
 }
 
 impl Transfer {
-    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Relaxed); }
+    pub fn cancel(&self) {
+        let _guard = self.paused.lock();
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.wake.notify_all();
+    }
     pub fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Relaxed) }
     pub fn bytes(&self) -> u64 { self.bytes.load(Ordering::Relaxed) }
+    pub fn paused(&self) -> bool { self.paused.lock().is_ok_and(|p| *p) }
+    pub fn toggle_pause(&self) {
+        if let Ok(mut paused) = self.paused.lock() {
+            if !self.cancelled() { *paused = !*paused; }
+            self.wake.notify_all();
+        }
+    }
+    fn ready(&self) -> bool {
+        let Ok(paused) = self.paused.lock() else { return false; };
+        self.wake.wait_while(paused, |p| *p && !self.cancelled()).is_ok() && !self.cancelled()
+    }
 }
 
 fn copy_file(mut input: impl Read, mut output: impl Write, transfer: &Transfer, limit: u64) -> Result<(), &'static str> {
     let mut buffer = [0; 64 * 1024];
     let mut written = transfer.bytes();
     loop {
-        if transfer.cancelled() { return Err("Download abgebrochen"); }
+        if !transfer.ready() { return Err("Download abgebrochen"); }
         let n = input.read(&mut buffer).map_err(|_| "Der Download wurde unterbrochen")?;
-        if transfer.cancelled() { return Err("Download abgebrochen"); }
+        if !transfer.ready() { return Err("Download abgebrochen"); }
         if n == 0 { return Ok(()); }
         written = written.checked_add(n as u64).filter(|n| *n <= limit).ok_or("Die Datei ist zu groß")?;
         output.write_all(&buffer[..n]).map_err(|_| "Die Datei konnte nicht gespeichert werden")?;
@@ -123,6 +140,27 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn paused_copies_wake_on_resume_and_cancel() {
+        use std::{sync::{mpsc, Arc}, time::Duration};
+        for cancel in [false, true] {
+            let transfer = Arc::new(Transfer::default());
+            transfer.toggle_pause();
+            let worker = transfer.clone();
+            let (done, result) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let mut output = Vec::new();
+                let copied = copy_file(&b"data"[..], &mut output, &worker, 4);
+                done.send((copied, output)).unwrap();
+            });
+            assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+            assert_eq!(transfer.bytes(), 0);
+            if cancel { transfer.cancel(); } else { transfer.toggle_pause(); }
+            let (copied, output) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            if cancel { assert_eq!(copied, Err("Download abgebrochen")); assert!(output.is_empty()); }
+            else { assert!(copied.is_ok()); assert_eq!(output, b"data"); }
+            thread.join().unwrap();
+        }
+    }
     #[test] fn resume_requires_a_strong_tag_and_the_exact_remaining_range() {
         assert!(strong_tag("\"version-1\""));
         for tag in ["", "W/\"version-1\"", "\"bad\nvalue\"", "plain"] { assert!(!strong_tag(tag)); }

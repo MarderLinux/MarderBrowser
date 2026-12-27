@@ -37,7 +37,8 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 A middle click opens a link in a new tab, a right click downloads it. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
 
 Downloads ask for confirmation. The toolbar shows the amount received and offers
-cancel. Cancellation is checked between reads, so a stalled connection can delay it.
+pause, resume and cancel. These controls are checked between reads, so a stalled
+connection can delay them.
 An interrupted download is retried once while the browser is running if the
 server supplies a length and a strong ETag. The remaining range and ETag must
 match. Failed or cancelled downloads are removed. Restarting the browser cannot

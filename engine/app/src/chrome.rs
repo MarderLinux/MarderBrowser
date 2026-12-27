@@ -75,8 +75,10 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
     }
     let download = browser.download_status();
     if download.is_some() {
-        c.round_rect(8, 96, 162, 16, 5, 0x59405a, 255);
-        c.text(font, 15.0, 96.0, 12, "Download abbrechen", 0xffc46b);
+        c.round_rect(8, 96, 78, 16, 5, 0x59405a, 255);
+        c.round_rect(92, 96, 78, 16, 5, 0x59405a, 255);
+        c.text(font, 15.0, 96.0, 12, if browser.download_paused() { "Weiter" } else { "Pause" }, 0xffc46b);
+        c.text(font, 99.0, 96.0, 12, "Abbrechen", 0xffc46b);
     }
     let message = if let Some(status) = &download { status.as_str() }
         else if !browser.notice.is_empty() { browser.notice.as_str() }
@@ -91,9 +93,9 @@ pub fn draw(c: &mut Canvas<'_>, browser: &Browser, font: &Typeface) {
 
 pub fn click(browser: &mut Browser, x: i32, y: i32, width: usize) -> bool {
     if y >= CHROME { return false; }
-    if (96..CHROME).contains(&y) && (8..170).contains(&x) && browser.download_status().is_some() {
-        browser.cancel_download();
-        return true;
+    if (96..CHROME).contains(&y) && browser.download_status().is_some() {
+        if (8..86).contains(&x) { browser.pause_download(); return true; }
+        if (92..170).contains(&x) { browser.cancel_download(); return true; }
     }
     if y < 36 {
         let tw = tab_width(width, browser.tabs.len());

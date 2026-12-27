@@ -314,7 +314,14 @@ impl Browser {
     pub fn download_status(&self) -> Option<String> {
         let (_, transfer) = self.download.as_ref()?;
         Some(if transfer.cancelled() { "Download wird abgebrochen …".into() }
+            else if transfer.paused() { format!("Download pausiert: {} KiB", transfer.bytes() / 1024) }
             else { format!("Download: {} KiB", transfer.bytes() / 1024) })
+    }
+    pub fn download_paused(&self) -> bool {
+        self.download.as_ref().is_some_and(|(_, transfer)| transfer.paused())
+    }
+    pub fn pause_download(&self) {
+        if let Some((_, transfer)) = &self.download { transfer.toggle_pause(); }
     }
     pub fn cancel_download(&self) {
         if let Some((_, transfer)) = &self.download { transfer.cancel(); }
@@ -932,6 +939,9 @@ mod tests {
         });
         assert!(browser.download_status().is_some());
         assert!(crate::chrome::click(&mut browser, 30, 103, 1000));
+        assert!(browser.download_paused());
+        assert!(browser.download_status().unwrap().contains("pausiert"));
+        assert!(crate::chrome::click(&mut browser, 110, 103, 1000));
         assert!(browser.download_status().unwrap().contains("abgebrochen"));
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
