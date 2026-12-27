@@ -210,6 +210,7 @@ fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Respons
         let own = page.is_none_or(|p| p.origin() == url.origin());
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let mut request = http_agent().get(url.as_str()).timeout(remaining(deadline)?.min(longest));
+        if matches!(want, Want::File) { request = request.set("Accept-Encoding", "identity"); }
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
         let response = match request.call() {

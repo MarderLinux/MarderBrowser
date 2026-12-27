@@ -38,7 +38,10 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 
 Downloads ask for confirmation. The toolbar shows the amount received and offers
 cancel. Cancellation is checked between reads, so a stalled connection can delay it.
-Interrupted downloads are removed and cannot yet be resumed.
+An interrupted download is retried once while the browser is running if the
+server supplies a length and a strong ETag. The remaining range and ETag must
+match. Failed or cancelled downloads are removed. Restarting the browser cannot
+resume a download yet.
 
 ## What works
 

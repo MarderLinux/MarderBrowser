@@ -652,8 +652,8 @@ mod tests {
     use std::time::Duration;
     #[cfg(windows)]
     #[allow(deprecated)]
-    #[test] fn password_form_reaches_a_verified_local_https_server() {
-        use std::{io::{BufRead, Read, Write}, process::Command};
+    fn test_tls() -> (ureq::rustls::ClientConfig, ureq::rustls::ServerConfig) {
+        use std::process::Command;
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tests/login-certificate.ps1")])
             .output().expect("Create an in-memory test certificate");
@@ -672,6 +672,12 @@ mod tests {
             .with_single_cert(vec![cert], key).unwrap();
         let tls = ureq::rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        (tls, server_config)
+    }
+    #[cfg(windows)]
+    #[test] fn password_form_reaches_a_verified_local_https_server() {
+        use std::io::{BufRead, Read, Write};
+        let (tls, server_config) = test_tls();
         let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).try_proxy_from_env(false)
             .resolver(crate::resolve).redirects(0).build();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -727,6 +733,50 @@ mod tests {
         let (result, _) = crate::post_page_using(target.as_str(), &body, &agent).unwrap();
         assert_eq!(result.title(), "Login accepted");
         assert_eq!(result.address, address);
+        server.join().unwrap();
+    }
+    #[cfg(windows)]
+    #[test] fn download_resume_checks_a_real_https_range_response() {
+        use std::io::{BufRead, Read, Write};
+        let (tls, config) = test_tls();
+        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).try_proxy_from_env(false)
+            .resolver(crate::resolve).redirects(0).build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let socket = loop {
+                if let Ok((socket, _)) = listener.accept() { break socket; }
+                assert!(Instant::now() < deadline, "No test connection");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let connection = ureq::rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = ureq::rustls::StreamOwned::new(connection, socket);
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GET /file HTTP/1.1");
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                headers.push(line.trim().to_ascii_lowercase());
+            }
+            assert!(headers.iter().any(|h| h == "range: bytes=5-"));
+            assert!(headers.iter().any(|h| h == "if-range: \"v1\""));
+            drop(reader);
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nETag: \"v1\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld").unwrap();
+            stream.flush().unwrap();
+        });
+        let url = Url::parse(&format!("https://localhost:{port}/file")).unwrap();
+        let response = crate::downloads::resume(&agent, &url, 5, 10, "\"v1\"").unwrap();
+        let mut body = String::new();
+        response.into_reader().read_to_string(&mut body).unwrap();
+        assert_eq!(body, "world");
         server.join().unwrap();
     }
     #[test] #[ignore = "Requires HTTPS access to example.org and a project-local test directory"]

@@ -37,7 +37,7 @@ impl Transfer {
 
 fn copy_file(mut input: impl Read, mut output: impl Write, transfer: &Transfer, limit: u64) -> Result<(), &'static str> {
     let mut buffer = [0; 64 * 1024];
-    let mut written = 0u64;
+    let mut written = transfer.bytes();
     loop {
         if transfer.cancelled() { return Err("Download abgebrochen"); }
         let n = input.read(&mut buffer).map_err(|_| "Der Download wurde unterbrochen")?;
@@ -47,6 +47,32 @@ fn copy_file(mut input: impl Read, mut output: impl Write, transfer: &Transfer, 
         output.write_all(&buffer[..n]).map_err(|_| "Die Datei konnte nicht gespeichert werden")?;
         transfer.bytes.store(written, Ordering::Relaxed);
     }
+}
+
+fn strong_tag(value: &str) -> bool {
+    value.len() >= 2 && value.starts_with('"') && value.ends_with('"') &&
+        value[1..value.len()-1].bytes().all(|b| b >= 0x21 && b != b'"' && b != 0x7f)
+}
+
+fn valid_range(range: &str, offset: u64, total: u64) -> bool {
+    offset > 0 && offset < total && range == format!("bytes {offset}-{}/{total}", total - 1)
+}
+
+pub(super) fn resume(agent: &ureq::Agent, url: &Url, offset: u64, total: u64, tag: &str) -> Result<ureq::Response, &'static str> {
+    if !strong_tag(tag) || offset == 0 || offset >= total { return Err("Der Download wurde unterbrochen"); }
+    let mut request = agent.get(url.as_str()).timeout(std::time::Duration::from_secs(3600))
+        .set("Accept-Encoding", "identity").set("Range", &format!("bytes={offset}-")).set("If-Range", tag);
+    if let Some(cookie) = crate::cookie_jar().lock().ok().and_then(|mut j| j.header(url)) {
+        request = request.set("Cookie", &cookie);
+    }
+    let response = request.call().map_err(|_| "Der Download wurde unterbrochen")?;
+    let identity = response.header("Content-Encoding").is_none_or(|v| v.eq_ignore_ascii_case("identity"));
+    if response.status() != 206 || response.header("ETag") != Some(tag) || !identity ||
+        !response.header("Content-Range").is_some_and(|r| valid_range(r, offset, total)) ||
+        response.header("Content-Length").is_some_and(|v| v.parse::<u64>().ok() != Some(total - offset)) {
+        return Err("Der Server kann den Download nicht fortsetzen");
+    }
+    Ok(response)
 }
 
 pub fn save(address: &str, name: &str, transfer: &Transfer) -> Result<String, String> {
@@ -61,12 +87,29 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
     if !folder.is_dir() { return Err("Der Ordner Downloads fehlt".into()); }
     let (response, from) = crate::open(url.as_str(), crate::Want::File, std::time::Instant::now() + std::time::Duration::from_secs(3600)).map_err(|_| "Der Server antwortet nicht")?;
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
+    if response.status() == 206 { return Err("Der Server hat nur einen Teil der Datei geschickt".into()); }
+    let identity = response.header("Content-Encoding").is_none_or(|v| v.eq_ignore_ascii_case("identity"));
+    let total = identity.then(|| response.header("Content-Length").and_then(|v| v.parse::<u64>().ok())).flatten();
+    if total.is_some_and(|n| n > MAX_FILE) { return Err("Die Datei ist zu groß".into()); }
+    let tag = response.header("ETag").filter(|v| strong_tag(v)).map(str::to_owned);
     let (path, part) = (folder.join(name), folder.join(format!("{name}.part")));
     let create = |path: &Path| fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_| "Die Datei gibt es schon");
     // The empty file keeps the name free until the download is complete
     create(&path)?;
     let mut file = match create(&part) { Ok(file) => file, Err(e) => { let _ = fs::remove_file(&path); return Err(e.into()); } };
-    let copied = copy_file(response.into_reader(), &mut file, transfer, MAX_FILE);
+    let copied = (|| {
+        let first = copy_file(response.into_reader(), &mut file, transfer, total.unwrap_or(MAX_FILE));
+        let offset = transfer.bytes();
+        let incomplete = total.is_some_and(|n| offset < n);
+        if first.is_ok() && !incomplete { return Ok(()); }
+        if transfer.cancelled() { return Err("Download abgebrochen"); }
+        if first.is_err_and(|e| e != "Der Download wurde unterbrochen") { return first; }
+        let (Some(total), Some(tag)) = (total, tag.as_deref()) else { return Err("Der Download wurde unterbrochen"); };
+        let response = resume(crate::http_agent(), &from, offset, total, tag)?;
+        copy_file(response.into_reader(), &mut file, transfer, total)?;
+        if transfer.bytes() != total { return Err("Der Download wurde unterbrochen"); }
+        Ok(())
+    })();
     drop(file);
     let done = match copied {
         Ok(()) if transfer.cancelled() => Err("Download abgebrochen"),
@@ -80,6 +123,31 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn resume_requires_a_strong_tag_and_the_exact_remaining_range() {
+        assert!(strong_tag("\"version-1\""));
+        for tag in ["", "W/\"version-1\"", "\"bad\nvalue\"", "plain"] { assert!(!strong_tag(tag)); }
+        assert!(valid_range("bytes 5-9/10", 5, 10));
+        for range in ["bytes 0-9/10", "bytes 5-8/10", "bytes 5-9/11", "bytes */10"] {
+            assert!(!valid_range(range, 5, 10));
+        }
+        assert!(!valid_range("bytes 0-9/10", 0, 10));
+    }
+    #[test] fn interrupted_copy_can_continue_at_the_recorded_offset() {
+        struct Interrupted;
+        impl Read for Interrupted {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection lost"))
+            }
+        }
+        let transfer = Transfer::default();
+        let mut output = Vec::new();
+        assert_eq!(copy_file((&b"hello"[..]).chain(Interrupted), &mut output, &transfer, 10),
+            Err("Der Download wurde unterbrochen"));
+        assert_eq!(transfer.bytes(), 5);
+        assert!(copy_file(&b"world"[..], &mut output, &transfer, 10).is_ok());
+        assert_eq!(output, b"helloworld");
+        assert_eq!(transfer.bytes(), 10);
+    }
     #[test] fn copying_reports_progress_and_enforces_the_limit() {
         let transfer = Transfer::default();
         let mut output = Vec::new();
