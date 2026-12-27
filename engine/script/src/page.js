@@ -6,7 +6,6 @@ const hide = (o, all) => { for (const k of Object.keys(all)) Object.defineProper
 const wraps = new Map();
 let upgrading = 0;
 
-// ---- events
 class Event {
   constructor(type, o = {}) { this.type = String(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed; this.defaultPrevented = false; this.target = null; this.currentTarget = null; this.timeStamp = clock; this.isTrusted = false; this.eventPhase = 0; this._stop = 0; }
   preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
@@ -60,7 +59,6 @@ class EventTarget {
 const inline = (n, type) => { const code = n instanceof Element && n.getAttribute('on' + type); if (!code) return null; try { return new Function('event', code); } catch (x) { report(x); return null; } };
 const report = x => { $log('error', x && x.stack ? String(x) + ' ' + x.stack : String(x)); };
 
-// ---- nodes
 const wrap = id => {
   if (id < 0) return null;
   let n = wraps.get(id);
@@ -270,12 +268,10 @@ kind('details', 'HTMLDetailsElement', { open: 'bool' }); kind('dialog', 'HTMLDia
 kind('slot', 'HTMLSlotElement', { name: 'text' }, { assignedNodes() { return list([]); }, assignedElements() { return list([]); } });
 for (const [t, n] of [['div', 'Div'], ['span', 'Span'], ['p', 'Paragraph'], ['ul', 'UList'], ['ol', 'OList'], ['li', 'LI'], ['table', 'Table'], ['tr', 'TableRow'], ['td th', 'TableCell'], ['tbody thead tfoot', 'TableSection'], ['h1 h2 h3 h4 h5 h6', 'Heading'], ['body', 'Body'], ['head', 'Head'], ['html', 'Html'], ['br', 'BR'], ['hr', 'HR'], ['pre', 'Pre'], ['title', 'Title'], ['picture', 'Picture'], ['source', 'Source'], ['fieldset', 'FieldSet'], ['optgroup', 'OptGroup'], ['progress', 'Progress'], ['object', 'Object'], ['base', 'Base']]) kind(t, 'HTML' + n + 'Element', n === 'Title' ? {} : n === 'Base' ? { href: 'url' } : n === 'Source' ? { src: 'url', srcset: 'text', type: 'text', media: 'text' } : {}, n === 'Title' ? { get text() { return this.textContent; }, set text(v) { this.textContent = v; } } : undefined);
 G.HTMLUnknownElement = class HTMLUnknownElement extends HTMLElement {};
-// Handlers that stand in the page
 for (const k of 'click dblclick change input submit load error focus blur keydown keyup keypress mouseover mouseout mouseenter mouseleave mousedown mouseup scroll resize touchstart touchend pointerdown pointerup toggle'.split(' ')) Object.defineProperty(HTMLElement.prototype, 'on' + k, {
   get() { const own = this['_on' + k]; if (own !== undefined) return own; const v = this.getAttribute('on' + k); if (!v) return null; let f = null; try { f = new Function('event', v); } catch (x) { report(x); } hide(this, { ['_on' + k]: f }); return f; },
   set(f) { hide(this, { ['_on' + k]: typeof f === 'function' ? f : null }); }, configurable: true });
 
-// ---- elements that pages define themselves
 const defined = new Map(), names = new Map(), done = new WeakSet(), waiting = new Map();
 const upgrade = n => {
   const c = defined.get(n.localName);
@@ -299,8 +295,7 @@ const detached = n => { if (n.nodeType === 1 && defined.size) for (const k of [n
 const changed = (n, k, old, v) => { if (!done.has(n) || typeof n.attributeChangedCallback !== 'function') return; const c = defined.get(n.localName); if (c && (c.observedAttributes || []).includes(k)) try { n.attributeChangedCallback(k, old, v, null); } catch (x) { report(x); } };
 G.customElements = { define(name, c, o) { if (o && o.extends) return; if (defined.has(name)) throw new DOMException(name + ' is already defined', 'NotSupportedError'); defined.set(name, c); names.set(c, name); for (const k of $find(document._, name, true) || []) connect(wrap(k)); const w = waiting.get(name); if (w) w.done(c); }, get(n) { return defined.get(n); }, getName(c) { return names.get(c) || null; }, upgrade: upgradeAll, whenDefined(n) { if (defined.has(n)) return Promise.resolve(defined.get(n)); let w = waiting.get(n); if (!w) { w = {}; w.promise = new Promise(r => { w.done = r; }); waiting.set(n, w); } return w.promise; } };
 
-// ---- the document
-let focused = null, ready = 'loading', title = null, jar = '';
+let focused = null, ready = 'loading', jar = '';
 class Document extends ParentNode {
   get documentElement() { return this.children[0] || null; } get head() { return this.querySelector('head'); } get body() { return this.querySelector('body'); }
   get title() { const t = this.querySelector('title'); return t ? t.textContent.trim() : ''; } set title(v) { let t = this.querySelector('title'); if (!t && this.head) this.head.appendChild(t = this.createElement('title')); if (t) t.textContent = v; }
@@ -328,7 +323,6 @@ const other = (html, title) => {
   return d;
 };
 
-// ---- addresses
 const resolve = v => { const u = $url(String(v), document.baseURI); return u.length ? u[0] : String(v); };
 class URLSearchParams {
   constructor(v = '') { hide(this, { _l: [], _u: null }); if (typeof v === 'string') { for (const p of v.replace(/^\?/, '').split('&')) if (p) { const i = p.indexOf('='), d = s => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch { return s; } }; this._l.push(i < 0 ? [d(p), ''] : [d(p.slice(0, i)), d(p.slice(i + 1))]); } } else if (v && v[Symbol.iterator]) for (const [a, b] of v) this._l.push([String(a), String(b)]); else if (v) for (const k of Object.keys(v)) this._l.push([k, String(v[k])]); }
@@ -336,7 +330,7 @@ class URLSearchParams {
   get(k) { const e = this._l.find(e => e[0] === String(k)); return e ? e[1] : null; } getAll(k) { return this._l.filter(e => e[0] === String(k)).map(e => e[1]); } has(k) { return this._l.some(e => e[0] === String(k)); }
   set(k, v) { const i = this._l.findIndex(e => e[0] === String(k)); if (i < 0) this._l.push([String(k), String(v)]); else { this._l[i][1] = String(v); this._l = this._l.filter((e, j) => j <= i || e[0] !== String(k)); } this._c(); } append(k, v) { this._l.push([String(k), String(v)]); this._c(); } delete(k) { this._l = this._l.filter(e => e[0] !== String(k)); this._c(); } sort() { this._l.sort((a, b) => a[0] < b[0] ? -1 : 1); }
   get size() { return this._l.length; } keys() { return this._l.map(e => e[0])[Symbol.iterator](); } values() { return this._l.map(e => e[1])[Symbol.iterator](); } entries() { return this._l.map(e => [...e])[Symbol.iterator](); } [Symbol.iterator]() { return this.entries(); } forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); }
-  toString() { const e = s => encodeURIComponent(s).replace(/%20/g, '+'); return this._l.map(([k, v]) => e(k) + '=' + e(v)).join('&'); }
+  toString() { const e = s => encodeURIComponent(s).replace(/%20/g, '+').replace(/[!'()~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()); return this._l.map(([k, v]) => e(k) + '=' + e(v)).join('&'); }
 }
 const parts = ['href', 'protocol', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password'];
 class URL {
@@ -351,22 +345,25 @@ parts.forEach((k, i) => Object.defineProperty(URL.prototype, k, { get() { return
 const location = {}; parts.slice(0, 8).concat('host').forEach(k => Object.defineProperty(location, k, { get() { return new URL($address())[k]; }, set(v) { if (k === 'href') $go(resolve(v)); else if (k === 'hash') $setAddress($setUrl($address(), 'hash', String(v))[0]); }, enumerable: true }));
 Object.assign(location, { assign(v) { $go(resolve(v)); }, replace(v) { $go(resolve(v)); }, reload() {}, toString() { return $address(); }, ancestorOrigins: [] });
 
-// ---- time
 let clock = 0, last = 0, limit = 5000; let timers = [];
 const start = Date.now();
 // What a click does besides its events
 const leave = (form, by) => {
-  if (String(form.method).toLowerCase() !== 'get') return;
+  const method = String(form.method || 'get').toLowerCase();
+  if (method === 'dialog') return;
   const to = new URL(form.action || location.href), data = new URLSearchParams();
   for (const [k, v] of new FormData(form)) if (typeof v === 'string') { const e = form.elements.find(e => e.name === k && /^(submit|button|image|reset)$/.test(e.type)); if (!e || e === by) data.append(k, v); }
+  if (method === 'post') return $post(to.href, data.toString());
   to.search = data.toString(); $go(to.href);
 };
+// Libraries can lay a property of their own over the one of an element, and only notice changes of the real one
+const put = (n, key, value) => { let p = Object.getPrototypeOf(n), d; while (p && !(d = Object.getOwnPropertyDescriptor(p, key))) p = Object.getPrototypeOf(p); if (d && d.set) d.set.call(n, value); else n[key] = value; };
 const send = (form, by) => { if (form.dispatchEvent(new events.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: by }))) leave(form, by); };
 const press = n => {
   if (n.disabled) return;
   const input = n.localName === 'input' ? n.type : '', box = input === 'checkbox' || input === 'radio', before = box && n.checked;
   const group = input === 'radio' && n.name ? (n.form || document).querySelectorAll('input').filter(e => e.type === 'radio' && e.name === n.name) : [n], were = group.map(e => e.checked);
-  if (box) { if (input === 'radio') for (const e of group) e.checked = e === n; else n.checked = !before; }
+  if (box) { if (input === 'radio') for (const e of group) put(e, 'checked', e === n); else put(n, 'checked', !before); }
   if (!n.dispatchEvent(new events.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0, detail: 1, clientX: 0, clientY: 0 }))) { if (box) group.forEach((e, i) => { e.checked = were[i]; }); return; }
   if (box && n.checked !== before) for (const t of ['input', 'change']) n.dispatchEvent(new Event(t, { bubbles: true }));
   const label = n.closest('label');
@@ -376,9 +373,21 @@ const press = n => {
   const link = n.closest('a[href]');
   if (link && !link.getAttribute('href').startsWith('javascript:')) $go(link.href);
 };
-G.$click = (id, fields) => {
+G.$click = (id, fields, enter) => {
   const n = wrap(id); limit = clock + 2000;
-  for (const [name, value] of fields) for (const f of document.querySelectorAll('input,textarea')) if (f.name === name && f.value !== value) { f.value = value; for (const t of ['input', 'change']) f.dispatchEvent(new Event(t, { bubbles: true })); }
+  for (const [field, value] of fields) {
+    const f = wrap(field);
+    if (f.value === value) continue;
+    put(f, 'value', value);
+    f.dispatchEvent(new events.InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+    f.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  if (enter) {
+    const key = t => n.dispatchEvent(new events.KeyboardEvent(t, { bubbles: true, cancelable: true, composed: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 }));
+    if (key('keydown') && key('keypress') && n.form) { const b = n.form.elements.find(e => /^(submit|image)$/.test(e.type)); if (b) press(b); else send(n.form, null); }
+    key('keyup');
+    return;
+  }
   for (const [t, kind] of [['pointerdown', 'PointerEvent'], ['mousedown', 'MouseEvent'], ['pointerup', 'PointerEvent'], ['mouseup', 'MouseEvent']]) n.dispatchEvent(new events[kind](t, { bubbles: true, cancelable: true, composed: true, button: 0, isPrimary: true, pointerId: 1, pointerType: 'mouse' }));
   press(n);
 };
@@ -389,7 +398,6 @@ const later = (call, ms, args, every) => { const id = ++last; timers.push({ id, 
 const stop = id => { timers = timers.filter(t => t.id !== id); };
 G.$ready = state => { ready = state; document.dispatchEvent(new Event('readystatechange')); if (state === 'interactive') document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); else { for (const i of document.images) i.dispatchEvent(new Event('load')); G.dispatchEvent(new Event('load')); if (typeof G.onload === 'function' && !(listeners.get(G) || {}).load) {} G.dispatchEvent(new events.PageTransitionEvent('pageshow', { persisted: false })); } };
 
-// ---- everything else that pages ask for
 const events = {}; for (const [n, b] of [['UIEvent'], ['MouseEvent', 'UIEvent'], ['PointerEvent', 'MouseEvent'], ['KeyboardEvent', 'UIEvent'], ['FocusEvent', 'UIEvent'], ['InputEvent', 'UIEvent'], ['TouchEvent', 'UIEvent'], ['WheelEvent', 'MouseEvent'], ['MessageEvent'], ['ErrorEvent'], ['StorageEvent'], ['PopStateEvent'], ['HashChangeEvent'], ['PageTransitionEvent'], ['ProgressEvent'], ['SubmitEvent'], ['AnimationEvent'], ['TransitionEvent'], ['ClipboardEvent'], ['DragEvent', 'MouseEvent'], ['PromiseRejectionEvent'], ['ToggleEvent']]) events[n] = more(n, b ? events[b] : Event);
 class DOMException extends Error { constructor(m = '', n = 'Error') { super(m); Object.defineProperty(this, 'name', { value: n, configurable: true }); } get code() { return 0; } }
 class Storage { constructor() { hide(this, { _m: new Map() }); } get length() { return this._m.size; } key(i) { return [...this._m.keys()][i] ?? null; } getItem(k) { return this._m.has(String(k)) ? this._m.get(String(k)) : null; } setItem(k, v) { this._m.set(String(k), String(v)); } removeItem(k) { this._m.delete(String(k)); } clear() { this._m.clear(); } }
@@ -426,7 +434,7 @@ hide(G, {
   history: { length: 1, state: null, scrollRestoration: 'auto', pushState(s, t, u) { this.state = s; if (u !== undefined && u !== null) $setAddress(resolve(u)); }, replaceState(s, t, u) { this.state = s; if (u !== undefined && u !== null) $setAddress(resolve(u)); }, back() {}, forward() {}, go() {} },
   screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {} } }, innerWidth: $size(0), innerHeight: $size(1), outerWidth: $size(0), outerHeight: $size(1), devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0, visualViewport: Object.assign(new EventTarget(), { width: $size(0), height: $size(1), scale: 1, offsetTop: 0, offsetLeft: 0 }),
   performance: Object.assign(new EventTarget(), { now: () => clock + 0.1, timeOrigin: start, timing: { navigationStart: start, fetchStart: start, domLoading: start, responseStart: start }, navigation: { type: 0 }, mark: () => ({}), measure: () => ({ duration: 0 }), clearMarks() {}, clearMeasures() {}, getEntriesByType: () => [], getEntriesByName: () => [], getEntries: () => [] }),
-  crypto: { getRandomValues(a) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 4294967296); return a; }, randomUUID: () => 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => (Math.random() * 16 | 0).toString(16)), subtle: undefined }, localStorage: store(), sessionStorage: store(), console: log, matchMedia: matcher,
+  crypto: { getRandomValues(a) { if (a.byteLength > 65536) throw new RangeError('Too many random numbers'); new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set($random(a.byteLength)); return a; }, randomUUID() { const b = $random(16); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; return b.map((v, i) => ([4, 6, 8, 10].includes(i) ? '-' : '') + v.toString(16).padStart(2, '0')).join(''); }, subtle: undefined }, localStorage: store(), sessionStorage: store(), console: log, matchMedia: matcher,
   getComputedStyle: n => new Proxy(new CSSStyleDeclaration(n), { get(t, k) { if (typeof k !== 'string') return undefined; if (k === 'getPropertyValue') return p => $computed(n._, p); if (k in t) return Reflect.get(t, k, t); return $computed(n._, dashed(k)); } }), getSelection: () => ({ rangeCount: 0, isCollapsed: true, type: 'None', anchorNode: null, removeAllRanges() {}, addRange() {}, getRangeAt() { return document.createRange(); }, toString: () => '' }),
   fetch: (u, o = {}) => new Promise((ok, no) => { const r = new Request(u, o); setTimeout(() => { if (r.signal.aborted) return no(r.signal.reason); const x = get(r.method, r.url); if (x) ok(new Response(x.body, { status: x.status, url: x.url, headers: { 'content-type': x.type } })); else no(new TypeError('NetworkError when attempting to fetch resource.')); }, 1); }),
   atob: s => { s = String(s).replace(/[\s=]/g, ''); let out = '', bits = 0, n = 0; for (const c of s) { const i = code.indexOf(c); if (i < 0) throw new DOMException('Not base64', 'InvalidCharacterError'); bits = bits << 6 | i; n += 6; if (n >= 8) { n -= 8; out += String.fromCharCode(bits >> n & 255); } } return out; }, btoa: s => { s = String(s); let out = ''; for (let i = 0; i < s.length; i += 3) { const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2); out += code[a >> 2] + code[(a & 3) << 4 | (b || 0) >> 4] + (i + 1 < s.length ? code[(b & 15) << 2 | (c || 0) >> 6] : '=') + (i + 2 < s.length ? code[c & 63] : '='); } return out; },

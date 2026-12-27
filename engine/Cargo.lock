@@ -1126,6 +1126,7 @@ name = "marder-script"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "getrandom 0.2.17",
  "marder-css",
  "marder-html",
  "url",

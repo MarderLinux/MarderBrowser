@@ -1,7 +1,7 @@
 //! A bounded HTML reader. It follows the rules for tags that may be left out and never fails on a broken page.
 
 mod entity;
-use entity::entities;
+use entity::{attribute_entities, entities};
 
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NODES: usize = 300_000;
@@ -34,6 +34,8 @@ pub struct ImageInfo {
 pub struct FormData {
     pub id: usize,
     pub action: String, pub method: String, pub name: String, pub value: String, pub kind: String,
+    /// The number that the scripts know it by
+    pub node: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +61,7 @@ impl Form {
         for (i, field) in self.fields.iter().enumerate() {
             if field.name.is_empty() { continue; }
             if field.kind == "submit" && submit != Some(i) { continue; }
-            let value = if matches!(field.kind.as_str(), "text" | "search") {
+            let value = if matches!(field.kind.as_str(), "text" | "search" | "textarea") {
                 edits.iter().find(|(index, _)| *index == i).map(|(_, v)| v.as_str()).unwrap_or(&field.value)
             } else { &field.value };
             if value.len() > 4096 || field.name.len() > 1024 { return None; }
@@ -70,13 +72,55 @@ impl Form {
     }
 }
 
+/// The chosen line of a list. It is sent, but cannot be changed yet.
+fn chosen(attrs: &[(String, String)], children: &[Node]) -> Option<FormData> {
+    fn all_text(nodes: &[Node]) -> String { nodes.iter().map(|n| match n { Node::Text(t) => t.clone(), Node::Element { children, .. } => all_text(children) }).collect() }
+    fn options<'a>(nodes: &'a [Node], out: &mut Vec<(&'a [(String, String)], &'a [Node])>) {
+        for node in nodes { if let Node::Element { tag, attrs, children, .. } = node { if tag == "option" { out.push((attrs, children)); } else { options(children, out); } } }
+    }
+    fn get<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> { attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()) }
+    let name = get(attrs, "name").filter(|n| !n.is_empty() && get(attrs, "disabled").is_none())?;
+    let mut all = Vec::new();
+    options(children, &mut all);
+    let (attrs, inside) = all.iter().find(|(a, _)| get(a, "selected").is_some()).or(if get(attrs, "multiple").is_some() { None } else { all.first() })?;
+    let value = get(attrs, "value").map_or_else(|| all_text(inside).split_whitespace().collect::<Vec<_>>().join(" "), str::to_owned);
+    Some(FormData { id: usize::MAX, action: String::new(), method: String::new(), name: name.to_owned(), value, kind: "hidden".into(), node: None })
+}
+
+/// Clicks a box. Of the round ones with the same name only one in a form is on.
+fn click_box(nodes: &mut [Node], id: usize) -> bool {
+    fn find(nodes: &[Node], id: usize, form: usize) -> Option<(usize, FormData)> {
+        nodes.iter().find_map(|node| {
+            let Node::Element { tag, control, children, .. } = node else { return None; };
+            if let Some(c) = control.as_ref().filter(|c| c.id == id && matches!(c.kind.as_str(), "checkbox" | "radio")) { return Some((form, c.clone())); }
+            find(children, id, if tag == "form" { control.as_ref().map_or(form, |c| c.id) } else { form })
+        })
+    }
+    fn change(nodes: &mut [Node], hit: &(usize, FormData), form: usize) {
+        for node in nodes {
+            let Node::Element { tag, control, attrs, children, .. } = node else { continue; };
+            if let Some(c) = control.as_ref() {
+                let on = attrs.iter().any(|(n, _)| n == "checked");
+                let radio = hit.1.kind == "radio";
+                if c.id == hit.1.id { if !on { attrs.push(("checked".into(), String::new())); } else if !radio { attrs.retain(|(n, _)| n != "checked"); } }
+                else if radio && c.kind == "radio" && form == hit.0 && !c.name.is_empty() && c.name == hit.1.name { attrs.retain(|(n, _)| n != "checked"); }
+            }
+            let inner = if tag == "form" { control.as_ref().map_or(form, |c| c.id) } else { form };
+            change(children, hit, inner);
+        }
+    }
+    let Some(hit) = find(nodes, id, usize::MAX) else { return false; };
+    change(nodes, &hit, usize::MAX);
+    true
+}
+
 impl Document {
     pub fn set_field_value(&mut self, id: usize, value: &str) -> bool {
         fn update(nodes: &mut [Node], id: usize, value: &str) -> bool {
             for node in nodes {
                 if let Node::Element { control, children, .. } = node {
                     if let Some(c) = control {
-                        if c.id == id && matches!(c.kind.as_str(), "text" | "search") {
+                        if c.id == id && matches!(c.kind.as_str(), "text" | "search" | "textarea") {
                             c.value = value.chars().take(2048).collect();
                             return true;
                         }
@@ -88,6 +132,9 @@ impl Document {
         }
         update(&mut self.children, id, value)
     }
+
+    /// Clicks a check box or a round one. False is for everything else.
+    pub fn click_box(&mut self, id: usize) -> bool { click_box(&mut self.children, id) }
 
     /// Opens or closes a part of the page that can be folded.
     pub fn toggle_details(&mut self, address: &str) -> bool {
@@ -106,16 +153,23 @@ impl Document {
         update(&mut self.children, address)
     }
 
+    /// The forms of the page. Fields outside of them are in a last one without a method.
     pub fn forms(&self) -> Vec<Form> {
         fn fields(nodes: &[Node], out: &mut Vec<FormData>) {
             for node in nodes {
                 if out.len() >= 128 { break; }
-                if let Node::Element { tag, control, children, .. } = node {
+                if let Node::Element { tag, control, attrs, children, .. } = node {
                     if tag == "form" { continue; }
+                    if tag == "select" { out.extend(chosen(attrs, children)); continue; }
+                    if let ("textarea", Some(c)) = (tag.as_str(), control) { if c.kind == "textarea" { out.push(c.clone()); } continue; }
                     if matches!(tag.as_str(), "input" | "button") {
                         if let Some(c) = control {
-                            if (!c.name.is_empty() || c.kind == "submit") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
+                            if (!c.name.is_empty() || c.kind != "hidden") && matches!(c.kind.as_str(), "text" | "search" | "hidden" | "submit") {
                                 out.push(c.clone());
+                            }
+                            let get = |name: &str| attrs.iter().find(|(n, _)| n == name);
+                            if !c.name.is_empty() && matches!(c.kind.as_str(), "checkbox" | "radio") && get("checked").is_some() {
+                                out.push(FormData { kind: "hidden".into(), value: if get("value").is_some() { c.value.clone() } else { "on".into() }, ..c.clone() });
                             }
                         }
                     }
@@ -139,6 +193,10 @@ impl Document {
         }
         let mut result = Vec::new();
         visit(&self.children, &mut result);
+        let mut loose = Vec::new();
+        fields(&self.children, &mut loose);
+        loose.retain(|f| matches!(f.kind.as_str(), "text" | "search" | "textarea"));
+        if !loose.is_empty() { result.push(Form { action: String::new(), method: String::new(), fields: loose }); }
         result
     }
 }
@@ -163,7 +221,7 @@ fn others(attrs: &str) -> Vec<(String, String)> {
     each_attribute(attrs, |name, value| {
         let name = name.to_ascii_lowercase();
         if !matches!(name.as_str(), "id" | "class" | "style" | "srcset" | "data-src" | "data-srcset") && !name.starts_with("on") && !(matches!(name.as_str(), "href" | "src") && value.len() > 300)
-            && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value).chars().take(256).collect())); }
+            && name.len() <= 64 && !out.iter().any(|(n, _)| *n == name) { out.push((name, attribute_entities(value).chars().take(256).collect())); }
         out.len() >= 32
     });
     out
@@ -171,7 +229,7 @@ fn others(attrs: &str) -> Vec<(String, String)> {
 
 fn attribute(attrs: &str, wanted: &str) -> Option<String> {
     let mut found = None;
-    each_attribute(attrs, |name, value| { let hit = name.eq_ignore_ascii_case(wanted); if hit { found = Some(entities(value)); } hit });
+    each_attribute(attrs, |name, value| { let hit = name.eq_ignore_ascii_case(wanted); if hit { found = Some(attribute_entities(value)); } hit });
     found
 }
 
@@ -211,7 +269,6 @@ fn end_implied(stack: &mut Vec<Frame>, tags: &[&str], limits: &[&str]) {
     }
 }
 
-/// Tags that end an open paragraph.
 fn ends_paragraph(tag: &str) -> bool {
     matches!(tag, "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "div" | "dl" | "dd" | "dt" | "fieldset" |
         "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "li" | "main" |
@@ -310,9 +367,8 @@ fn picture(attrs: &str) -> Option<String> {
 fn only_chosen(children: Vec<Node>, chosen: Option<usize>) -> Vec<Node> {
     fn lines(nodes: Vec<Node>, out: &mut Vec<Vec<Node>>) {
         for node in nodes {
-            if let Node::Element { tag, children, .. } = node {
-                if tag == "option" { out.push(children); } else { lines(children, out); }
-            }
+            if matches!(&node, Node::Element { tag, .. } if tag == "option") { out.push(vec![node]); }
+            else if let Node::Element { children, .. } = node { lines(children, out); }
         }
     }
     let mut all = Vec::new();
@@ -332,7 +388,6 @@ pub fn parse_whole(input: &str) -> Result<Document, Error> { read(input, true) }
 pub fn is_opaque(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "svg" | "iframe" | "template" | "noembed" | "noframes" | "canvas" | "audio" | "video" | "math")
 }
-/// Elements that have no content.
 pub fn is_void(tag: &str) -> bool {
     matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
 }
@@ -341,7 +396,7 @@ fn all_attributes(attrs: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     each_attribute(attrs, |name, value| {
         let name = name.to_ascii_lowercase();
-        if !out.iter().any(|(n, _)| *n == name) { out.push((name, entities(value))); }
+        if !out.iter().any(|(n, _)| *n == name) { out.push((name, attribute_entities(value))); }
         out.len() >= 256
     });
     out
@@ -447,7 +502,8 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
         }
         // What the page cannot show without scripts and other formats
         if whole && is_opaque(&tag) {
-            let end = if raw.ends_with('/') { Some(0) } else { find_end(rest, &tag) };
+            let end = if raw.ends_with('/') { Some(0) } else if endless.contains(&tag) { None } else { find_end(rest, &tag) };
+            if end.is_none() && !endless.contains(&tag) { endless.push(tag.clone()); }
             let text = &rest[..end.unwrap_or(if matches!(tag.as_str(), "script" | "style") { rest.len() } else { 0 })];
             stack.last_mut().unwrap().children.push(Node::Element { tag: tag.clone(), href: None, id: None, class: None, style: None, image: None, control: None,
                 attrs: all_attributes(attrs), children: if text.is_empty() { vec![] } else { vec![Node::Text(text.to_owned())] } });
@@ -514,17 +570,24 @@ fn read(input: &str, whole: bool) -> Result<Document, Error> {
             Some(FormData {
                 id: count,
                 action: attribute(attrs, "action").unwrap_or_default(),
-                method: attribute(attrs, "method").unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
+                method: attribute(attrs, "method").filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "get".into()).to_ascii_lowercase(),
                 name: attribute(attrs, "name").unwrap_or_default(),
                 value: attribute(attrs, "value").unwrap_or_default(),
+                node: attribute(attrs, "marder-node").and_then(|v| v.parse().ok()),
                 kind: if attribute(attrs, "disabled").is_some() { "disabled".into() } else {
-                    attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase()
+                    let kind = attribute(attrs, "type").unwrap_or_else(|| if tag == "button" { "submit".into() } else { "text".into() }).to_ascii_lowercase();
+                    // Fields for mail addresses, numbers and everything unknown are for text
+                    if tag != "input" || matches!(kind.as_str(), "text" | "search" | "password" | "hidden" | "submit" | "button" | "reset" | "checkbox" | "radio" | "file" | "image" | "range" | "color") { kind } else { "text".into() }
                 },
             })
         } else { None };
         if matches!(tag.as_str(), "title" | "textarea") {
             let end = find_end(rest, &tag);
             let text = entities(&rest[..end.unwrap_or(rest.len())]);
+            // The first line break is only there for the eye
+            let text = if tag == "textarea" { text.strip_prefix('\n').map(str::to_owned).unwrap_or(text) } else { text };
+            let control = (tag == "textarea").then(|| FormData { id: count, action: String::new(), method: String::new(), name: attribute(attrs, "name").unwrap_or_default(), value: text.clone(),
+                kind: if attribute(attrs, "disabled").is_some() { "disabled" } else { "textarea" }.into(), node: attribute(attrs, "marder-node").and_then(|v| v.parse().ok()) });
             rest = end.and_then(|i| rest[i..].find('>').map(|n| &rest[i + n + 1..])).unwrap_or("");
             stack.last_mut().unwrap().children.push(Node::Element { tag, href, id, class, style, image, control, attrs: if whole { all_attributes(attrs) } else { others(attrs) }, children: vec![Node::Text(text)] });
             continue;
@@ -605,6 +668,36 @@ mod tests {
         assert_eq!(forms[0].method, "get");
         assert_eq!(forms[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["q", "lang", "go"]);
     }
+    #[test] fn boxes_can_be_clicked() {
+        let mut page = parse("<form><input type=checkbox name=a><input type=radio name=r value=1 checked><input type=radio name=r value=2><textarea name=t>\nold</textarea></form><form><input type=radio name=r value=3 checked></form>").unwrap();
+        fn boxes(nodes: &[Node], out: &mut Vec<usize>) { for n in nodes { if let Node::Element { control, children, .. } = n { if let Some(c) = control { if matches!(c.kind.as_str(), "checkbox" | "radio") { out.push(c.id); } } boxes(children, out); } } }
+        let mut ids = Vec::new(); boxes(&page.children, &mut ids);
+        let query = |page: &Document, n: usize| page.forms()[n].get_query(&[], None).unwrap();
+        assert_eq!((query(&page, 0).as_str(), query(&page, 1).as_str()), ("r=1&t=old", "r=3"));
+        assert!(page.click_box(ids[0]) && page.click_box(ids[2]) && !page.click_box(9999));
+        assert_eq!((query(&page, 0).as_str(), query(&page, 1).as_str()), ("a=on&r=2&t=old", "r=3"));
+        assert!(page.click_box(ids[0]) && page.click_box(ids[2]));
+        assert_eq!(query(&page, 0), "r=2&t=old");
+        let field = page.forms()[0].fields.iter().find(|f| f.kind == "textarea").unwrap().id;
+        assert!(page.set_field_value(field, "new"));
+        assert_eq!(query(&page, 0), "r=2&t=new");
+    }
+    #[test] fn fields_outside_of_forms_are_found() {
+        let forms = parse("<input id=a marder-node=7><form method=''><input name=q></form><div><input type=email></div><button>x</button>").unwrap().forms();
+        assert_eq!(forms.iter().map(|f| (f.method.as_str(), f.fields.len())).collect::<Vec<_>>(), [("get", 1), ("", 2)]);
+        assert_eq!(forms[1].fields[0].node, Some(7));
+        assert_eq!(forms[1].get_query(&[], None), None);
+    }
+    #[test] fn forms_send_all_of_their_fields() {
+        let form = parse("<form><input type=email name=mail value=a@b><input type=checkbox name=yes checked><input type=checkbox name=no><input type=radio name=r value=2 checked>\
+            <select name=s><option value=1>One<option value=2 selected>Two</select><select name=t><option>First one<option>Second</select><textarea name=text>Some words</textarea><textarea name=off disabled>x</textarea><button>Go</button></form>").unwrap().forms().remove(0);
+        assert_eq!(form.get_query(&[(0, "c@d".into())], None).as_deref(), Some("mail=c%40d&yes=on&r=2&s=2&t=First+one&text=Some+words"));
+    }
+    #[test] fn many_drawings_without_an_end_are_fast_for_scripts() {
+        let start = std::time::Instant::now();
+        assert!(parse_whole(&"<svg>".repeat(100_000)).is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
     #[test] fn parses_links_and_entities() {
         let d = parse("<P>A &amp; B <a HREF='https://x/?a=1&amp;b=2'>go</a></P>").unwrap();
         let Node::Element { tag, children, .. } = &d.children[0] else { panic!() };
@@ -646,7 +739,7 @@ mod tests {
             ("<table><tr><td><table><tr><td>a</table>b<td>c</table>", "table(tr(td(table(tr(td(a)))b)td(c)))"),
             ("<div><table><tr><td>a</div>b</table>c</div>d", "div(table(tr(td(ab)))c)d"), ("<h1>a</h2>b", "h1(a)b"), ("<a href=x>a<a href=y>b", "a(a)a(b)"),
             ("<html><head><title>a<b></title><body>b</body></html>c", "html(head(title(a<b>))body(bc))"), ("a</br>b</p>c", "abr()bc"),
-            ("<select><option>a<option selected>b<option>c</select>d", "select(b)d"), ("<select><optgroup><option>a</select>", "select(a)"),
+            ("<select><option>a<option selected>b<option>c</select>d", "select(option(b))d"), ("<select><optgroup><option>a</select>", "select(option(a))"),
         ] { assert_eq!(short(html), want, "{html}"); }
     }
     #[test] fn text_and_hidden_parts() {

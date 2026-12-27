@@ -171,7 +171,8 @@ impl Compound {
                 Test::Nth(a, b, last, kind) => {
                     let side = if *last { &place.siblings[place.index + 1..] } else { &place.siblings[..place.index] };
                     let n = 1 + if *kind { side.iter().filter(|s| s.tag == e.tag).count() } else { side.len() } as i32;
-                    if *a == 0 { n == *b } else { (n - b) % a == 0 && (n - b) / a >= 0 }
+                    let far = i64::from(n) - i64::from(*b);
+                    if *a == 0 { far == 0 } else { far % i64::from(*a) == 0 && far / i64::from(*a) >= 0 }
                 }
                 Test::Attribute(key, kind, want) => match key.as_str() {
                     "id" => e.id.is_some_and(|v| compare(*kind, v, want)),

@@ -100,8 +100,10 @@ fn inside_of(parent: &str, head: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for own in split(head, Some(',')) {
         for outer in split(parent, Some(',')) {
-            if out.len() >= 256 { break; }
-            out.push(if own.contains('&') { own.replace('&', outer) } else { format!("{outer} {own}") });
+            // Longer ones are not read anyway, and every level could make them a thousand times longer
+            if out.len() >= 256 || own.len() + outer.len() > 1024 { continue; }
+            let one = if own.contains('&') { own.replace('&', outer) } else { format!("{outer} {own}") };
+            if one.len() <= 1024 { out.push(one); }
         }
     }
     out.join(",")
@@ -218,12 +220,12 @@ fn feature(text: &str, media: Media) -> Option<bool> {
             "hover" | "any-hover" => value == "hover",
             "pointer" | "any-pointer" => value == "fine",
             "min-resolution" | "-webkit-min-device-pixel-ratio" | "min-device-pixel-ratio" => value.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f32>().is_ok_and(|n| n <= 1.0),
-            "scripting" => value == "none",
+            "scripting" => value == "enabled",
             _ => return None,
         });
     }
     let parts: Vec<&str> = text.split(['<', '>', '=']).map(str::trim).filter(|p| !p.is_empty()).collect();
-    if parts.len() == 1 { return Some(matches!(text, "color" | "hover" | "pointer" | "width" | "height" | "grid" if text != "grid")); }
+    if parts.len() == 1 { return Some(matches!(text, "color" | "hover" | "pointer" | "width" | "height")); }
     let value = |p: &str| match p { "width" => Some(media.width), "height" => Some(media.height), _ => size(p) };
     let signs: Vec<&str> = text.split(|c| !matches!(c, '<' | '>' | '=')).filter(|s| !s.is_empty()).collect();
     if signs.len() + 1 != parts.len() || parts.len() > 3 { return None; }

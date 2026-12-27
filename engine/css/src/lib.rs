@@ -21,7 +21,6 @@ pub enum Display {
     /// Only the content is there, the box itself is not
     Contents,
 }
-/// The size of a background picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fit { Natural, Cover, Contain, Size(Option<Width>, Option<Width>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +43,6 @@ pub enum Float { None, Left, Right }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges { pub top: f32, pub right: f32, pub bottom: f32, pub left: f32 }
 
-/// The largest margin or padding.
 const MAX_SPACE: f32 = 512.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +61,6 @@ pub struct Style {
     pub text_align: TextAlign, pub underline: bool, pub italic: bool, pub uppercase: bool,
     /// Spaces and line breaks stay as they are
     pub preformatted: bool, pub nowrap: bool,
-    /// Inside of a list
     pub list: bool,
     pub radius: f32, pub float: Float, pub clear: bool,
     /// Widths of the borders when they are not the same on all sides: top, right, bottom, left
@@ -85,7 +82,6 @@ pub struct Style {
     pub inline: bool,
     /// The number of the text for `Stylesheet::text`, 0 when there is no `content`
     pub content: u16,
-    /// `z-index`
     pub level: i16,
     pub min_height: Option<f32>,
     /// The number of the background picture for `Stylesheet::picture`, 0 for none
@@ -168,7 +164,6 @@ impl Query {
 
 /// The declarations of a style attribute: name, value and whether it is important.
 pub fn style_parts(text: &str) -> Vec<(String, String, bool)> { declarations(text).into_iter().map(|d| (d.name, d.value, d.important)).collect() }
-/// Whether a media query fits the window.
 pub fn media_fits(query: &str, media: Media) -> bool { sheet::applies(query, media) }
 
 /// The rows of `grid-template-areas`, every name as a number.
@@ -276,7 +271,7 @@ impl Stylesheet {
                 let mut all = Scope { own: HashMap::new(), above: Some(above) };
                 for (_, d) in found {
                     // A variable that uses its own name means the one from above
-                    let value = if d.value.contains("var(") { substitute(&d.value, &all, 0) } else { None }.unwrap_or_else(|| d.value.clone());
+                    let value = if d.value.contains("var(") { substitute(&d.value, &all) } else { None }.unwrap_or_else(|| d.value.clone());
                     if all.own.len() < 8192 { all.own.insert(d.name.clone(), value); }
                 }
                 Rc::new(all)
@@ -342,7 +337,7 @@ impl Stylesheet {
             let variables = self.variables(path, &inline);
             matching.retain_mut(|(_, _, value)| {
                 if !value.contains("var(") { return true; }
-                match substitute(value, &variables, 0) { Some(v) => { *value = Cow::Owned(v); true } None => false }
+                match substitute(value, &variables) { Some(v) => { *value = Cow::Owned(v); true } None => false }
             });
         }
         let mut style = defaults(element.tag, parent);
@@ -374,7 +369,10 @@ impl Stylesheet {
 fn clear(color: u32, alpha: f32) -> u32 { color & 0xffffff | (((1.0 - alpha.clamp(0.0, 1.0)) * 255.0).round() as u32) << 24 }
 
 /// Puts the values of variables into a text.
-fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
+fn substitute(text: &str, variables: &Scope) -> Option<String> { expand(text, variables, 0, &mut 4096) }
+/// `steps` ends variables that use each other again and again.
+fn expand(text: &str, variables: &Scope, depth: usize, steps: &mut usize) -> Option<String> {
+    *steps = steps.checked_sub(1)?;
     if depth > 16 { return None; }
     let mut out = String::new();
     let mut rest = text;
@@ -385,8 +383,8 @@ fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
         let end = inside.bytes().position(|c| { if c == b'(' { open += 1; } else if c == b')' { open -= 1; } open == 0 })?;
         let (name, other) = match inside[..end].split_once(',') { Some((n, o)) => (n.trim(), Some(o)), None => (inside[..end].trim(), None) };
         let value = match variables.get(name) {
-            Some(v) if v != "initial" => substitute(v, variables, depth + 1).or_else(|| other.and_then(|o| substitute(o, variables, depth + 1))),
-            _ => other.and_then(|o| substitute(o, variables, depth + 1)),
+            Some(v) if v != "initial" => expand(v, variables, depth + 1, steps).or_else(|| other.and_then(|o| expand(o, variables, depth + 1, steps))),
+            _ => other.and_then(|o| expand(o, variables, depth + 1, steps)),
         }?;
         out.push_str(value.trim());
         if out.len() > 16_384 { return None; }
@@ -398,10 +396,10 @@ fn substitute(text: &str, variables: &Scope, depth: usize) -> Option<String> {
 
 /// Signs that something is there but not to be seen, for example text for screen readers.
 #[derive(Default)]
-struct Hidden { invisible: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool, blurred: bool, letters: bool }
+struct Hidden { invisible: bool, clear: bool, clipped: bool, cut: bool, small: [bool; 2], flat: bool, indented: bool, fixed: bool, moved: bool, blurred: bool, letters: bool }
 impl Hidden {
     fn is(&self, s: &Style) -> bool {
-        self.invisible || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
+        self.invisible || self.clear || self.clipped || (self.cut && (self.flat || self.indented || (self.small[0] && self.small[1])))
             // Menus wait beside the window until they are opened
             || (self.moved && (self.fixed || s.position == Position::Absolute))
             || s.offsets.iter().flatten().any(|n| *n < if self.fixed { -100.0 } else if s.position == Position::Absolute { -900.0 } else { f32::MIN })
@@ -762,7 +760,7 @@ impl Setter<'_> {
             "visibility" => self.hidden.invisible = matches!(v, "hidden" | "collapse"),
             "opacity" => if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
                 let n = if v.ends_with('%') { n / 100.0 } else { n };
-                self.hidden.invisible = n <= 0.01;
+                self.hidden.clear = n <= 0.01;
                 s.veil = 255 - ((255 - self.parent.veil) as f32 * n.clamp(0.0, 1.0)).round() as u8;
             },
             // Nothing is left of the edges, so it would only be a wrong spot of color
@@ -1035,6 +1033,18 @@ mod tests {
         let areas = sheet.areas(&p).unwrap();
         assert_eq!((p.column_count, areas.len(), areas[1][0]), (2, 2, b.grid_area));
         assert!(style("p{flex:1}", "p", "").flex_from_zero && !style("p{flex:1 1 auto}", "p", "").flex_from_zero && style("p{flex:1 0 0%}", "p", "").flex_from_zero);
+    }
+    #[test] fn hostile_styles_come_to_an_end() {
+        let start = std::time::Instant::now();
+        let mut nested = String::new();
+        for _ in 0..6 { nested.push_str(&format!("{}{{", "&".repeat(1000))); }
+        let names: Vec<char> = ('a'..='n').collect();
+        let mut chain: String = names.windows(2).map(|n| format!("--{}:{};", n[0], format!("var(--{})", n[1]).repeat(10))).collect();
+        chain.push_str("--n:;color:var(--a)");
+        Stylesheet::parse(&[format!("a{{{nested}top:0{}", "}".repeat(7)), format!("p{{{chain}}}")]);
+        let variables = Scope { own: names.windows(2).map(|n| (format!("--{}", n[0]), format!("var(--{})", n[1]).repeat(10))).chain([("--n".to_owned(), String::new())]).collect(), above: None };
+        assert_eq!(substitute("var(--a)", &variables), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
     #[test] fn invisible_things_are_left_out() {
         for css in ["position:absolute;width:1px;height:1px;overflow:hidden", "visibility:hidden", "opacity:0", "clip:rect(0 0 0 0)", "position:absolute;left:-9999px", "max-height:0;overflow:hidden", "display:none", "position:fixed;left:-300px", "position:fixed;transform:translateX(-100%)", "position:absolute;transform:translate3d(0,100%,0)", "position:absolute;right:-100%"] {

@@ -9,8 +9,8 @@ const MAX_HISTORY: usize = 16;
 
 fn search_address(input: &str) -> Option<Url> {
     let input = input.trim();
-    if input.is_empty() || input.len() > 2048 || input.contains(':') ||
-        (!input.chars().any(char::is_whitespace) && (input.contains('.') || input == "localhost")) {
+    if input.is_empty() || input.len() > 2048 || input.contains("://") ||
+        (!input.chars().any(char::is_whitespace) && (input.contains(['.', ':']) || input == "localhost")) {
         return None;
     }
     let mut url = Url::parse("https://duckduckgo.com/html/").unwrap();
@@ -35,30 +35,33 @@ fn form_target(base: &str, action: &str, method: &str, query: String) -> Option<
     Some((target, (method == "post").then_some(query)))
 }
 
-fn form_query(page: &Page, form: &marder_html::Form, index: usize,
-    passwords: &std::collections::HashMap<usize, String>, values: &std::collections::HashMap<usize, String>) -> Option<String> {
-    let submit_id = form.fields.get(index)?.id;
-    let mut encoded = form.clone();
-    encoded.method = "get".into();
-    encoded.fields.retain_mut(|f| {
-        if let Some(c) = page.checks.get(&f.id) {
-            if !c.checked { return false; }
-            f.kind = "hidden".into();
-            f.value = c.value.clone();
-        }
-        true
-    });
-    let submit = encoded.fields.iter().position(|f| f.id == submit_id);
-    let edits: Vec<_> = encoded.fields.iter().enumerate().filter(|(_, f)| !page.checks.contains_key(&f.id))
-        .filter_map(|(i, f)| passwords.get(&f.id).or_else(|| values.get(&f.id)).map(|v| (i, v.clone()))).collect();
-    encoded.get_query(&edits, submit)
-}
-
 pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
+impl Entry { fn new(page: Page) -> Self { Self { page: Arc::new(page), scroll: 0.0 } } }
+
+type Values = std::collections::HashMap<usize, String>;
+/// Gives what was typed to the same fields of the changed page. They are known by their form and their name,
+/// because the numbers are new.
+fn carry(old: &Page, new: &mut Page, values: &mut Values, passwords: &mut Values, edit: &mut Option<usize>) {
+    let (was, now) = (old.doc.forms(), new.doc.forms());
+    let place = |id: usize| -> Option<usize> {
+        let (n, i) = was.iter().enumerate().find_map(|(n, f)| Some((n, f.fields.iter().position(|c| c.id == id)?)))?;
+        let one = &was[n];
+        let two = if one.method.is_empty() { now.iter().find(|f| f.method.is_empty())? } else { now.get(n)? };
+        if one.action != two.action || one.method != two.method { return None; }
+        let field = &one.fields[i];
+        let before = one.fields[..i].iter().filter(|c| c.name == field.name).count();
+        let same = two.fields.iter().filter(|c| c.name == field.name).nth(before)?;
+        (same.kind == field.kind && old.password_fields.contains(&id) == new.password_fields.contains(&same.id)).then_some(same.id)
+    };
+    for map in [&mut *values, &mut *passwords] { *map = map.drain().filter_map(|(id, v)| Some((place(id)?, v))).collect(); }
+    *edit = edit.and_then(place);
+    for (id, value) in values.iter() { new.doc.set_field_value(*id, value); }
+    for (id, value) in passwords.iter() { new.doc.set_field_value(*id, &"•".repeat(value.chars().count())); }
+}
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
     fn new(id: u64, page: Page) -> Self {
-        Self { id, entries: vec![Entry { page: Arc::new(page), scroll: 0.0 }], index: 0, pending: None }
+        Self { id, entries: vec![Entry::new(page)], index: 0, pending: None }
     }
     pub fn entry(&self) -> &Entry { &self.entries[self.index] }
     pub fn entry_mut(&mut self) -> &mut Entry { &mut self.entries[self.index] }
@@ -68,7 +71,7 @@ impl Tab {
         // Only the page that is shown keeps its scripts
         if let Ok(mut session) = self.entry().page.session.lock() { *session = None; }
         self.entries.truncate(self.index + 1);
-        self.entries.push(Entry { page: Arc::new(page), scroll: 0.0 });
+        self.entries.push(Entry::new(page));
         if self.entries.len() > MAX_HISTORY { self.entries.remove(0); }
         self.index = self.entries.len() - 1;
     }
@@ -77,7 +80,7 @@ impl Tab {
 #[derive(Clone, Copy)]
 enum Mode { Push, Replace, Keep }
 /// Without a page nothing has changed
-struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page> }
+struct ResultMessage { tab: u64, token: u64, mode: Mode, page: Option<Page>, go: Option<(String, Option<String>)> }
 /// The page with the number `of` once more, now with all of its pictures
 struct Late { of: u64, page: Page }
 struct Inflight { tab: u64, token: u64, address: String, mode: Mode, deadline: Instant }
@@ -151,8 +154,7 @@ impl Editor {
 pub struct Browser {
     pub tabs: Vec<Tab>, pub active: usize, pub editor: Editor, pub notice: String,
     pub find_edit: bool,
-    pub form_edit: Option<usize>, form_values: std::collections::HashMap<usize, String>,
-    passwords: std::collections::HashMap<usize, String>,
+    pub form_edit: Option<usize>, form_values: Values, passwords: Values,
     pub download_prompt: Option<(String, String)>,
     download: Option<mpsc::Receiver<Result<String, String>>>,
     /// How often a part of a page was opened or closed
@@ -176,19 +178,19 @@ impl Browser {
         self.reload();
     }
     pub fn request_download(&mut self, href: &str) {
-        if self.download.is_some() { self.notice = "A download is already running".into(); return; }
-        let target = Url::parse(&self.tab().entry().page.address).ok().and_then(|u| u.join(href).ok());
+        if self.download.is_some() { self.notice = "Es läuft schon ein Download".into(); return; }
+        let target = Url::parse(&self.tab().entry().page.base).ok().and_then(|u| u.join(href).ok());
         let Some(target) = target.filter(|u| https(u.as_str()).is_ok()) else {
-            self.notice = "Only HTTPS downloads are supported".into(); return;
+            self.notice = "Nur Downloads mit HTTPS gehen".into(); return;
         };
         self.download_prompt = Some((target.to_string(), crate::downloads::filename(&target)));
     }
     pub fn answer_download(&mut self, accept: bool) {
         let Some((address, name)) = self.download_prompt.take() else { return; };
-        if !accept { self.notice = "Download cancelled".into(); return; }
+        if !accept { self.notice = "Download abgebrochen".into(); return; }
         let (sender, receiver) = mpsc::channel();
         self.download = Some(receiver);
-        self.notice = "Download in progress".into();
+        self.notice = "Download läuft".into();
         std::thread::spawn(move || { let _ = sender.send(crate::downloads::save(&address, &name)); });
     }
     pub fn bookmark(&mut self) {
@@ -202,27 +204,32 @@ impl Browser {
     pub fn new(page: Page) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
-            form_edit: None, find_edit: false, form_values: std::collections::HashMap::new(), passwords: std::collections::HashMap::new(), folds: 0,
+            form_edit: None, find_edit: false, form_values: Values::new(), passwords: Values::new(), folds: 0,
             next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel(),
             download_prompt: None, download: None }
+    }
+    /// Forgets what was typed into the page.
+    fn leave_fields(&mut self) {
+        self.editor.clear(); self.form_edit = None; self.find_edit = false;
+        self.form_values.clear(); self.passwords.clear();
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     pub fn select(&mut self, index: usize) {
-        if index < self.tabs.len() { self.active = index; self.editor.clear(); self.form_edit = None; self.find_edit = false; self.form_values.clear(); self.passwords.clear(); self.notice.clear(); }
+        if index < self.tabs.len() { self.active = index; self.leave_fields(); self.notice.clear(); }
     }
     pub fn new_tab(&mut self) {
-        if self.tabs.len() >= MAX_TABS { self.notice = "Maximum of eight tabs".into(); return; }
+        if self.tabs.len() >= MAX_TABS { self.notice = "Mehr als acht Tabs gehen nicht".into(); return; }
         self.tabs.push(Tab::new(self.next_id, Page::home())); self.next_id += 1;
         self.select(self.tabs.len() - 1);
         self.focus();
     }
     pub fn close(&mut self, index: usize) {
         if self.tabs.len() <= 1 || index >= self.tabs.len() { return; }
+        if index == self.active { self.leave_fields(); }
         self.tabs.remove(index);
         if self.active > index { self.active -= 1; }
         self.active = self.active.min(self.tabs.len() - 1);
-        self.editor.clear(); self.passwords.clear(); self.form_edit = None;
     }
     pub fn focus(&mut self) {
         self.find_edit = false;
@@ -232,11 +239,11 @@ impl Browser {
         self.editor.focus(&address);
     }
     pub fn history(&mut self, forward: bool) {
-        self.form_edit = None; self.form_values.clear(); self.passwords.clear(); self.editor.clear();
+        self.leave_fields();
         let tab = self.tab_mut();
         if forward && tab.can_forward() { tab.index += 1; tab.pending = None; }
         else if !forward && tab.can_back() { tab.index -= 1; tab.pending = None; }
-        self.editor.focused = false; self.notice.clear();
+        self.notice.clear();
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
         self.navigate_request(input, reload, None);
@@ -249,20 +256,21 @@ impl Browser {
             return;
         }
         if input == "marder:home" {
-            self.passwords.clear(); self.form_values.clear(); self.form_edit = None; self.editor.clear();
+            self.leave_fields();
             let tab = self.tab_mut();
-            if reload { tab.entries[tab.index] = Entry { page: Arc::new(Page::home()), scroll: 0.0 }; }
+            if reload { tab.entries[tab.index] = Entry::new(Page::home()); }
             else { tab.push(Page::home()); }
-            tab.pending = None; self.editor.focused = false; self.notice.clear(); return;
+            tab.pending = None; self.notice.clear(); return;
         }
-        if input.contains(':') && !input.contains("://") { self.notice = "Enter an HTTPS address".into(); return; }
+        let port = input.split_once(':').is_some_and(|(host, port)| (host.contains('.') || host == "localhost") && port.starts_with(|c: char| c.is_ascii_digit()));
+        if input.contains(':') && !input.contains("://") && !port { self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return; }
         let candidate = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
-        let Ok(url) = https(&candidate) else { self.notice = "Enter an HTTPS address".into(); return; };
+        let Ok(url) = https(&candidate) else { self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return; };
         if input.is_empty() || input.chars().any(char::is_whitespace) {
-            self.notice = "Enter an HTTPS address".into(); return;
+            self.notice = "Bitte eine Adresse mit HTTPS eingeben".into(); return;
         }
-        if self.inflight.is_some() { self.notice = "A previous request is still stopping".into(); return; }
-        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
+        if self.inflight.is_some() { self.notice = "Die letzte Anfrage läuft noch, bitte kurz warten".into(); return; }
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Es laufen noch zu viele Anfragen, bitte kurz warten".into(); return; };
         let id = self.tab().id;
         let token = self.next_token; self.next_token += 1;
         self.tab_mut().pending = Some(token);
@@ -270,8 +278,7 @@ impl Browser {
         let address = url.to_string();
         self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
             deadline: Instant::now() + LOAD_TIMEOUT });
-        self.form_edit = None; self.form_values.clear(); self.passwords.clear(); self.editor.clear();
-        self.editor.focused = false; self.notice.clear();
+        self.leave_fields(); self.notice.clear();
         let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
             let _slot = slot;
@@ -281,7 +288,7 @@ impl Browser {
             };
             let (page, mut later) = result.unwrap_or_else(|_| (Page::error(&address), None));
             let (mut of, mut had) = (page.id, page.images.clone());
-            let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page) });
+            let _ = sender.send(ResultMessage { tab: id, token, mode, page: Some(page), go: None });
             while let Some((page, next)) = later.take().and_then(|work| work.0(std::mem::take(&mut had))) {
                 let old = std::mem::replace(&mut of, page.id);
                 had = page.images.clone();
@@ -290,14 +297,14 @@ impl Browser {
             }
         });
     }
-    /// Gives a click to the scripts of the page.
-    fn click(&mut self, node: usize) {
+    fn click(&mut self, node: usize, enter: bool) {
         if self.inflight.is_some() { return; }
-        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Too many requests are still stopping".into(); return; };
+        if self.save_form_edit() { self.notice.clear(); }
+        let Some(slot) = WorkerSlot::acquire() else { self.notice = "Es laufen noch zu viele Anfragen, bitte kurz warten".into(); return; };
         let page = self.tab().entry().page.clone();
         // A page from the history has to be loaded again before it can do something
         let Some(session) = page.session.lock().ok().and_then(|mut s| s.take()) else { self.reload(); return; };
-        let fields = page.doc.forms().iter().flat_map(|f| &f.fields).filter_map(|f| Some((f.name.clone(), self.form_values.get(&f.id)?.clone()))).collect();
+        let fields = page.doc.forms().iter().flat_map(|f| &f.fields).filter_map(|f| Some((f.node?, self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id))?.clone()))).collect();
         let (tab, token) = (self.tab().id, self.next_token);
         self.next_token += 1;
         self.tab_mut().pending = Some(token);
@@ -306,8 +313,8 @@ impl Browser {
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let _slot = slot;
-            let (page, mode) = match crate::click_page(&page, session, node, fields) { Some((page, true)) => (Some(page), Mode::Push), Some((page, false)) => (Some(page), Mode::Keep), None => (None, Mode::Keep) };
-            let _ = sender.send(ResultMessage { tab, token, mode, page });
+            let (page, go) = match crate::click_page(&page, session, node, fields, enter) { crate::Clicked::Same => (None, None), crate::Clicked::Changed(page) => (Some(page), None), crate::Clicked::Go(to, body) => (None, Some((to, body))) };
+            let _ = sender.send(ResultMessage { tab, token, mode: Mode::Keep, page, go });
         });
     }
     pub fn reload(&mut self) {
@@ -318,19 +325,22 @@ impl Browser {
         if let Ok(html) = read_file(std::path::Path::new(&address)) {
             if let Ok(page) = Page::new(&html, address, false) {
                 let tab = self.tab_mut();
-                tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 };
+                tab.entries[tab.index] = Entry::new(page);
             }
-        } else { self.notice = "The file could not be reloaded".into(); }
+        } else { self.notice = "Die Datei ist nicht mehr lesbar".into(); }
     }
     /// Puts late pictures into their page, if it is still the same.
     fn take_late(&mut self) -> bool {
         let Ok(Late { of, mut page }) = self.late.1.try_recv() else { return false; };
-        if self.tab().entry().page.id == of && (self.password_edit() || !self.passwords.is_empty()) { return false; }
+        let typing = self.form_edit.is_some();
+        let shown = self.tab().entry().page.id == of;
         let Some(entry) = self.tabs.iter_mut().flat_map(|t| &mut t.entries).find(|e| e.page.id == of) else { return false; };
         // While the scripts work on a click, a new page is on its way
         let session = match entry.page.session.lock() { Ok(mut s) => s.take(), Err(_) => None };
-        let had = page.doc.forms().iter().any(|f| !f.fields.is_empty());
-        if had { for (id, value) in &self.form_values { page.restore_field(*id, value); } }
+        if shown {
+            carry(&entry.page, &mut page, &mut self.form_values, &mut self.passwords, &mut self.form_edit);
+            if self.form_edit.is_none() && typing { self.editor.clear(); }
+        }
         if page.session.lock().is_ok_and(|s| s.is_none()) { page.session = std::sync::Mutex::new(session); }
         entry.page = Arc::new(page);
         true
@@ -338,7 +348,7 @@ impl Browser {
     pub fn poll(&mut self) -> bool {
         if let Some(result) = self.download.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.download = None;
-            self.notice = match result { Ok(name) => format!("Saved to Downloads: {name}"), Err(error) => error };
+            self.notice = match result { Ok(name) => format!("Gespeichert in Downloads: {name}"), Err(error) => error };
             return true;
         }
         if self.inflight.is_none() && self.take_late() { return true; }
@@ -353,33 +363,52 @@ impl Browser {
                 let job = self.inflight.take().unwrap();
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
                 tab.pending = None;
-                if matches!(job.mode, Mode::Keep) { return true; }
+                if matches!(job.mode, Mode::Keep) {
+                    if self.tab().id == job.tab { self.notice = "Die Seite antwortet nicht, bitte noch einmal versuchen".into(); }
+                    return true;
+                }
                 let page = Page::error(&job.address);
                 match job.mode {
                     Mode::Push => tab.push(page),
-                    _ => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
+                    _ => tab.entries[tab.index] = Entry::new(page),
                 }
                 return true;
             }
         };
+        let (active, typing) = (self.tab().id == message.tab, self.form_edit.is_some());
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == message.tab && t.pending == Some(message.token)) else { return false; };
         tab.pending = None;
+        if let Some((address, body)) = message.go {
+            let was = self.active;
+            self.active = self.tabs.iter().position(|t| t.id == message.tab).unwrap_or(was);
+            self.navigate_request(&address, false, body);
+            self.active = was;
+            return true;
+        }
         let Some(mut page) = message.page else { return true; };
         match message.mode {
-            Mode::Push => { tab.push(page); if tab.id == self.tabs[self.active].id { self.form_values.clear(); } }
-            Mode::Replace => tab.entries[tab.index] = Entry { page: Arc::new(page), scroll: 0.0 },
+            Mode::Push => tab.push(page),
+            Mode::Replace => tab.entries[tab.index] = Entry::new(page),
             Mode::Keep => {
-                for (id, value) in &self.form_values { page.restore_field(*id, value); }
+                if active { carry(&tab.entry().page, &mut page, &mut self.form_values, &mut self.passwords, &mut self.form_edit); }
                 tab.entry_mut().page = Arc::new(page);
             }
+        }
+        if active {
+            // The fields of the page before are gone, an address that is being typed stays
+            if !matches!(message.mode, Mode::Keep) { self.form_values.clear(); self.passwords.clear(); self.form_edit = None; }
+            if typing && self.form_edit.is_none() { self.editor.clear(); }
         }
         true
     }
     pub fn link(&mut self, href: &str) {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
+            // Typed text goes back into the page first, or it would be lost
+            if self.form_edit.is_some_and(|edit| edit != id) { self.save_form_edit(); }
+            if Arc::get_mut(&mut self.tab_mut().entry_mut().page).is_some_and(|page| page.doc.click_box(id)) { self.folds = self.folds.wrapping_add(1 << 32); return; }
             self.form_control(id); return;
         }
-        if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node); return; }
+        if let Some(node) = href.strip_prefix("marder:click/").and_then(|v| v.parse().ok()) { self.click(node, false); return; }
         if href.starts_with("marder:details/") {
             if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
                 if page.doc.toggle_details(href) { self.folds = self.folds.wrapping_add(1 << 32); }
@@ -387,48 +416,25 @@ impl Browser {
             return;
         }
         if href == "marder:home" { self.navigate(href, false); return; }
-        let base = &self.tab().entry().page.address;
+        let base = &self.tab().entry().page.base;
         let target = Url::parse(base).ok().and_then(|u| u.join(href).ok()).map(|u| direct(&u))
             .unwrap_or_else(|| href.to_owned());
         if https(&target).is_ok() { self.navigate(&target, false); }
-        else { self.notice = "Only HTTPS links are supported".into(); }
+        else { self.notice = "Nur Links mit HTTPS gehen".into(); }
     }
     pub fn open_link_tab(&mut self, href: &str) {
         if self.tabs.len() >= MAX_TABS { return; }
-        let target = Url::parse(&self.tab().entry().page.address).ok().and_then(|u| u.join(href).ok());
-        let Some(target) = target.filter(|u| https(u.as_str()).is_ok()) else { return; };
+        if self.inflight.is_some() { self.notice = "Bitte warten, bis die Seite geladen ist".into(); return; }
+        let target = Url::parse(&self.tab().entry().page.base).ok().and_then(|u| u.join(href).ok()).map(|u| direct(&u));
+        let Some(target) = target.filter(|u| https(u).is_ok()) else { return; };
         self.new_tab();
-        self.navigate(target.as_str(), false);
+        self.navigate(&target, false);
     }
-    /// Changes whenever a field has another content.
     pub fn form_state(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
     }
     fn form_control(&mut self, id: usize) {
-        if self.tab().entry().page.checks.contains_key(&id) {
-            if self.form_edit.is_some() { self.save_form_edit(); }
-            let group = self.tab().entry().page.doc.forms().into_iter()
-                .find(|f| f.fields.iter().any(|c| c.id == id))
-                .map(|f| f.fields.into_iter().map(|c| c.id).collect::<Vec<_>>())
-                .unwrap_or_else(|| vec![id]);
-            let mut labels = Vec::new();
-            if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
-                let check = &page.checks[&id];
-                let (radio, name, checked) = (check.radio, check.name.clone(), check.checked);
-                for member in group {
-                    if let Some(c) = page.checks.get_mut(&member) {
-                        if member == id { c.checked = radio || !checked; }
-                        else if radio && !name.is_empty() && c.radio && c.name == name { c.checked = false; }
-                        let label = crate::check_label(c.radio, c.checked);
-                        page.doc.set_field_value(member, label);
-                        labels.push((member, label.into()));
-                    }
-                }
-            }
-            self.form_values.extend(labels);
-            return;
-        }
         if self.form_edit == Some(id) { return; }
         if self.form_edit.is_some() { self.save_form_edit(); }
         let forms = self.tab().entry().page.doc.forms();
@@ -436,7 +442,7 @@ impl Browser {
             f.fields.iter().position(|c| c.id == id).map(|i| (f, i))) else { return; };
         let field = &form.fields[index];
         match field.kind.as_str() {
-            "text" | "search" => {
+            "text" | "search" | "textarea" => {
                 self.find_edit = false;
                 let value = if self.tab().entry().page.password_fields.contains(&id) { self.passwords.get(&id).cloned().unwrap_or_default() }
                     else { self.form_values.get(&id).unwrap_or(&field.value).clone() };
@@ -445,20 +451,24 @@ impl Browser {
             }
             "submit" => {
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
-                    self.notice = "Password forms require HTTPS POST".into(); return;
+                    self.notice = "Das Formular würde das Passwort in die Adresse schreiben und wird nicht gesendet".into(); return;
                 }
+                let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
+                    self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id)).map(|v| (i, v.clone()))).collect();
                 if !matches!(form.method.as_str(), "get" | "post") {
-                    self.notice = "Unsupported form method".into(); return;
+                    self.notice = "Diese Art von Formular geht noch nicht".into(); return;
                 }
-                let page = self.tab().entry().page.as_ref();
-                let Some(query) = form_query(page, &form, index, &self.passwords, &self.form_values) else {
-                    self.notice = "Form is too large".into(); return;
+                let mut encoded = form.clone();
+                encoded.method = "get".into();
+                let Some(query) = encoded.get_query(&edits, Some(index)) else {
+                    self.notice = "Das Formular ist zu lang".into(); return;
                 };
-                let base = &self.tab().entry().page.address;
-                if let Some((target, body)) = form_target(base, &form.action, &form.method, query) {
+                let page = &self.tab().entry().page;
+                let action = if form.action.trim().is_empty() { page.address.clone() } else { Url::parse(&page.base).and_then(|u| u.join(&form.action)).map(Into::into).unwrap_or_default() };
+                if let Some((target, body)) = form_target(&page.address, &action, &form.method, query) {
                     self.navigate_request(target.as_str(), false, body);
                 }
-                else { self.notice = "Only same-origin HTTPS forms are supported".into(); }
+                else { self.notice = "Das Formular geht an einen anderen Server und wird nicht gesendet".into(); }
             }
             _ => {}
         }
@@ -474,11 +484,21 @@ impl Browser {
         if password { self.passwords.insert(id, value); self.folds = self.folds.wrapping_add(1 << 32); }
         else { self.form_values.insert(id, value); }
         self.editor.clear();
-        self.notice = "Field saved. Select the submit button to continue.".into();
+        self.notice = "Eingabe übernommen".into();
         true
     }
     pub fn enter_form(&mut self) -> bool {
         let Some(id) = self.form_edit else { return false; };
+        let page = self.tab().entry().page.clone();
+        let field = page.doc.forms().iter().flat_map(|f| &f.fields).find(|c| c.id == id).cloned();
+        // Enter does not send a form from a large field
+        if field.as_ref().is_some_and(|c| c.kind == "textarea") { drop(page); self.save_form_edit(); return true; }
+        let node = field.and_then(|c| c.node);
+        if let Some(node) = node.filter(|_| page.session.lock().is_ok_and(|s| s.is_some())) {
+            drop(page);
+            self.click(node, true);
+            return true;
+        }
         let submit = self.tab().entry().page.doc.forms().iter()
             .find(|f| f.fields.iter().any(|c| c.id == id))
             .and_then(|f| f.fields.iter().find(|c| c.kind == "submit")).map(|c| c.id);
@@ -491,21 +511,24 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn checks_toggle_and_only_selected_values_are_sent() {
-        let page = Page::new("<form><input type=checkbox name=news checked><input type=checkbox name=updates value=yes><input type=radio name=color value=red checked><input type=radio name=color value=blue><button name=go value=ok>Go</button></form>",
-            "https://example.org/".into(), false).unwrap();
-        let fields = page.doc.forms()[0].fields.clone();
-        let mut b = Browser::new(page);
-        b.form_control(fields[0].id);
-        b.form_control(fields[1].id);
-        b.form_control(fields[3].id);
-        let page = b.tab().entry().page.as_ref();
-        let form = &page.doc.forms()[0];
-        assert_eq!(form_query(page, form, 4, &b.passwords, &b.form_values).as_deref(),
-            Some("updates=yes&color=blue&go=ok"));
-        assert!(!page.checks[&fields[0].id].checked);
-        assert!(!page.checks[&fields[2].id].checked);
-        assert!(page.checks[&fields[3].id].checked);
+    #[test] fn typed_text_follows_its_field_and_never_another_one() {
+        let page = |html: &str| Page::new(html, "https://example.org/".into(), false).unwrap();
+        let old = page("<form method=post action=/a><input name=u><input type=password name=p><button>Go</button></form>");
+        let fields = old.doc.forms().remove(0).fields;
+        let typed = || (Values::from([(fields[0].id, "me".to_owned())]), Values::from([(fields[1].id, "secret".to_owned())]), Some(fields[1].id));
+        // New elements before the form give every field another number
+        let mut new = page("<button>x</button><p><button>y</button><form method=post action=/a><input name=new><input name=u><input type=password name=p><button>Go</button></form>");
+        let (mut values, mut passwords, mut edit) = typed();
+        carry(&old, &mut new, &mut values, &mut passwords, &mut edit);
+        let now = new.doc.forms().remove(0).fields;
+        assert_eq!((now[1].value.as_str(), now[2].value.as_str(), now[0].value.as_str()), ("me", "••••••", ""));
+        assert_eq!((passwords.get(&now[2].id).map(String::as_str), edit), (Some("secret"), Some(now[2].id)));
+        // Another form, and a field that is no longer for passwords
+        for html in ["<form method=post action=/b><input name=u><input type=password name=p></form>", "<form method=post action=/a><input name=x><input name=p></form>"] {
+            let (mut values, mut passwords, mut edit) = typed();
+            carry(&old, &mut page(html), &mut values, &mut passwords, &mut edit);
+            assert!(values.is_empty() && passwords.is_empty() && edit.is_none(), "{html}");
+        }
     }
     #[test] fn password_edits_are_masked_and_only_postable() {
         let page = Page::new("<form method=post action='/login'><input type=password name=p value=ignored><button>Go</button></form>",
@@ -529,7 +552,7 @@ mod tests {
             "https://example.org/".into(), false).unwrap();
         let submit = page.doc.forms()[0].fields[1].id;
         let mut b = Browser::new(page); b.form_control(submit);
-        assert!(b.inflight.is_none()); assert!(b.notice.contains("POST"));
+        assert!(b.inflight.is_none()); assert!(b.notice.contains("Passwort"));
     }
     #[test] fn posts_keep_fields_out_of_addresses_and_reject_other_origins() {
         let (url, body) = form_target("https://example.org/a", "/submit", "post", "q=a+b".into()).unwrap();
@@ -562,7 +585,7 @@ mod tests {
         assert_eq!(b.form_values.get(&fields[0].id).map(String::as_str), Some("hello"));
         b.form_control(fields[1].id);
         assert!(b.inflight.is_none());
-        assert!(b.notice.contains("same-origin"));
+        assert!(b.notice.contains("anderen Server"));
     }
     #[test] fn searches_encode_queries_and_preserve_addresses() {
         let url = search_address("Marder & Wald").unwrap();
@@ -589,7 +612,7 @@ mod tests {
     }
     #[test] fn stale_results_do_not_replace_a_tab() {
         let mut b = Browser::new(Page::home());
-        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Some(Page::home()) }).unwrap();
+        b.sender.send(ResultMessage { tab: 0, token: 999, mode: Mode::Replace, page: Some(Page::home()), go: None }).unwrap();
         assert!(!b.poll()); assert_eq!(b.tab().entry().page.address, "marder:home");
     }
     #[test] fn home_navigation_truncates_forward_history() {
@@ -613,12 +636,21 @@ mod tests {
         assert!(b.inflight.is_none());
         assert!(!b.poll());
     }
+    #[test] fn a_click_without_an_answer_keeps_the_page_and_says_so() {
+        let mut b = Browser::new(Page::home());
+        b.tab_mut().pending = Some(7);
+        b.inflight = Some(Inflight { tab: 0, token: 7, address: "https://example.org/".into(),
+            mode: Mode::Keep, deadline: Instant::now() - std::time::Duration::from_secs(1) });
+        assert!(b.poll());
+        assert!(b.notice.contains("antwortet nicht") && b.inflight.is_none());
+        assert_eq!(b.tab().entry().page.address, "marder:home");
+    }
     #[test] fn late_result_does_not_cancel_a_new_request() {
         let mut b = Browser::new(Page::home());
         b.tab_mut().pending = Some(2);
         b.inflight = Some(Inflight { tab: 0, token: 2, address: "https://example.org/".into(),
             mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
-        b.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()) }).unwrap();
+        b.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(Page::home()), go: None }).unwrap();
         assert!(!b.poll());
         assert_eq!(b.inflight.as_ref().unwrap().token, 2);
         assert_eq!(b.tab().pending, Some(2));
