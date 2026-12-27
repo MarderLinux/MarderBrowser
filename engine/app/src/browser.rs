@@ -377,7 +377,14 @@ impl Browser {
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
     pub fn select(&mut self, index: usize) {
-        if index < self.tabs.len() { self.active = index; self.leave_fields(); self.notice.clear(); }
+        if index < self.tabs.len() {
+            self.active = index; self.leave_fields(); self.notice.clear();
+            if self.download.is_none() {
+                if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
+                    if let Some(offer) = page.download_offer.take() { self.download_prompt = Some(offer); }
+                }
+            }
+        }
     }
     pub fn new_tab(&mut self) {
         if self.tabs.len() >= MAX_TABS { self.notice = "Mehr als acht Tabs gehen nicht".into(); return; }
@@ -563,6 +570,13 @@ impl Browser {
             return true;
         }
         let Some(mut page) = message.page else { return true; };
+        if active {
+            if let Some(offer) = page.download_offer.take() {
+                if self.download.is_some() { self.notice = "Es läuft schon ein Download".into(); }
+                else { self.download_prompt = Some(offer); }
+                return true;
+            }
+        }
         match message.mode {
             Mode::Push => tab.push(page),
             Mode::Replace => tab.entries[tab.index] = Entry::new(page),
@@ -689,6 +703,20 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn file_navigation_asks_before_replacing_the_page() {
+        let mut browser = Browser::new(Page::home());
+        browser.tab_mut().pending = Some(1);
+        browser.inflight = Some(Inflight { tab: 0, token: 1, address: "https://example.org/file.pdf".into(),
+            mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
+        let mut file = Page::new("<p>File</p>", "https://example.org/file.pdf".into(), false).unwrap();
+        file.download_offer = Some((file.address.clone(), "file.pdf".into()));
+        browser.sender.send(ResultMessage { tab: 0, token: 1, mode: Mode::Push, page: Some(file), go: None }).unwrap();
+        assert!(browser.poll());
+        assert_eq!(browser.tab().entry().address(), "marder:home");
+        assert_eq!(browser.download_prompt.as_ref().map(|p| p.1.as_str()), Some("file.pdf"));
+        browser.answer_download(false);
+        assert!(browser.download.is_none());
+    }
     #[test] fn fragment_links_resolve_against_the_document_base() {
         let mut page = Page::new("<p>Text</p>", "https://example.org/wiki/page?q=1".into(), false).unwrap();
         page.base = "https://example.org/wiki/".into();

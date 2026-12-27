@@ -89,6 +89,15 @@ fn escaped(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Shown { Html, Text, Picture, File }
+fn response_kind(response: &ureq::Response) -> Shown {
+    let kind = response.header("Content-Type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let attached = response.header("Content-Disposition").is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"));
+    shown_as(&kind, attached)
+}
+fn download_offer(response: &ureq::Response, url: &Url) -> Option<(String, String)> {
+    (response.status() < 300 && response_kind(response) == Shown::File)
+        .then(|| (url.to_string(), downloads::filename(url)))
+}
 fn shown_as(kind: &str, attached: bool) -> Shown {
     match kind {
         _ if attached => Shown::File,
@@ -103,9 +112,7 @@ fn shown_as(kind: &str, attached: bool) -> Shown {
 /// The answer of a server as a page. Only HTML may bring scripts.
 fn as_page(response: ureq::Response, url: &Url) -> Result<String, String> {
     let header = response.header("Content-Type").unwrap_or("").to_owned();
-    let kind = header.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    let attached = response.header("Content-Disposition").is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"));
-    let (shown, address, status) = (shown_as(&kind, attached), escaped(url.as_str()), response.status());
+    let (shown, address, status) = (response_kind(&response), escaped(url.as_str()), response.status());
     if shown == Shown::Picture { return Ok(format!("<img src=\"{address}\">")); }
     if shown == Shown::File {
         return Ok(format!("<h1>Das ist eine Datei</h1><p>Zum Herunterladen mit der rechten Maustaste auf den Namen klicken:</p><p><a href=\"{address}\">{}</a></p>", escaped(&downloads::filename(url))));
@@ -298,9 +305,15 @@ fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) ->
     let mut address = address.to_owned();
     for hop in sent..4 {
         let (response, url) = open(&address, Want::Page, deadline)?;
+        let offer = download_offer(&response, &url);
         let html = as_page(response, &url)?;
         remaining(deadline)?;
         address = url.to_string();
+        if let Some(offer) = offer {
+            let mut page = Page::new(&html, address, false)?;
+            page.download_offer = Some(offer);
+            return Ok((page, None));
+        }
         blocked::start(&url);
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
@@ -609,6 +622,7 @@ struct Page {
     doc: Document, address: String, base: String, home: bool,
     password_fields: std::collections::HashSet<usize>,
     selects: HashMap<usize, Select>,
+    download_offer: Option<(String, String)>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
@@ -715,7 +729,7 @@ impl Page {
     fn fragment(&self, address: String) -> Self {
         let session = self.session.lock().ok().and_then(|mut s| s.take());
         Self { id: Self::next_id(), doc: self.doc.clone(), address, base: self.base.clone(), home: self.home,
-            password_fields: self.password_fields.clone(), selects: self.selects.clone(), images: self.images.clone(),
+            password_fields: self.password_fields.clone(), selects: self.selects.clone(), download_offer: None, images: self.images.clone(),
             dimensions: self.dimensions.clone(), session: std::sync::Mutex::new(session) }
     }
     fn new(html: &str, address: String, home: bool) -> Result<Self, String> {
@@ -781,7 +795,7 @@ impl Page {
         }
         let id = Self::next_id();
         let base = base.map_or_else(|| address.clone(), Into::into);
-        Ok((Self { id, doc, address, base, home, password_fields, selects, images, dimensions, session: Default::default() }, late))
+        Ok((Self { id, doc, address, base, home, password_fields, selects, download_offer: None, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self {
         Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
@@ -1639,6 +1653,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn only_successful_file_responses_offer_downloads() {
+        let url = Url::parse("https://example.org/report.pdf").unwrap();
+        for (raw, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\n\r\n", true),
+            ("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n", false),
+            ("HTTP/1.1 404 Not Found\r\nContent-Type: application/pdf\r\n\r\n", false),
+        ] {
+            let response: ureq::Response = raw.parse().unwrap();
+            assert_eq!(download_offer(&response, &url).is_some(), expected);
+        }
+    }
     #[test] fn download_buttons_only_accept_clicks_inside_their_row() {
         let (x, y, width) = super::download_rect(1000, 720);
         assert_eq!(super::download_button(1000, 720, (x + 20) as f32, (y + 95) as f32), Some(true));
