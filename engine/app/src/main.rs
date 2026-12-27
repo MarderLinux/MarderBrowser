@@ -3,7 +3,7 @@ use image::ImageReader;
 use marder_html::{Document, Node, StyleSource};
 use marder_view::{layout_page, layout_with_images, Canvas, Family, ImageRun, Layout, Media, Typeface};
 use minifb::{CursorStyle, InputCallback, Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
-use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write}, path::Path, rc::Rc, time::{Duration, Instant}};
+use std::{cell::RefCell, collections::HashMap, env, fs, io::{self, Read, Write}, path::Path, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use url::Url;
 
 mod blocked;
@@ -227,12 +227,19 @@ fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Respons
     open_with_file_agent(input, want, deadline, None)
 }
 fn open_with_file_agent(input: &str, want: Want<'_>, deadline: Instant, files: Option<&ureq::Agent>) -> Result<(ureq::Response, Url), String> {
+    open_until(input, want, deadline, files, None)
+}
+fn not_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) { Err("Laden gestoppt".into()) } else { Ok(()) }
+}
+fn open_until(input: &str, want: Want<'_>, deadline: Instant, files: Option<&ureq::Agent>, cancel: Option<&AtomicBool>) -> Result<(ureq::Response, Url), String> {
     let page = match want { Want::Page | Want::File => None, Want::Part(p) | Want::Data(p) => Some(p) };
     let data = matches!(want, Want::Data(_));
     let longest = match want { Want::File => Duration::MAX, Want::Page => LOAD_TIMEOUT, _ => Duration::from_secs(5) };
     let jar = cookie_jar();
     let mut url = https(input)?;
     for _ in 0..6 {
+        not_cancelled(cancel)?;
         if page.is_some_and(|p| blocked::denies(&url, p)) { return Err("Resource blocked".into()); }
         let own = page.is_none_or(|p| p.origin() == url.origin());
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
@@ -248,6 +255,7 @@ fn open_with_file_agent(input: &str, want: Want<'_>, deadline: Instant, files: O
             Err(ureq::Error::Status(_, response)) if page.is_none() => response,
             Err(_) => return Err("HTTPS request failed".into()),
         };
+        not_cancelled(cancel)?;
         if let (true, Ok(mut jar)) = (own, jar.lock()) {
             for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
         }
@@ -275,11 +283,16 @@ fn load_url(address: &str) -> Result<Page, String> {
 }
 
 /// Submit a bounded form to its own HTTPS origin. Never replay a POST on redirect.
-fn post_page(address: &str, body: &str) -> Result<Done, String> {
-    post_page_using(address, body, http_agent())
+fn post_page(address: &str, body: &str, cancel: Option<Arc<AtomicBool>>) -> Result<Done, String> {
+    post_page_using_until(address, body, http_agent(), cancel)
 }
 
+#[cfg(test)]
 fn post_page_using(address: &str, body: &str, agent: &ureq::Agent) -> Result<Done, String> {
+    post_page_using_until(address, body, agent, None)
+}
+fn post_page_using_until(address: &str, body: &str, agent: &ureq::Agent, cancel: Option<Arc<AtomicBool>>) -> Result<Done, String> {
+    not_cancelled(cancel.as_deref())?;
     let url = https(address)?;
     if body.len() > 8192 { return Err("Form is too large".into()); }
     let deadline = Instant::now() + LOAD_TIMEOUT;
@@ -291,6 +304,7 @@ fn post_page_using(address: &str, body: &str, agent: &ureq::Agent) -> Result<Don
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(_) => return Err("Form submission failed".into()),
     };
+    not_cancelled(cancel.as_deref())?;
     if let Ok(mut jar) = cookie_jar().lock() {
         for value in response.all("Set-Cookie").into_iter().take(32) { jar.store(&url, value); }
     }
@@ -298,7 +312,7 @@ fn post_page_using(address: &str, body: &str, agent: &ureq::Agent) -> Result<Don
         if !matches!(response.status(), 301 | 302 | 303) { return Err("Form redirect blocked".into()); }
         let next = url.join(response.header("Location").ok_or("Missing redirect address")?).map_err(|_| "Invalid redirect")?;
         if https(next.as_str()).is_err() || next.origin() != url.origin() { return Err("Form redirect blocked".into()); }
-        return load_page(next.as_str(), PICTURE_WAIT, SCRIPT_PATIENCE);
+        return load_after(0, next.as_str(), PICTURE_WAIT, SCRIPT_PATIENCE, cancel);
     }
     let html = as_page(response, &url)?;
     remaining(deadline)?;
@@ -311,26 +325,32 @@ struct Later(Box<dyn FnOnce(Pictures) -> Option<Done> + Send>);
 type Done = (Page, Option<Later>);
 
 /// The page as soon as it can be shown. `wait` is for its pictures, `patience` for its scripts.
-fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> { load_after(0, address, wait, patience) }
+fn load_page(address: &str, wait: Duration, patience: Duration) -> Result<Done, String> { load_after(0, address, wait, patience, None) }
 /// `sent` is how often scripts have already sent the visitor on.
-fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) -> Result<Done, String> {
+fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration, cancel: Option<Arc<AtomicBool>>) -> Result<Done, String> {
     let deadline = Instant::now() + LOAD_TIMEOUT + patience;
     let mut address = address.to_owned();
     for hop in sent..4 {
-        let (response, url) = open(&address, Want::Page, deadline)?;
+        not_cancelled(cancel.as_deref())?;
+        let (response, url) = open_until(&address, Want::Page, deadline, None, cancel.as_deref())?;
         if let Some(page) = offered_file_page(&response, &url)? { return Ok((page, None)); }
         let html = as_page(response, &url)?;
+        not_cancelled(cancel.as_deref())?;
         remaining(deadline)?;
         address = url.to_string();
         blocked::start(&url);
         let (tell, hear) = std::sync::mpsc::channel();
         let text = html.clone();
-        std::thread::spawn(move || { let _ = tell.send(run_scripts(&text, &url)); });
+        let script_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            if not_cancelled(script_cancel.as_deref()).is_ok() { let _ = tell.send(run_scripts(&text, &url)); }
+        });
         // The page as it came, while its scripts are at work
         let start = Instant::now();
         let first = finish(html.clone(), address.clone(), None, wait, None)?;
         match hear.recv_timeout(patience.saturating_sub(start.elapsed()).min(remaining(deadline)?)) {
             Ok(Some((done, scripts))) => {
+                not_cancelled(cancel.as_deref())?;
                 // Some pages only send the visitor on
                 if let Some(go) = done.go.filter(|go| hop < 3 && go.as_str() != address) { address = go.into(); continue; }
                 if done.html.is_empty() { return Ok(first); }
@@ -338,10 +358,15 @@ fn load_after(sent: usize, address: &str, wait: Duration, patience: Duration) ->
             }
             Ok(None) => return Ok(first),
             Err(_) => {
-                return Ok((first.0, Some(Later(Box::new(move |had| match hear.recv_timeout(SCRIPT_TIME * 2).ok().flatten() {
-                    Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_after(hop + 1, done.go?.as_str(), wait, patience).ok(),
+                return Ok((first.0, Some(Later(Box::new(move |had| {
+                  not_cancelled(cancel.as_deref()).ok()?;
+                  let result = hear.recv_timeout(SCRIPT_TIME * 2).ok().flatten();
+                  not_cancelled(cancel.as_deref()).ok()?;
+                  match result {
+                    Some((done, _)) if done.go.as_ref().is_some_and(|go| go.as_str() != address) => load_after(hop + 1, done.go?.as_str(), wait, patience, cancel).ok(),
                     Some((done, scripts)) if !done.html.is_empty() => finish(done.html, done.address.into(), Some(scripts), wait, Some(&had)).ok(),
                     _ => late_pictures(&html, address, had),
+                  }
                 })))));
             }
         }

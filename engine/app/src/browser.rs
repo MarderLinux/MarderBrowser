@@ -1,7 +1,7 @@
 use crate::{https, read_file, Page, LOAD_TIMEOUT};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use url::Url;
 
 const MAX_TABS: usize = 8;
@@ -230,6 +230,7 @@ pub struct Browser {
     /// How often a part of a page was opened or closed
     folds: u64,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
+    load_cancel: Option<Arc<AtomicBool>>,
     sender: mpsc::Sender<ResultMessage>, receiver: mpsc::Receiver<ResultMessage>,
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
@@ -366,7 +367,7 @@ impl Browser {
         let (sender, receiver) = mpsc::channel();
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
             form_edit: None, find_edit: false, form_values: Values::new(), passwords: Values::new(), folds: 0,
-            next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel(),
+            next_id: 1, next_token: 1, inflight: None, load_cancel: None, sender, receiver, late: mpsc::channel(),
             download_prompt: None, select_prompt: None, select_draft: Vec::new(), download: None }
     }
     /// Forgets what was typed into the page.
@@ -394,7 +395,7 @@ impl Browser {
     }
     pub fn close(&mut self, index: usize) {
         if self.tabs.len() <= 1 || index >= self.tabs.len() { return; }
-        if self.inflight.as_ref().is_some_and(|job| job.tab == self.tabs[index].id) { self.inflight = None; }
+        if self.inflight.as_ref().is_some_and(|job| job.tab == self.tabs[index].id) { self.cancel_request(); }
         if index == self.active { self.leave_fields(); }
         self.tabs.remove(index);
         if self.active > index { self.active -= 1; }
@@ -437,10 +438,14 @@ impl Browser {
     /// Discard the result of an outstanding request. Its worker still has a bounded timeout.
     pub fn stop_loading(&mut self) -> bool {
         if !self.loading() { return false; }
-        self.inflight = None;
+        self.cancel_request();
         self.tab_mut().pending = None;
         self.notice = "Laden gestoppt".into();
         true
+    }
+    fn cancel_request(&mut self) {
+        if let Some(cancel) = self.load_cancel.take() { cancel.store(true, Ordering::Release); }
+        self.inflight = None;
     }
     pub fn navigate(&mut self, input: &str, reload: bool) {
         self.navigate_request(input, reload, None);
@@ -453,6 +458,7 @@ impl Browser {
             return;
         }
         if input == "marder:home" {
+            self.stop_loading();
             self.leave_fields();
             let tab = self.tab_mut();
             if reload { tab.entries[tab.index] = Entry::new(Page::home()); }
@@ -475,13 +481,15 @@ impl Browser {
         let address = url.to_string();
         self.inflight = Some(Inflight { tab: id, token, address: address.clone(), mode,
             deadline: Instant::now() + LOAD_TIMEOUT });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(cancel.clone());
         self.leave_fields(); self.notice.clear();
         let (sender, late) = (self.sender.clone(), self.late.0.clone());
         std::thread::spawn(move || {
             let _slot = slot;
             let result = match body {
-                Some(body) => crate::post_page(&address, &body),
-                None => crate::load_page(&address, crate::PICTURE_WAIT, crate::SCRIPT_PATIENCE),
+                Some(body) => crate::post_page(&address, &body, Some(cancel.clone())),
+                None => crate::load_after(0, &address, crate::PICTURE_WAIT, crate::SCRIPT_PATIENCE, Some(cancel)),
             };
             let (page, mut later) = result.unwrap_or_else(|_| (Page::error(&address), None));
             let (mut of, mut had) = (page.id, page.images.clone());
@@ -552,12 +560,13 @@ impl Browser {
         let message = match self.receiver.try_recv() {
             Ok(message) => {
                 if !self.inflight.as_ref().is_some_and(|job| job.token == message.token && job.tab == message.tab) { return false; }
-                self.inflight = None; message
+                self.inflight = None; self.load_cancel = None; message
             }
             Err(_) => {
                 let Some(job) = self.inflight.as_ref() else { return false; };
                 if Instant::now() < job.deadline { return false; }
                 let job = self.inflight.take().unwrap();
+                self.cancel_request();
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
                 tab.pending = None;
                 if matches!(job.mode, Mode::Keep) {
@@ -721,8 +730,12 @@ mod tests {
         browser.tab_mut().pending = Some(1);
         browser.inflight = Some(Inflight { tab: 0, token: 1, address: "https://example.org/".into(),
             mode: Mode::Push, deadline: Instant::now() + LOAD_TIMEOUT });
+        let cancel = Arc::new(AtomicBool::new(false));
+        browser.load_cancel = Some(cancel.clone());
         assert!(browser.loading());
         assert!(browser.stop_loading());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(crate::load_after(0, "https://example.invalid/", Duration::ZERO, Duration::ZERO, Some(cancel)).is_err());
         assert!(!browser.loading());
         assert!(browser.tab().pending.is_none());
         browser.tab_mut().pending = Some(2);
