@@ -36,7 +36,9 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Zoom from 75 % to 200 % |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | Work in the page and in fields |
 
-A middle click opens a link in a new tab. Clicking a file link asks whether to download it. A right click also opens the download confirmation. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
+A middle click opens a link in a new tab. Right-click a link for options to open
+it in a tab, copy its address or download it. Clicking a file link asks whether
+to download it. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
 
 The home page also has a DuckDuckGo search field. Enter a query and press Enter
 or select the search button to open the results.

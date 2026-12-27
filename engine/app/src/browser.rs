@@ -658,6 +658,11 @@ impl Browser {
         self.new_tab();
         self.navigate(&target, false);
     }
+    pub fn link_address(&self, href: &str) -> Option<String> {
+        let target = Url::parse(&self.tab().entry().page.base).ok()?.join(href).ok()?;
+        let address = direct(&target);
+        https(&address).ok().map(Into::into)
+    }
     pub fn form_state(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         self.form_values.iter().fold(self.folds, |all, value| { let mut h = std::collections::hash_map::DefaultHasher::new(); value.hash(&mut h); all ^ h.finish() })
@@ -740,6 +745,14 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn link_menu_resolves_only_safe_web_addresses() {
+        let page = Page::new("<p>Text</p>", "https://example.org/path/".into(), false).unwrap();
+        let browser = Browser::new(page);
+        assert_eq!(browser.link_address("../file.pdf").as_deref(), Some("https://example.org/file.pdf"));
+        assert_eq!(browser.link_address("file:///private"), None);
+        assert_eq!(browser.link_address("marder:field/2"), None);
+        assert_eq!(browser.link_address("https://user:pass@example.org/"), None);
+    }
     #[test] fn home_search_encodes_the_entered_query() {
         let mut browser = Browser::new(Page::home());
         let form = browser.tab().entry().page.doc.forms().into_iter().find(|f| f.action == "marder:search").unwrap();

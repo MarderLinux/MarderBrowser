@@ -1060,6 +1060,31 @@ fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     c.text(font, (x + 20) as f32, (y + 92) as f32, 14, "Laden (Enter)", 0xffc46b);
     c.text(font, (x + width / 2 + 12) as f32, (y + 92) as f32, 14, "Abbrechen (Esc)", 0xffc46b);
 }
+
+struct LinkMenu { address: String, x: i32, y: i32, selected: usize }
+impl LinkMenu {
+    const LABELS: [&'static str; 3] = ["In neuem Tab öffnen", "Link kopieren", "Datei herunterladen"];
+    fn rect(&self, width: usize, height: usize) -> (i32, i32, i32) {
+        let w = 220.min(width as i32).max(1);
+        let bottom = (height as i32 - 108).max(0);
+        (self.x.clamp(0, (width as i32 - w).max(0)), self.y.clamp(CHROME.min(bottom), bottom), w)
+    }
+    fn row(&self, width: usize, height: usize, x: f32, y: f32) -> Option<usize> {
+        let (left, top, w) = self.rect(width, height);
+        if x < left as f32 || x >= (left + w) as f32 || y < (top + 6) as f32 || y >= (top + 102) as f32 { return None; }
+        Some(((y as i32 - top - 6) / 32) as usize)
+    }
+    fn draw(&self, scene: &mut Scene, font: &Typeface) {
+        let (x, y, w) = self.rect(scene.width, scene.height);
+        let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, scene.height as i32);
+        c.round_rect(x, y, w, 108, 10, 0x281a2b, 255);
+        for (i, label) in Self::LABELS.iter().enumerate() {
+            let top = y + 6 + i as i32 * 32;
+            if i == self.selected { c.round_rect(x + 5, top, w - 10, 31, 5, 0x61445c, 255); }
+            c.text(font, (x + 12) as f32, (top + 5) as f32, 16, label, 0xf6e8d8);
+        }
+    }
+}
 fn choice_rect(w: usize, h: usize, count: usize, selected: usize) -> (i32, i32, i32, usize, usize) {
     let rows = count.min(8).min((h.saturating_sub(84) / 26).max(1));
     let start = selected.saturating_sub(rows / 2).min(count.saturating_sub(rows));
@@ -1491,6 +1516,7 @@ fn run() -> Result<(), String> {
     let mut pressed = false;
     let mut middle_pressed = false;
     let mut right_pressed = false;
+    let mut link_menu: Option<LinkMenu> = None;
     let mut last_progress = 0;
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
@@ -1522,6 +1548,47 @@ fn run() -> Result<(), String> {
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
+        if let Some(menu) = link_menu.as_mut() {
+            let (w, h) = window.get_size();
+            if w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w, h) != (scene.width, scene.height) {
+                let zoom = scene.zoom; scene = Scene::new(w, h); scene.set_zoom(zoom); dirty = true;
+            }
+            let down = window.get_mouse_down(MouseButton::Left);
+            let right = window.get_mouse_down(MouseButton::Right);
+            let mut action = None;
+            let mut close = pressed_key(Key::Escape) || (right && !right_pressed);
+            if pressed_key(Key::Up) { menu.selected = (menu.selected + 2) % 3; dirty = true; }
+            if pressed_key(Key::Down) { menu.selected = (menu.selected + 1) % 3; dirty = true; }
+            if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { action = Some(menu.selected); close = true; }
+            if down && !pressed {
+                action = window.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| menu.row(scene.width, scene.height, x, y));
+                close = true;
+            }
+            if close {
+                let address = menu.address.clone();
+                link_menu = None;
+                match action {
+                    Some(0) => browser.open_link_tab(&address),
+                    Some(1) => {
+                        if clipboard.is_none() { clipboard = arboard::Clipboard::new().ok(); }
+                        browser.notice = if clipboard.as_mut().is_some_and(|c| c.set_text(&address).is_ok()) {
+                            "Link kopiert".into()
+                        } else { "Zwischenablage nicht erreichbar".into() };
+                    }
+                    Some(2) => browser.request_download(&address),
+                    _ => {}
+                }
+                dirty = true;
+            }
+            pressed = down; right_pressed = right;
+            if dirty {
+                scene.draw(&mut browser, &font);
+                if let Some(menu) = &link_menu { menu.draw(&mut scene, &font); }
+                dirty = false;
+            }
+            window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
+            continue;
+        }
         if browser.select_prompt.is_some() {
             let (w, h) = window.get_size();
             if w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w, h) != (scene.width, scene.height) {
@@ -1727,7 +1794,9 @@ fn run() -> Result<(), String> {
         if right && !right_pressed {
             if let Some((x, y)) = mouse {
                 if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
-                    browser.request_download(&link); dirty = true;
+                    if let Some(address) = browser.link_address(&link) {
+                        link_menu = Some(LinkMenu { address, x: x as i32, y: y as i32, selected: 0 }); dirty = true;
+                    }
                 }
             }
         }
@@ -1763,7 +1832,11 @@ fn run() -> Result<(), String> {
             }
         }
         pressed = down;
-        if dirty { scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); field_dialog(&mut scene, &browser, &font); dirty = false; }
+        if dirty {
+            scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); field_dialog(&mut scene, &browser, &font);
+            if let Some(menu) = &link_menu { menu.draw(&mut scene, &font); }
+            dirty = false;
+        }
         window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1775,6 +1848,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn link_menu_stays_in_the_window_and_selects_only_its_rows() {
+        let menu = LinkMenu { address: "https://example.org/".into(), x: 990, y: 710, selected: 0 };
+        let (x, y, w) = menu.rect(1000, 720);
+        assert!(x >= 0 && x + w <= 1000 && y + 108 <= 720);
+        for i in 0..3 { assert_eq!(menu.row(1000, 720, (x + 10) as f32, (y + 6 + i * 32 + 2) as f32), Some(i as usize)); }
+        assert_eq!(menu.row(1000, 720, (x - 1) as f32, y as f32), None);
+        assert_eq!(menu.row(1000, 720, x as f32, (y + 105) as f32), None);
+    }
     #[test] fn keyboard_focus_uses_home_content_coordinates() {
         let html = format!("<p><a href='https://example.org/one'>One</a></p>{}<p><a href='https://example.org/two'>Two</a></p>", "<p>Text</p>".repeat(30));
         let page = Page::new(&html, "marder:home".into(), true).unwrap();
