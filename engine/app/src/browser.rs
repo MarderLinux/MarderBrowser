@@ -743,6 +743,40 @@ mod tests {
         server.join().unwrap();
     }
     #[cfg(windows)]
+    #[test] fn stalled_download_body_times_out() {
+        use std::io::{BufRead, Read, Write};
+        let (tls, config) = test_tls();
+        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).try_proxy_from_env(false)
+            .resolver(crate::resolve).redirects(0).timeout_read(Duration::from_secs(1)).build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let connection = ureq::rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = ureq::rustls::StreamOwned::new(connection, socket);
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            drop(reader);
+            write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nETag: \"v1\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\na").unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let url = Url::parse(&format!("https://localhost:{port}/file")).unwrap();
+        let response = crate::downloads::resume(&agent, &url, 1, 3, "\"v1\"").unwrap();
+        let mut bytes = Vec::new();
+        let started = Instant::now();
+        assert!(response.into_reader().read_to_end(&mut bytes).is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(bytes, b"a");
+        server.join().unwrap();
+    }
+    #[cfg(windows)]
     #[test] fn download_resume_checks_a_real_https_range_response() {
         use std::io::{BufRead, Read, Write};
         let (tls, config) = test_tls();

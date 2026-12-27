@@ -194,6 +194,13 @@ fn http_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).max_idle_connections_per_host(8).resolver(resolve).redirects(0).user_agent(user_agent()).build())
 }
 
+fn file_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(8)).timeout_write(Duration::from_secs(8))
+        .max_idle_connections_per_host(4).resolver(resolve).redirects(0).user_agent(user_agent()).build())
+}
+
 fn user_agent() -> &'static str {
     if cfg!(windows) { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarderBrowser/0.1" } else { "Mozilla/5.0 (X11; Linux x86_64) MarderBrowser/0.1" }
 }
@@ -209,8 +216,10 @@ fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Respons
         if page.is_some_and(|p| blocked::denies(&url, p)) { return Err("Resource blocked".into()); }
         let own = page.is_none_or(|p| p.origin() == url.origin());
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
-        let mut request = http_agent().get(url.as_str()).timeout(remaining(deadline)?.min(longest));
-        if matches!(want, Want::File) { request = request.set("Accept-Encoding", "identity"); }
+        let left = remaining(deadline)?.min(longest);
+        let mut request = if matches!(want, Want::File) {
+            file_agent().get(url.as_str()).set("Accept-Encoding", "identity")
+        } else { http_agent().get(url.as_str()).timeout(left) };
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
         let response = match request.call() {

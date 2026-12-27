@@ -1,4 +1,4 @@
-use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Condvar, Mutex}};
+use std::{env, fs, io::{Read, Write}, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Condvar, Mutex}, time::{Duration, Instant}};
 use url::Url;
 
 /// Letters that nobody sees, some of them turn the order of the others around.
@@ -26,6 +26,7 @@ fn folder() -> Option<PathBuf> {
 }
 
 const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
+fn deadline() -> Instant { Instant::now() + Duration::from_secs(3600) }
 
 #[derive(Default)]
 pub struct Transfer {
@@ -56,11 +57,12 @@ impl Transfer {
     }
 }
 
-fn copy_file(mut input: impl Read, mut output: impl Write, transfer: &Transfer, limit: u64) -> Result<(), &'static str> {
+fn copy_file(mut input: impl Read, mut output: impl Write, transfer: &Transfer, limit: u64, deadline: Instant) -> Result<(), &'static str> {
     let mut buffer = [0; 64 * 1024];
     let mut written = transfer.bytes();
     loop {
         if !transfer.ready() { return Err("Download abgebrochen"); }
+        if Instant::now() >= deadline { return Err("Der Download wurde unterbrochen"); }
         let n = input.read(&mut buffer).map_err(|_| "Der Download wurde unterbrochen")?;
         if !transfer.ready() { return Err("Download abgebrochen"); }
         if n == 0 { return Ok(()); }
@@ -81,7 +83,7 @@ fn valid_range(range: &str, offset: u64, total: u64) -> bool {
 
 pub(super) fn resume(agent: &ureq::Agent, url: &Url, offset: u64, total: u64, tag: &str) -> Result<ureq::Response, &'static str> {
     if !strong_tag(tag) || offset == 0 || offset >= total { return Err("Der Download wurde unterbrochen"); }
-    let mut request = agent.get(url.as_str()).timeout(std::time::Duration::from_secs(3600))
+    let mut request = agent.get(url.as_str())
         .set("Accept-Encoding", "identity").set("Range", &format!("bytes={offset}-")).set("If-Range", tag);
     if let Some(cookie) = crate::cookie_jar().lock().ok().and_then(|mut j| j.header(url)) {
         request = request.set("Cookie", &cookie);
@@ -127,7 +129,8 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
     let url = crate::https(address)?;
     if filename(&url) != name { return Err("Ungültiger Dateiname".into()); }
     if !folder.is_dir() { return Err("Der Ordner Downloads fehlt".into()); }
-    let (response, from) = crate::open(url.as_str(), crate::Want::File, std::time::Instant::now() + std::time::Duration::from_secs(3600)).map_err(|_| "Der Server antwortet nicht")?;
+    let deadline = deadline();
+    let (response, from) = crate::open(url.as_str(), crate::Want::File, deadline).map_err(|_| "Der Server antwortet nicht")?;
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
     if response.status() == 206 { return Err("Der Server hat nur einen Teil der Datei geschickt".into()); }
     let identity = response.header("Content-Encoding").is_none_or(|v| v.eq_ignore_ascii_case("identity"));
@@ -139,15 +142,16 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part)
         .map_err(|_| "Die Teildatei konnte nicht angelegt werden")?;
     let copied = (|| {
-        let first = copy_file(response.into_reader(), &mut file, transfer, total.unwrap_or(MAX_FILE));
+        let first = copy_file(response.into_reader(), &mut file, transfer, total.unwrap_or(MAX_FILE), deadline);
         let offset = transfer.bytes();
         let incomplete = total.is_some_and(|n| offset < n);
         if first.is_ok() && !incomplete { return Ok(()); }
         if transfer.cancelled() { return Err("Download abgebrochen"); }
         if first.is_err_and(|e| e != "Der Download wurde unterbrochen") { return first; }
         let (Some(total), Some(tag)) = (total, tag.as_deref()) else { return Err("Der Download wurde unterbrochen"); };
-        let response = resume(crate::http_agent(), &from, offset, total, tag)?;
-        copy_file(response.into_reader(), &mut file, transfer, total)?;
+        if Instant::now() >= deadline { return Err("Der Download wurde unterbrochen"); }
+        let response = resume(crate::file_agent(), &from, offset, total, tag)?;
+        copy_file(response.into_reader(), &mut file, transfer, total, deadline)?;
         if transfer.bytes() != total { return Err("Der Download wurde unterbrochen"); }
         Ok(())
     })();
@@ -165,6 +169,13 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn expired_downloads_do_not_write() {
+        let transfer = Transfer::default();
+        let mut output = Vec::new();
+        assert_eq!(copy_file(&b"data"[..], &mut output, &transfer, 4, Instant::now()),
+            Err("Der Download wurde unterbrochen"));
+        assert!(output.is_empty());
+    }
     #[test] fn windows_device_names_and_hidden_controls_are_safe() {
         for name in ["CON.txt", "con .txt", "COM¹.log", "LPT³.txt", "CONIN$.txt", "CONOUT$.txt", "CLOCK$.txt"] {
             assert!(reserved_name(name), "{name}");
@@ -209,7 +220,7 @@ mod tests {
             let (done, result) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 let mut output = Vec::new();
-                let copied = copy_file(&b"data"[..], &mut output, &worker, 4);
+                let copied = copy_file(&b"data"[..], &mut output, &worker, 4, deadline());
                 done.send((copied, output)).unwrap();
             });
             assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
@@ -239,26 +250,26 @@ mod tests {
         }
         let transfer = Transfer::default();
         let mut output = Vec::new();
-        assert_eq!(copy_file((&b"hello"[..]).chain(Interrupted), &mut output, &transfer, 10),
+        assert_eq!(copy_file((&b"hello"[..]).chain(Interrupted), &mut output, &transfer, 10, deadline()),
             Err("Der Download wurde unterbrochen"));
         assert_eq!(transfer.bytes(), 5);
-        assert!(copy_file(&b"world"[..], &mut output, &transfer, 10).is_ok());
+        assert!(copy_file(&b"world"[..], &mut output, &transfer, 10, deadline()).is_ok());
         assert_eq!(output, b"helloworld");
         assert_eq!(transfer.bytes(), 10);
     }
     #[test] fn copying_reports_progress_and_enforces_the_limit() {
         let transfer = Transfer::default();
         let mut output = Vec::new();
-        assert!(copy_file(&b"hello"[..], &mut output, &transfer, 5).is_ok());
+        assert!(copy_file(&b"hello"[..], &mut output, &transfer, 5, deadline()).is_ok());
         assert_eq!(output, b"hello");
         assert_eq!(transfer.bytes(), 5);
-        assert!(copy_file(&b"hello"[..], Vec::new(), &Transfer::default(), 4).is_err());
+        assert!(copy_file(&b"hello"[..], Vec::new(), &Transfer::default(), 4, deadline()).is_err());
     }
     #[test] fn cancelled_copies_write_nothing() {
         let transfer = Transfer::default();
         transfer.cancel();
         let mut output = Vec::new();
-        assert_eq!(copy_file(&b"hello"[..], &mut output, &transfer, 10), Err("Download abgebrochen"));
+        assert_eq!(copy_file(&b"hello"[..], &mut output, &transfer, 10, deadline()), Err("Download abgebrochen"));
         assert!(output.is_empty());
         assert_eq!(transfer.bytes(), 0);
     }
