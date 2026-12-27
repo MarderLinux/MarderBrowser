@@ -26,6 +26,7 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 | Key | What it does |
 | --- | --- |
 | Ctrl+L | Edit the address, or type words to search with DuckDuckGo |
+| Up, Down in the address bar | Select a matching local history address, then press Enter |
 | Ctrl+T, Ctrl+W, Ctrl+Tab | Open, close and change tabs |
 | Alt+Left, Alt+Right | Back and forward |
 | F5, Ctrl+R | Load again |

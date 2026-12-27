@@ -387,6 +387,24 @@ impl Browser {
     }
     pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
+    pub fn address_suggestions(&self) -> Vec<String> {
+        if !self.editor.focused || self.form_edit.is_some() || self.find_edit { return Vec::new(); }
+        let query = self.editor.value().trim().to_lowercase();
+        if query.is_empty() { return Vec::new(); }
+        let mut found: Vec<String> = Vec::new();
+        for tab in std::iter::once(self.tab()).chain(self.tabs.iter().filter(|t| t.id != self.tab().id)) {
+            for entry in tab.entries.iter().rev() {
+                let address = entry.address();
+                let lower = address.to_lowercase();
+                if https(address).is_err() || lower == query || found.iter().any(|a| a == address) { continue; }
+                if lower.contains(&query) || entry.page.title().to_lowercase().contains(&query) {
+                    found.push(address.to_owned());
+                    if found.len() == 5 { return found; }
+                }
+            }
+        }
+        found
+    }
     pub fn select(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index; self.leave_fields(); self.notice.clear();
@@ -745,6 +763,18 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn address_suggestions_use_only_local_https_history() {
+        let mut browser = Browser::new(Page::home());
+        for address in ["https://example.org/one", "https://example.org/two", "https://example.org/one"] {
+            browser.tab_mut().push(Page::new("<title>Example</title><p>Text</p>", address.into(), false).unwrap());
+        }
+        browser.editor.focus("example.org");
+        assert_eq!(browser.address_suggestions(), ["https://example.org/one", "https://example.org/two"]);
+        browser.editor.focus("Example");
+        assert_eq!(browser.address_suggestions().len(), 2);
+        browser.find_edit = true;
+        assert!(browser.address_suggestions().is_empty());
+    }
     #[test] fn link_menu_resolves_only_safe_web_addresses() {
         let page = Page::new("<p>Text</p>", "https://example.org/path/".into(), false).unwrap();
         let browser = Browser::new(page);

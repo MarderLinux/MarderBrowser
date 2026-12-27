@@ -1062,6 +1062,46 @@ fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
 }
 
 struct LinkMenu { address: String, x: i32, y: i32, selected: usize }
+#[derive(Default)]
+struct AddressMenu { query: String, tab: usize, items: Vec<String>, selected: Option<usize> }
+impl AddressMenu {
+    fn refresh(&mut self, browser: &Browser) -> bool {
+        let query = if browser.editor.focused && browser.form_edit.is_none() && !browser.find_edit { browser.editor.value() } else { String::new() };
+        if query != self.query || self.tab != browser.active {
+            self.query = query; self.tab = browser.active; self.selected = None;
+            self.items = browser.address_suggestions();
+            true
+        } else { false }
+    }
+    fn rect(width: usize) -> Option<(i32, i32, i32)> {
+        let w = (width as i32 - 192 - if width >= 340 { 70 } else { 0 }).min(680);
+        (w >= 80).then_some((180, 96, w))
+    }
+    fn row(&self, width: usize, x: f32, y: f32) -> Option<usize> {
+        let (left, top, w) = Self::rect(width)?;
+        if x < left as f32 || x >= (left + w) as f32 || y < top as f32 { return None; }
+        let i = ((y as i32 - top) / 30) as usize;
+        (i < self.items.len()).then_some(i)
+    }
+    fn step(&mut self, backwards: bool) {
+        let n = self.items.len(); if n == 0 { return; }
+        self.selected = Some(match self.selected { Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n, None if backwards => n - 1, None => 0 });
+    }
+    fn draw(&self, scene: &mut Scene, font: &Typeface) {
+        let Some((x, y, w)) = Self::rect(scene.width) else { return; };
+        if self.items.is_empty() { return; }
+        let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, scene.height as i32);
+        c.round_rect(x, y, w, self.items.len() as i32 * 30 + 4, 8, 0x281a2b, 255);
+        for (i, address) in self.items.iter().enumerate() {
+            let top = y + 2 + i as i32 * 30;
+            if self.selected == Some(i) { c.round_rect(x + 4, top, w - 8, 29, 5, 0x61445c, 255); }
+            let mut shown: String = address.chars().take((w as usize / 5).max(1)).collect();
+            while !shown.is_empty() && font.measure(&shown, 15) > (w - 20) as f32 { shown.pop(); }
+            c.text(font, (x + 10) as f32, (top + 5) as f32, 15, &shown, 0xf6e8d8);
+        }
+    }
+}
 impl LinkMenu {
     const LABELS: [&'static str; 3] = ["In neuem Tab öffnen", "Link kopieren", "Datei herunterladen"];
     fn rect(&self, width: usize, height: usize) -> (i32, i32, i32) {
@@ -1517,6 +1557,7 @@ fn run() -> Result<(), String> {
     let mut middle_pressed = false;
     let mut right_pressed = false;
     let mut link_menu: Option<LinkMenu> = None;
+    let mut address_menu = AddressMenu::default();
     let mut last_progress = 0;
     let mut dragging = false;
     let mut wheel_target: Option<(u64, f32)> = None;
@@ -1548,6 +1589,7 @@ fn run() -> Result<(), String> {
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
+        dirty |= address_menu.refresh(&browser);
         if let Some(menu) = link_menu.as_mut() {
             let (w, h) = window.get_size();
             if w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w, h) != (scene.width, scene.height) {
@@ -1669,6 +1711,10 @@ fn run() -> Result<(), String> {
             let backwards = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
             scene.focus_step(&mut browser, backwards); dirty = true;
         }
+        else if browser.editor.focused && !address_menu.items.is_empty() &&
+            (pressed_key(Key::Up) || pressed_key(Key::Down)) {
+            address_menu.step(pressed_key(Key::Up)); dirty = true;
+        }
         else if alt && pressed_key(Key::Left) { browser.history(false); dirty = true; }
         else if alt && pressed_key(Key::Right) { browser.history(true); dirty = true; }
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
@@ -1681,7 +1727,9 @@ fn run() -> Result<(), String> {
         }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
-                if browser.multiline_edit() {
+                if let Some(address) = address_menu.selected.and_then(|i| address_menu.items.get(i)).cloned() {
+                    browser.navigate(&address, false);
+                } else if browser.multiline_edit() {
                     if ctrl { browser.save_form_edit(); } else { browser.editor.insert_text("\n", true); }
                 } else if browser.find_edit {
                     let query = browser.editor.value(); browser.find_edit = false; browser.editor.focused = false;
@@ -1761,6 +1809,7 @@ fn run() -> Result<(), String> {
                 dirty = true;
             }
         }
+        dirty |= address_menu.refresh(&browser);
         let down = window.get_mouse_down(MouseButton::Left);
         if down && !pressed && scene.focus_index.take().is_some() { dirty = true; }
         let home = browser.tab().entry().page.home;
@@ -1824,7 +1873,9 @@ fn run() -> Result<(), String> {
                 let part = ((y - CHROME as f32 - length / 2.0) / (view - length).max(1.0)).clamp(0.0, 1.0);
                 browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view / scene.zoom).max(0.0); dirty = true;
             } else if !pressed {
-                if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
+                if let Some(address) = address_menu.row(w, x, y).and_then(|i| address_menu.items.get(i)).cloned() {
+                    browser.navigate(&address, false); dirty = true;
+                } else if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
                 else if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
                     scene.activate_link(&mut browser, &link);
                     dirty = true;
@@ -1834,6 +1885,7 @@ fn run() -> Result<(), String> {
         pressed = down;
         if dirty {
             scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); field_dialog(&mut scene, &browser, &font);
+            address_menu.draw(&mut scene, &font);
             if let Some(menu) = &link_menu { menu.draw(&mut scene, &font); }
             dirty = false;
         }
@@ -1848,6 +1900,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn address_menu_navigation_and_hit_testing() {
+        let mut menu = AddressMenu { items: vec!["https://example.org/".into(), "https://example.org/a".into()], ..Default::default() };
+        menu.step(true); assert_eq!(menu.selected, Some(1));
+        menu.step(false); assert_eq!(menu.selected, Some(0));
+        assert_eq!(menu.row(1000, 190.0, 128.0), Some(1));
+        assert_eq!(menu.row(1000, 179.0, 128.0), None);
+        assert_eq!(menu.row(1000, 190.0, 156.0), None);
+    }
     #[test] fn link_menu_stays_in_the_window_and_selects_only_its_rows() {
         let menu = LinkMenu { address: "https://example.org/".into(), x: 990, y: 710, selected: 0 };
         let (x, y, w) = menu.rect(1000, 720);
