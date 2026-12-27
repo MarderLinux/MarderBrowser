@@ -125,12 +125,15 @@ fn publish(part: &Path, path: &Path, transfer: &Transfer) -> std::io::Result<()>
 }
 
 pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Transfer) -> Result<String, String> {
+    save_to_using(address, name, folder, transfer, crate::file_agent())
+}
+pub(super) fn save_to_using(address: &str, name: &str, folder: &Path, transfer: &Transfer, files: &ureq::Agent) -> Result<String, String> {
     if transfer.cancelled() { return Err("Download abgebrochen".into()); }
     let url = crate::https(address)?;
     if filename(&url) != name { return Err("Ungültiger Dateiname".into()); }
     if !folder.is_dir() { return Err("Der Ordner Downloads fehlt".into()); }
     let deadline = deadline();
-    let (response, from) = crate::open(url.as_str(), crate::Want::File, deadline).map_err(|_| "Der Server antwortet nicht")?;
+    let (response, from) = crate::open_with_file_agent(url.as_str(), crate::Want::File, deadline, Some(files)).map_err(|_| "Der Server antwortet nicht")?;
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
     if response.status() == 206 { return Err("Der Server hat nur einen Teil der Datei geschickt".into()); }
     let identity = response.header("Content-Encoding").is_none_or(|v| v.eq_ignore_ascii_case("identity"));
@@ -150,7 +153,7 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
         if first.is_err_and(|e| e != "Der Download wurde unterbrochen") { return first; }
         let (Some(total), Some(tag)) = (total, tag.as_deref()) else { return Err("Der Download wurde unterbrochen"); };
         if Instant::now() >= deadline { return Err("Der Download wurde unterbrochen"); }
-        let response = resume(crate::file_agent(), &from, offset, total, tag)?;
+        let response = resume(files, &from, offset, total, tag)?;
         copy_file(response.into_reader(), &mut file, transfer, total, deadline)?;
         if transfer.bytes() != total { return Err("Der Download wurde unterbrochen"); }
         Ok(())

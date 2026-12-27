@@ -224,6 +224,9 @@ fn user_agent() -> &'static str {
 
 /// Follows the way to an answer and returns it with its address.
 fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Response, Url), String> {
+    open_with_file_agent(input, want, deadline, None)
+}
+fn open_with_file_agent(input: &str, want: Want<'_>, deadline: Instant, files: Option<&ureq::Agent>) -> Result<(ureq::Response, Url), String> {
     let page = match want { Want::Page | Want::File => None, Want::Part(p) | Want::Data(p) => Some(p) };
     let data = matches!(want, Want::Data(_));
     let longest = match want { Want::File => Duration::MAX, Want::Page => LOAD_TIMEOUT, _ => Duration::from_secs(5) };
@@ -235,7 +238,7 @@ fn open(input: &str, want: Want<'_>, deadline: Instant) -> Result<(ureq::Respons
         let cookie = if own { jar.lock().ok().and_then(|mut j| j.header(&url)) } else { None };
         let left = remaining(deadline)?.min(longest);
         let mut request = if matches!(want, Want::File) {
-            file_agent().get(url.as_str()).set("Accept-Encoding", "identity")
+            files.unwrap_or_else(|| file_agent()).get(url.as_str()).set("Accept-Encoding", "identity")
         } else { http_agent().get(url.as_str()).timeout(left) };
         if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
         if let Some(page) = page.filter(|_| data && !own) { request = request.set("Origin", &page.origin().ascii_serialization()); }
