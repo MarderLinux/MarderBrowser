@@ -13,6 +13,11 @@ fn search_address(input: &str) -> Option<Url> {
         (!input.chars().any(char::is_whitespace) && (input.contains(['.', ':']) || input == "localhost")) {
         return None;
     }
+    search_url(input)
+}
+fn search_url(input: &str) -> Option<Url> {
+    let input = input.trim();
+    if input.is_empty() || input.len() > 2048 { return None; }
     let mut url = Url::parse("https://duckduckgo.com/html/").unwrap();
     url.query_pairs_mut().append_pair("q", input);
     Some(url)
@@ -305,6 +310,11 @@ impl Browser {
         }
         let submit = encoded.fields.iter().position(|f| f.id == submit_id);
         encoded.get_query(&self.form_edits(&encoded), submit)
+    }
+    fn home_search(&self, form: &marder_html::Form) -> Option<Url> {
+        if !self.tab().entry().page.home || form.action != "marder:search" { return None; }
+        let field = form.fields.iter().find(|f| f.name == "q")?;
+        search_url(self.form_values.get(&field.id).unwrap_or(&field.value))
     }
     pub fn password_edit(&self) -> bool {
         self.form_edit.is_some_and(|id| self.tab().entry().page.password_fields.contains(&id))
@@ -669,6 +679,11 @@ impl Browser {
                 self.notice = if field.kind == "textarea" { "Strg+Enter übernimmt den Text" } else { "Feld bearbeiten, Enter zum Absenden" }.into();
             }
             "submit" => {
+                if self.tab().entry().page.home && form.action == "marder:search" {
+                    if let Some(url) = self.home_search(&form) { self.navigate(url.as_str(), false); }
+                    else { self.notice = "Bitte einen Suchbegriff eingeben".into(); }
+                    return;
+                }
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
                     self.notice = "Das Formular würde das Passwort in die Adresse schreiben und wird nicht gesendet".into(); return;
                 }
@@ -725,6 +740,21 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn home_search_encodes_the_entered_query() {
+        let mut browser = Browser::new(Page::home());
+        let form = browser.tab().entry().page.doc.forms().into_iter().find(|f| f.action == "marder:search").unwrap();
+        let field = form.fields.iter().find(|f| f.name == "q").unwrap().id;
+        let submit = form.fields.iter().find(|f| f.kind == "submit").unwrap().id;
+        assert!(browser.home_search(&form).is_none());
+        browser.form_control(submit);
+        assert!(browser.inflight.is_none());
+        browser.form_control(field);
+        browser.editor.insert("C++ & Marder");
+        browser.save_form_edit();
+        let url = browser.home_search(&form).unwrap();
+        assert_eq!(url.host_str(), Some("duckduckgo.com"));
+        assert_eq!(url.query_pairs().find(|(k, _)| k == "q").unwrap().1, "C++ & Marder");
+    }
     #[test] fn stopping_a_load_ignores_its_late_result() {
         let mut browser = Browser::new(Page::home());
         browser.tab_mut().pending = Some(1);

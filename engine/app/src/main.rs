@@ -28,7 +28,7 @@ const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Larger pictures are made smaller when they are loaded
 const LARGE: u32 = 1920;
 const BAR: i32 = 12;
-const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><p>Gib oben eine HTTPS-Adresse ein.</p>";
+const HOME: &str = "<h2>Willkommen</h2><p>Der Marder Browser ist ein Experiment mit einem eigenen Kern.</p><form action='marder:search' method='get'><p>Suche mit DuckDuckGo</p><input type='search' name='q'><button type='submit'>Suchen</button></form><p>Oder gib oben eine HTTPS-Adresse ein.</p>";
 const DAY: &[u8] = include_bytes!("../../assets/Forest.jpg");
 const EVENING: &[u8] = include_bytes!("../../assets/Ember.jpg");
 const NIGHT: &[u8] = include_bytes!("../../assets/Night.jpg");

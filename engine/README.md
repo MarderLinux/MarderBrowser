@@ -38,6 +38,9 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 
 A middle click opens a link in a new tab. Clicking a file link asks whether to download it. A right click also opens the download confirmation. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
 
+The home page also has a DuckDuckGo search field. Enter a query and press Enter
+or select the search button to open the results.
+
 While a page is loading, the reload button becomes a stop button. Stopping
 discards the pending result and prevents further redirects and page scripts
 from starting when the request returns. A request already sent may continue
