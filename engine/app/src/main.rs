@@ -897,6 +897,21 @@ struct Scene {
     hover: Option<String>,
     find_query: String, find_hits: Vec<usize>, find_index: usize, find_page: u64,
     selection: Option<(usize, usize)>,
+    focus_targets: Vec<FocusTarget>,
+    focus_index: Option<usize>,
+    focus_page: u64,
+}
+#[derive(Clone)]
+struct FocusTarget { href: String, x: f32, y: f32, width: f32, height: f32 }
+fn focus_targets(layout: &Layout) -> Vec<FocusTarget> {
+    let mut targets: Vec<_> = layout.runs.iter().filter_map(|r| Some(FocusTarget {
+        href: r.href.clone()?, x: r.x, y: r.y, width: r.width, height: r.size as f32 * 1.45,
+    })).chain(layout.images.iter().filter_map(|i| Some(FocusTarget {
+        href: i.href.clone()?, x: i.x, y: i.y, width: i.width, height: i.height,
+    }))).collect();
+    targets.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    targets.dedup_by(|a, b| a.href == b.href);
+    targets
 }
 fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, browser: &Browser, x: i32, y: i32) {
     let Some(id) = browser.form_edit else { return; };
@@ -1067,7 +1082,47 @@ impl Scene {
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
         Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, zoom: 1.0, laid: None, shown: 0, hover: None,
-            find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None }
+            find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None,
+            focus_targets: Vec::new(), focus_index: None, focus_page: 0 }
+    }
+    fn focus_step(&mut self, browser: &mut Browser, backwards: bool) {
+        if browser.tab().entry().page.home || self.focus_page != browser.tab().entry().page.id || self.focus_targets.is_empty() { return; }
+        if browser.editor.focused && browser.form_edit.is_none() { self.focus_index = None; }
+        if let Some(id) = browser.form_edit {
+            let href = format!("marder:field/{id}");
+            if let Some(i) = self.focus_targets.iter().position(|t| t.href == href) { self.focus_index = Some(i); }
+            browser.save_form_edit();
+        }
+        browser.editor.focused = false; browser.find_edit = false;
+        let n = self.focus_targets.len();
+        let index = match self.focus_index {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backwards => n - 1,
+            None => 0,
+        };
+        self.focus_index = Some(index);
+        let target = &self.focus_targets[index];
+        let href = target.href.clone();
+        let view = (self.height as f32 - CHROME as f32).max(1.0) / self.zoom;
+        let entry = browser.tab_mut().entry_mut();
+        if target.y < entry.scroll { entry.scroll = target.y.max(0.0); }
+        else if target.y + target.height > entry.scroll + view { entry.scroll = (target.y + target.height - view).max(0.0); }
+        if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
+            let editable = browser.tab().entry().page.doc.forms().iter().flat_map(|f| &f.fields)
+                .any(|f| f.id == id && matches!(f.kind.as_str(), "text" | "search" | "textarea"));
+            if editable { browser.link(&href); }
+        }
+    }
+    fn activate_link(&self, browser: &mut Browser, link: &str) {
+        match browser.fragment_link(link) {
+            Some(name) => {
+                let place = if name.is_empty() || name == "top" { Some(0.0) } else { self.place(&name) };
+                let scroll = place.unwrap_or(browser.tab().entry().scroll);
+                browser.jump_fragment(&name, scroll);
+            }
+            None => browser.link(link),
+        }
     }
     fn run_at(&self, x: f32, y: f32) -> Option<usize> {
         let x = x / self.zoom;
@@ -1108,6 +1163,7 @@ impl Scene {
         self.scroll = browser.tab().entry().scroll;
         self.shown = page.id;
         if !page.home { self.draw_page(&page, browser, font); return; }
+        self.focus_index = None; self.focus_page = 0; self.focus_targets.clear();
         self.laid = None;
         self.pixels.copy_from_slice(&self.bg);
         let w = self.width as i32;
@@ -1152,6 +1208,9 @@ impl Scene {
         if self.laid != Some(key) {
             let media = Media { width: (w - BAR).max(40) as f32 / self.zoom, height: view, dark: false };
             self.layout = layout_page(&page.doc, media, font, &page.dimensions);
+            if self.focus_page != page.id { self.focus_index = None; self.focus_page = page.id; }
+            self.focus_targets = focus_targets(&self.layout);
+            if self.focus_index.is_some_and(|i| i >= self.focus_targets.len()) { self.focus_index = None; }
             // A new page begins at the place that its address names
             if self.laid.is_none_or(|old| old.0 != page.id) && self.scroll == 0.0 {
                 if let Some(place) = Url::parse(&page.address).ok().and_then(|u| u.fragment().and_then(|f| self.place(f))) { self.scroll = place; }
@@ -1183,6 +1242,18 @@ impl Scene {
             }
         }
         let mut c = Canvas::new(&mut self.pixels, self.width, self.height, CHROME, h);
+        if self.focus_page == page.id {
+            if let Some(target) = self.focus_index.and_then(|i| self.focus_targets.get(i)) {
+                let x = (target.x * self.zoom) as i32;
+                let y = CHROME + ((target.y - self.scroll) * self.zoom) as i32;
+                let width = (target.width * self.zoom).ceil().max(3.0) as i32;
+                let height = (target.height * self.zoom).ceil().max(3.0) as i32;
+                for (x, y, w, h) in [(x, y, width, 2), (x, y + height - 2, width, 2),
+                    (x, y, 2, height), (x + width - 2, y, 2, height)] {
+                    c.round_rect(x, y, w, h, 0, 0xb45c00, 255);
+                }
+            }
+        }
         if self.layout.height + 24.0 > view {
             c.round_rect(w - BAR, CHROME, BAR, h - CHROME, 0, 0x808080, 40);
             c.round_rect(w - BAR + 2, bar_top as i32, BAR - 4, bar_length as i32, 4, 0x6b5870, 220);
@@ -1506,17 +1577,28 @@ fn run() -> Result<(), String> {
             scene.set_zoom(scene.zoom - 0.25); dirty = true;
         } else if ctrl && pressed_key(Key::Key0) { scene.set_zoom(1.0); dirty = true; }
         else if ctrl && pressed_key(Key::D) { browser.bookmark(); dirty = true; }
-        else if ctrl && pressed_key(Key::L) { browser.focus(); dirty = true; }
+        else if ctrl && pressed_key(Key::L) { scene.focus_index = None; browser.focus(); dirty = true; }
         else if ctrl && pressed_key(Key::F) {
-            browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
+            scene.focus_index = None; browser.form_edit = None; browser.find_edit = true; browser.editor.focus(&scene.find_query);
             browser.notice = "Seitensuche: Enter für nächsten Treffer".into(); dirty = true;
         }
         else if ctrl && pressed_key(Key::T) { browser.new_tab(); dirty = true; }
         else if ctrl && pressed_key(Key::W) { browser.close(browser.active); dirty = true; }
         else if ctrl && pressed_key(Key::Tab) { browser.select((browser.active + 1) % browser.tabs.len()); dirty = true; }
+        else if pressed_key(Key::Tab) {
+            let backwards = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+            scene.focus_step(&mut browser, backwards); dirty = true;
+        }
         else if alt && pressed_key(Key::Left) { browser.history(false); dirty = true; }
         else if alt && pressed_key(Key::Right) { browser.history(true); dirty = true; }
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
+        else if !browser.editor.focused && (pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter)) &&
+            scene.focus_page == browser.tab().entry().page.id && scene.focus_index.is_some() {
+            if let Some(target) = scene.focus_index.and_then(|i| scene.focus_targets.get(i)) {
+                scene.activate_link(&mut browser, &target.href);
+            }
+            dirty = true;
+        }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
                 if browser.multiline_edit() {
@@ -1600,6 +1682,7 @@ fn run() -> Result<(), String> {
             }
         }
         let down = window.get_mouse_down(MouseButton::Left);
+        if down && !pressed && scene.focus_index.take().is_some() { dirty = true; }
         let home = browser.tab().entry().page.home;
         let mouse = window.get_mouse_pos(MouseMode::Discard);
         if down && !pressed && browser.multiline_edit() {
@@ -1661,15 +1744,7 @@ fn run() -> Result<(), String> {
             } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
                 else if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
-                    // Resolve links before checking whether they point into this document.
-                    match browser.fragment_link(&link) {
-                        Some(name) => {
-                            let place = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(&name) };
-                            let scroll = place.unwrap_or(browser.tab().entry().scroll);
-                            browser.jump_fragment(&name, scroll);
-                        },
-                        None => browser.link(&link),
-                    }
+                    scene.activate_link(&mut browser, &link);
                     dirty = true;
                 } else if browser.editor.focused && y >= CHROME as f32 { browser.save_form_edit(); browser.editor.focused = false; dirty = true; }
             }
@@ -1687,6 +1762,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn keyboard_focus_visits_links_and_editable_fields() {
+        let html = format!("<p><a href='/one'>First</a></p><form><input name=q></form>{}<p><a href='/two'>Last</a></p>", "<p>Text</p>".repeat(60));
+        let page = Page::new(&html, "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        let mut scene = Scene::new(500, 300);
+        scene.draw(&mut browser, &Typeface::fallback());
+        scene.focus_step(&mut browser, false);
+        assert_eq!(scene.focus_index.and_then(|i| scene.focus_targets.get(i)).map(|t| t.href.as_str()), Some("/one"));
+        scene.focus_step(&mut browser, false);
+        assert!(browser.form_edit.is_some() && browser.editor.focused);
+        browser.editor.insert("query");
+        scene.focus_step(&mut browser, false);
+        assert!(browser.form_edit.is_none());
+        assert_eq!(scene.focus_index.and_then(|i| scene.focus_targets.get(i)).map(|t| t.href.as_str()), Some("/two"));
+        assert!(browser.tab().entry().scroll > 0.0);
+        scene.focus_step(&mut browser, true);
+        assert!(browser.form_edit.is_some());
+    }
     #[test] fn only_successful_file_responses_offer_downloads() {
         let url = Url::parse("https://example.org/report.pdf").unwrap();
         for (raw, expected) in [
