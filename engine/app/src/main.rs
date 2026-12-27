@@ -735,6 +735,8 @@ struct Scene {
     zoom: f32,
     /// The page and the state of its fields that the layout is for
     laid: Option<(u64, u64)>,
+    /// The page that was drawn last
+    shown: u64,
     hover: Option<String>,
     find_query: String, find_hits: Vec<usize>, find_index: usize, find_page: u64,
     selection: Option<(usize, usize)>,
@@ -801,7 +803,7 @@ impl Scene {
     }
     fn new(width: usize, height: usize) -> Self {
         let bg = background(width, height);
-        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, zoom: 1.0, laid: None, hover: None,
+        Self { width, height, hour: Local::now().hour(), pixels: bg.clone(), bg, layout: Layout::default(), scroll: 0.0, zoom: 1.0, laid: None, shown: 0, hover: None,
             find_query: String::new(), find_hits: Vec::new(), find_index: 0, find_page: 0, selection: None }
     }
     fn run_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -841,6 +843,7 @@ impl Scene {
     fn draw(&mut self, browser: &mut Browser, font: &Typeface) {
         let page = browser.tab().entry().page.clone();
         self.scroll = browser.tab().entry().scroll;
+        self.shown = page.id;
         if !page.home { self.draw_page(&page, browser, font); return; }
         self.laid = None;
         self.pixels.copy_from_slice(&self.bg);
@@ -950,6 +953,10 @@ impl Scene {
         let (x, y) = if home { (x - margin - 24.0, y - CHROME as f32 + self.scroll - 203.0) }
             else { (x / self.zoom, (y - CHROME as f32) / self.zoom + self.scroll) };
         self.layout.link_at(x, y).map(str::to_owned)
+    }
+    /// What a click hits. The window still shows the page before when a new one has just arrived.
+    fn hit(&self, x: f32, y: f32, page: &Page) -> Option<String> {
+        if self.shown == page.id { self.link_at(x, y, page.home) } else { None }
     }
     fn snapshot(&self, path: &Path) -> io::Result<()> {
         if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("png")) {
@@ -1263,7 +1270,7 @@ fn run() -> Result<(), String> {
         let right = window.get_mouse_down(MouseButton::Right);
         if right && !right_pressed {
             if let Some((x, y)) = mouse {
-                if let Some(link) = scene.link_at(x, y, home) {
+                if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
                     browser.request_download(&link); dirty = true;
                 }
             }
@@ -1271,7 +1278,7 @@ fn run() -> Result<(), String> {
         right_pressed = right;
         if middle && !middle_pressed {
             if let Some((x, y)) = mouse {
-                if let Some(link) = scene.link_at(x, y, home) {
+                if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
                     browser.open_link_tab(&link); dirty = true;
                 }
             }
@@ -1293,7 +1300,7 @@ fn run() -> Result<(), String> {
                 browser.tab_mut().entry_mut().scroll = part * (scene.layout.height + 24.0 - view / scene.zoom).max(0.0); dirty = true;
             } else if !pressed {
                 if chrome::click(&mut browser, x as i32, y as i32, w) { dirty = true; }
-                else if let Some(Some(link)) = over {
+                else if let Some(link) = scene.hit(x, y, &browser.tab().entry().page) {
                     // A link to a place on the same page only scrolls
                     match link.strip_prefix('#').filter(|_| !home) {
                         Some(name) => if let Some(place) = if name.is_empty() || name == "top" { Some(0.0) } else { scene.place(name) } { browser.tab_mut().entry_mut().scroll = place; },
@@ -1414,6 +1421,11 @@ mod tests {
         scene.draw(&mut browser, &Typeface::fallback());
         assert_eq!(scene.link_at(12.0, CHROME as f32 + 22.0, false).as_deref(), Some("/next"));
         assert_eq!(scene.bar().0, CHROME as f32);
+        // A click hits what the window shows, also while the page moves on
+        browser.tab_mut().entry_mut().scroll = 500.0;
+        assert_eq!(scene.hit(12.0, CHROME as f32 + 22.0, &browser.tab().entry().page).as_deref(), Some("/next"));
+        browser.tab_mut().push(Page::new("<p><a href='/other'>Other</a></p>", "https://example.org/".into(), false).unwrap());
+        assert!(scene.hit(12.0, CHROME as f32 + 22.0, &browser.tab().entry().page).is_none());
     }
     #[test] fn drawings_and_data_are_images() {
         let html = "<svg width='20' height='10' viewBox='0 0 20 10'><rect width='20' height='10' fill='red'/></svg><img src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiLz4='><img src='data:image/png;base64,!!'>";

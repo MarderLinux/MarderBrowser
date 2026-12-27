@@ -363,7 +363,10 @@ impl Browser {
                 let job = self.inflight.take().unwrap();
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == job.tab && t.pending == Some(job.token)) else { return false; };
                 tab.pending = None;
-                if matches!(job.mode, Mode::Keep) { return true; }
+                if matches!(job.mode, Mode::Keep) {
+                    if self.tab().id == job.tab { self.notice = "Die Seite antwortet nicht, bitte noch einmal versuchen".into(); }
+                    return true;
+                }
                 let page = Page::error(&job.address);
                 match job.mode {
                     Mode::Push => tab.push(page),
@@ -632,6 +635,15 @@ mod tests {
         assert_eq!(b.tab().entry().page.address, "https://example.org/");
         assert!(b.inflight.is_none());
         assert!(!b.poll());
+    }
+    #[test] fn a_click_without_an_answer_keeps_the_page_and_says_so() {
+        let mut b = Browser::new(Page::home());
+        b.tab_mut().pending = Some(7);
+        b.inflight = Some(Inflight { tab: 0, token: 7, address: "https://example.org/".into(),
+            mode: Mode::Keep, deadline: Instant::now() - std::time::Duration::from_secs(1) });
+        assert!(b.poll());
+        assert!(b.notice.contains("antwortet nicht") && b.inflight.is_none());
+        assert_eq!(b.tab().entry().page.address, "marder:home");
     }
     #[test] fn late_result_does_not_cancel_a_new_request() {
         let mut b = Browser::new(Page::home());
