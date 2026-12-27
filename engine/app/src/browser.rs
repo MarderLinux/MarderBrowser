@@ -53,10 +53,21 @@ fn carry(old: &Page, new: &mut Page, values: &mut Values, passwords: &mut Values
         let same = two.fields.iter().filter(|c| c.name == field.name).nth(before)?;
         (same.kind == field.kind && old.password_fields.contains(&id) == new.password_fields.contains(&same.id)).then_some(same.id)
     };
+    let selections: Vec<_> = old.selects.iter().filter_map(|(id, s)| {
+        Some((place(*id)?, s.options.get(s.chosen)?.1.clone()))
+    }).collect();
     for map in [&mut *values, &mut *passwords] { *map = map.drain().filter_map(|(id, v)| Some((place(id)?, v))).collect(); }
     *edit = edit.and_then(place);
     for (id, value) in values.iter() { new.doc.set_field_value(*id, value); }
     for (id, value) in passwords.iter() { new.doc.set_field_value(*id, &"•".repeat(value.chars().count())); }
+    for (id, value) in selections {
+        if let Some(s) = new.selects.get_mut(&id) {
+            if let Some(i) = s.options.iter().position(|(_, v)| *v == value) {
+                s.chosen = i;
+                new.doc.set_field_value(id, &crate::choice_label(&s.options[i].0));
+            }
+        }
+    }
 }
 pub struct Tab { pub id: u64, entries: Vec<Entry>, index: usize, pub pending: Option<u64> }
 impl Tab {
@@ -156,6 +167,7 @@ pub struct Browser {
     pub find_edit: bool,
     pub form_edit: Option<usize>, form_values: Values, passwords: Values,
     pub download_prompt: Option<(String, String)>,
+    pub select_prompt: Option<(usize, usize)>,
     download: Option<mpsc::Receiver<Result<String, String>>>,
     /// How often a part of a page was opened or closed
     folds: u64,
@@ -164,6 +176,34 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn move_choice(&mut self, delta: i32) {
+        if let Some((id, index)) = self.select_prompt {
+            if let Some(s) = self.tab().entry().page.selects.get(&id) {
+                let next = (index as i32 + delta).clamp(0, s.options.len() as i32 - 1) as usize;
+                self.select_prompt = Some((id, next));
+            } else { self.select_prompt = None; }
+        }
+    }
+    pub fn answer_select(&mut self, accept: bool) {
+        let Some((id, index)) = self.select_prompt.take() else { return; };
+        if !accept { return; }
+        if let Some(page) = Arc::get_mut(&mut self.tab_mut().entry_mut().page) {
+            if let Some(s) = page.selects.get_mut(&id) {
+                if let Some((label, _)) = s.options.get(index) {
+                    s.chosen = index;
+                    page.doc.set_field_value(id, &crate::choice_label(label));
+                    self.folds = self.folds.wrapping_add(1 << 32);
+                }
+            }
+        }
+    }
+    fn form_edits(&self, form: &marder_html::Form) -> Vec<(usize, String)> {
+        let page = &self.tab().entry().page;
+        form.fields.iter().enumerate().filter_map(|(i, f)|
+            page.selects.get(&f.id).and_then(|s| s.options.get(s.chosen)).map(|(_, v)| v)
+                .or_else(|| self.passwords.get(&f.id)).or_else(|| self.form_values.get(&f.id))
+                .map(|v| (i, v.clone()))).collect()
+    }
     pub fn password_edit(&self) -> bool {
         self.form_edit.is_some_and(|id| self.tab().entry().page.password_fields.contains(&id))
     }
@@ -206,7 +246,7 @@ impl Browser {
         Self { tabs: vec![Tab::new(0, page)], active: 0, editor: Editor::default(), notice: String::new(),
             form_edit: None, find_edit: false, form_values: Values::new(), passwords: Values::new(), folds: 0,
             next_id: 1, next_token: 1, inflight: None, sender, receiver, late: mpsc::channel(),
-            download_prompt: None, download: None }
+            download_prompt: None, select_prompt: None, download: None }
     }
     /// Forgets what was typed into the page.
     fn leave_fields(&mut self) {
@@ -403,6 +443,10 @@ impl Browser {
     }
     pub fn link(&mut self, href: &str) {
         if let Some(id) = href.strip_prefix("marder:field/").and_then(|v| v.parse::<usize>().ok()) {
+            if let Some(chosen) = self.tab().entry().page.selects.get(&id).map(|s| s.chosen) {
+                if self.form_edit.is_some() { self.save_form_edit(); }
+                self.select_prompt = Some((id, chosen)); return;
+            }
             // Typed text goes back into the page first, or it would be lost
             if self.form_edit.is_some_and(|edit| edit != id) { self.save_form_edit(); }
             if Arc::get_mut(&mut self.tab_mut().entry_mut().page).is_some_and(|page| page.doc.click_box(id)) { self.folds = self.folds.wrapping_add(1 << 32); return; }
@@ -453,8 +497,7 @@ impl Browser {
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
                     self.notice = "Das Formular würde das Passwort in die Adresse schreiben und wird nicht gesendet".into(); return;
                 }
-                let edits: Vec<_> = form.fields.iter().enumerate().filter_map(|(i, f)|
-                    self.passwords.get(&f.id).or_else(|| self.form_values.get(&f.id)).map(|v| (i, v.clone()))).collect();
+                let edits = self.form_edits(&form);
                 if !matches!(form.method.as_str(), "get" | "post") {
                     self.notice = "Diese Art von Formular geht noch nicht".into(); return;
                 }
@@ -511,6 +554,25 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn select_choices_keep_labels_values_and_survive_updates() {
+        let html = "<form><select name=lang><option value=en>English<option value=de selected>Deutsch<option disabled value=x>Aus</select><button>Go</button></form>";
+        let page = || Page::new(html, "https://example.org/".into(), false).unwrap();
+        let mut b = Browser::new(page());
+        let id = *b.tab().entry().page.selects.keys().next().unwrap();
+        assert_eq!(b.tab().entry().page.selects[&id].options.len(), 2);
+        b.link(&format!("marder:field/{id}"));
+        assert_eq!(b.select_prompt, Some((id, 1)));
+        b.move_choice(-1); b.answer_select(false);
+        assert_eq!(b.tab().entry().page.selects[&id].chosen, 1);
+        b.link(&format!("marder:field/{id}"));
+        b.move_choice(-1); b.answer_select(true);
+        let form = b.tab().entry().page.doc.forms().remove(0);
+        assert_eq!(form.get_query(&b.form_edits(&form), None).as_deref(), Some("lang=en"));
+        let old = &b.tab().entry().page;
+        let mut new = page();
+        carry(old, &mut new, &mut Values::new(), &mut Values::new(), &mut None);
+        assert_eq!(new.selects[&id].chosen, 0);
+    }
     #[test] fn typed_text_follows_its_field_and_never_another_one() {
         let page = |html: &str| Page::new(html, "https://example.org/".into(), false).unwrap();
         let old = page("<form method=post action=/a><input name=u><input type=password name=p><button>Go</button></form>");

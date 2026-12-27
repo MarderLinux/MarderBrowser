@@ -594,9 +594,78 @@ struct Page {
     id: u64,
     doc: Document, address: String, base: String, home: bool,
     password_fields: std::collections::HashSet<usize>,
+    selects: HashMap<usize, Select>,
     images: Pictures, dimensions: HashMap<String, (u32, u32)>,
     /// The scripts, as long as they can be asked
     session: std::sync::Mutex<Option<marder_script::Session>>,
+}
+
+struct Select {
+    options: Vec<(String, String)>,
+    chosen: usize,
+}
+
+fn choice_label(label: &str) -> String { format!("{label} ▾") }
+
+fn prepare_selects(nodes: &mut [Node], selects: &mut HashMap<usize, Select>, sources: &mut impl Iterator<Item = Vec<Node>>) {
+    fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        attrs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+    fn text(nodes: &[Node], out: &mut String) {
+        for node in nodes { match node {
+            Node::Text(s) => out.push_str(s),
+            Node::Element { children, .. } => text(children, out),
+        } }
+    }
+    fn options(nodes: &[Node], out: &mut Vec<(String, String)>, chosen: &mut Option<usize>) {
+        for node in nodes {
+            if out.len() >= 256 { break; }
+            if let Node::Element { tag, attrs, children, .. } = node {
+                if attr(attrs, "disabled").is_some() { continue; }
+                if tag == "option" {
+                    let mut label = String::new(); text(children, &mut label);
+                    let label = attr(attrs, "label").unwrap_or(&label).split_whitespace().collect::<Vec<_>>().join(" ");
+                    if attr(attrs, "selected").is_some() { *chosen = Some(out.len()); }
+                    let value = attr(attrs, "value").unwrap_or(&label).to_owned();
+                    out.push((label, value));
+                } else { options(children, out, chosen); }
+            }
+        }
+    }
+    for node in nodes {
+        if let Node::Element { tag, control, attrs, children, .. } = node {
+            if tag == "select" {
+                let source = sources.next();
+                if attr(attrs, "multiple").is_some() { continue; }
+                let mut choices = Vec::new(); let mut chosen = None;
+                if let Some(source) = source { options(&source, &mut choices, &mut chosen); }
+                if !choices.is_empty() && choices.len() < 256 && selects.len() < 1024 {
+                    let chosen = chosen.unwrap_or(0);
+                    let id = usize::MAX - 1 - selects.len();
+                    let name = attr(attrs, "name").unwrap_or("").to_owned();
+                    let disabled = attr(attrs, "disabled").is_some();
+                    *control = Some(marder_html::FormData { id, action: String::new(), method: String::new(),
+                        name, value: choice_label(&choices[chosen].0), kind: if disabled { "disabled" } else { "text" }.into(), node: None });
+                    *tag = "input".into();
+                    attrs.retain(|(n, _)| n != "marder-click");
+                    children.clear();
+                    if !disabled { selects.insert(id, Select { options: choices, chosen }); }
+                    continue;
+                }
+            }
+            prepare_selects(children, selects, sources);
+        }
+    }
+}
+
+fn select_sources(nodes: &[Node], out: &mut Vec<Vec<Node>>) {
+    for node in nodes {
+        if out.len() >= 1024 { break; }
+        if let Node::Element { tag, children, .. } = node {
+            if tag == "select" { out.push(children.clone()); }
+            else if !matches!(tag.as_str(), "script" | "style" | "template") { select_sources(children, out); }
+        }
+    }
 }
 
 fn prepare_passwords(nodes: &mut [Node], fields: &mut std::collections::HashSet<usize>) {
@@ -623,6 +692,14 @@ impl Page {
         let mut doc = marder_html::parse(html).map_err(|e| format!("HTML limit: {e:?}"))?;
         let mut password_fields = std::collections::HashSet::new();
         prepare_passwords(&mut doc.children, &mut password_fields);
+        let mut selects = HashMap::new();
+        if html.as_bytes().windows(7).any(|s| s.eq_ignore_ascii_case(b"<select")) {
+            if let Ok(whole) = marder_html::parse_whole(html) {
+                let mut sources = Vec::new();
+                select_sources(&whole.children, &mut sources);
+                prepare_selects(&mut doc.children, &mut selects, &mut sources.into_iter());
+            }
+        }
         let own = https(&address).ok();
         let base = own.as_ref().map(|own| base_of(&doc.children, own).unwrap_or_else(|| own.clone()));
         let deadline = deadline.min(Instant::now() + PARTS_TIMEOUT);
@@ -671,7 +748,7 @@ impl Page {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base = base.map_or_else(|| address.clone(), Into::into);
-        Ok((Self { id, doc, address, base, home, password_fields, images, dimensions, session: Default::default() }, late))
+        Ok((Self { id, doc, address, base, home, password_fields, selects, images, dimensions, session: Default::default() }, late))
     }
     fn home() -> Self {
         Self::new(&format!("{HOME}{}", bookmarks::home_links()), "marder:home".into(), true).unwrap()
@@ -792,6 +869,28 @@ fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     c.text(font, (x + 16) as f32, (y + 38) as f32, 15, &name, 0xf6e8d8);
     c.text(font, (x + 16) as f32, (y + 58) as f32, 14, &host, 0xf6e8d8);
     c.text(font, (x + 16) as f32, (y + 88) as f32, 14, "Enter: Downloads   Esc: Abbrechen", 0xffc46b);
+}
+fn choice_rect(w: usize, h: usize, count: usize, selected: usize) -> (i32, i32, i32, usize, usize) {
+    let rows = count.min(8).min((h.saturating_sub(84) / 26).max(1));
+    let start = selected.saturating_sub(rows / 2).min(count.saturating_sub(rows));
+    let width = (w as i32 - 24).clamp(1, 460);
+    let height = 68 + rows as i32 * 26;
+    (((w as i32 - width) / 2).max(0), ((h as i32 - height) / 2).max(0), width, rows, start)
+}
+fn choice_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
+    let Some((id, index)) = browser.select_prompt else { return; };
+    let Some(s) = browser.tab().entry().page.selects.get(&id) else { return; };
+    let (x, y, width, rows, start) = choice_rect(scene.width, scene.height, s.options.len(), index);
+    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, scene.height as i32);
+    c.round_rect(x, y, width, 68 + rows as i32 * 26, 12, 0x281a2b, 255);
+    c.text(font, (x + 14) as f32, (y + 8) as f32, 18, "Auswahl", 0xffe6c6);
+    for (row, (label, _)) in s.options.iter().skip(start).take(rows).enumerate() {
+        let top = y + 34 + row as i32 * 26;
+        if start + row == index { c.round_rect(x + 8, top, width - 16, 25, 4, 0x61445c, 255); }
+        let label: String = label.chars().take((width as usize / 10).saturating_sub(4)).collect();
+        c.text(font, (x + 16) as f32, (top + 3) as f32, 15, if label.is_empty() { "(leer)" } else { &label }, 0xf6e8d8);
+    }
+    c.text(font, (x + 14) as f32, (y + 38 + rows as i32 * 26) as f32, 13, "Pfeile: wählen   Enter: OK   Esc: Abbrechen", 0xffc46b);
 }
 impl Scene {
     fn set_zoom(&mut self, zoom: f32) {
@@ -1023,6 +1122,17 @@ fn run() -> Result<(), String> {
             let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
             return snapshot(page, path, false);
         }
+        [flag, file, path] if flag == "--snapshot-choice" => {
+            let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
+            let id = page.selects.keys().max().copied().ok_or("Keine Auswahl auf der Seite")?;
+            let mut browser = Browser::new(page);
+            browser.link(&format!("marder:field/{id}"));
+            let mut scene = Scene::new(1000, 720);
+            let font = font();
+            scene.draw(&mut browser, &font);
+            choice_dialog(&mut scene, &browser, &font);
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
         [flag, file, path] if flag == "--snapshot-file" => {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             return snapshot(page, path, false);
@@ -1142,6 +1252,40 @@ fn run() -> Result<(), String> {
         let ctrl = window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let alt = window.is_key_down(Key::LeftAlt) || window.is_key_down(Key::RightAlt);
         let typed: String = input.borrow_mut().drain(..).collect();
+        if browser.select_prompt.is_some() {
+            let (w, h) = window.get_size();
+            if w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w, h) != (scene.width, scene.height) {
+                let zoom = scene.zoom; scene = Scene::new(w, h); scene.set_zoom(zoom);
+            }
+            if pressed_key(Key::Escape) { browser.answer_select(false); }
+            else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_select(true); }
+            else if window.is_key_pressed(Key::Up, KeyRepeat::Yes) { browser.move_choice(-1); }
+            else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) { browser.move_choice(1); }
+            else if let Some((_, dy)) = window.get_scroll_wheel() {
+                if dy != 0.0 { browser.move_choice(-(dy.signum() as i32)); }
+            }
+            let down = window.get_mouse_down(MouseButton::Left);
+            if down && !pressed {
+                if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Discard) {
+                    if let Some((id, index)) = browser.select_prompt {
+                        if let Some(s) = browser.tab().entry().page.selects.get(&id) {
+                            let (x, y, width, rows, start) = choice_rect(scene.width, scene.height, s.options.len(), index);
+                            let row = (my as i32 - y - 34) / 26;
+                            if mx >= x as f32 && mx < (x + width) as f32 && my >= (y + 34) as f32 && row >= 0 && (row as usize) < rows {
+                                browser.move_choice(start as i32 + row - index as i32);
+                                browser.answer_select(true);
+                            } else { browser.answer_select(false); }
+                        }
+                    }
+                }
+            }
+            pressed = down;
+            scene.draw(&mut browser, &font);
+            choice_dialog(&mut scene, &browser, &font);
+            window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
+            dirty = true;
+            continue;
+        }
         if browser.download_prompt.is_some() {
             if pressed_key(Key::Escape) { browser.answer_download(false); }
             else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_download(true); }

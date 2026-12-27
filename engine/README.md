@@ -34,13 +34,14 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 - JPEG, PNG, WebP, GIF and SVG
 - Scripts, with clicks, promises, `fetch` and custom elements
 - Forms with GET and POST to the same server, text fields, passwords and check boxes, also for scripts
+- Single-choice lists can be opened and selected with the mouse or arrow keys and Enter
 - Tabs, history, bookmarks, cookies for the session
 
 ## What is missing
 
 - `position: fixed` and `sticky`, animations, video and sound
 - Module scripts, workers, canvas and WebGL
-- Choosing from lists without a script, and line breaks in large text fields
+- Multiple-choice lists, script events for changed selections, and line breaks in large text fields
 - Limits for the memory of scripts, and a process of their own for them
 - Saved cookies and passwords
 
@@ -54,6 +55,7 @@ Only HTTPS is loaded, and certificates are always checked. Only HTML can run scr
 | --- | --- |
 | `--snapshot-url URL FILE.png [WIDTH]` | Paints a page into a file |
 | `--snapshot-file PAGE.html FILE.png [WIDTH]` | The same for a local file |
+| `--snapshot-choice PAGE.html FILE.png` | Paints the first single-choice menu open |
 | `--check-url URL`, `--check-file PAGE.html` | Load a page without a window |
 | `--no-scripts` | Turns scripts off |
 
