@@ -930,13 +930,24 @@ fn paint_contents(c: &mut Canvas<'_>, font: &Typeface, page: &Page, browser: &Br
     draw_field_editor(c, font, layout, browser, 0, top);
 }
 
+fn download_rect(w: usize, h: usize) -> (i32, i32, i32) {
+    let width = (w as i32 - 24).min(440).max(1);
+    (((w as i32 - width) / 2), ((h as i32 - 128) / 2).max(0), width)
+}
+
+fn download_button(w: usize, h: usize, mx: f32, my: f32) -> Option<bool> {
+    let (x, y, width) = download_rect(w, h);
+    if my < (y + 88) as f32 || my >= (y + 118) as f32 { return None; }
+    if mx >= (x + 12) as f32 && mx < (x + width / 2) as f32 { Some(true) }
+    else if mx >= (x + width / 2) as f32 && mx < (x + width - 12) as f32 { Some(false) }
+    else { None }
+}
+
 fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     let Some((address, name)) = &browser.download_prompt else { return; };
-    let (w, h) = (scene.width as i32, scene.height as i32);
-    let width = (w - 24).min(440).max(1);
-    let (x, y) = ((w - width) / 2, (h - 120) / 2);
-    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, h);
-    c.round_rect(x, y, width, 120, 12, 0x281a2b, 255);
+    let (x, y, width) = download_rect(scene.width, scene.height);
+    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, scene.height as i32);
+    c.round_rect(x, y, width, 128, 12, 0x281a2b, 255);
     c.text(font, (x + 16) as f32, (y + 10) as f32, 18, "Datei herunterladen?", 0xffe6c6);
     // The end of the name says what kind of file it is
     let (letters, most) = (name.chars().collect::<Vec<_>>(), (width as usize / 10).saturating_sub(3).max(20));
@@ -945,7 +956,10 @@ fn download_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
     let host: String = host.chars().take((width as usize / 10).saturating_sub(3)).collect();
     c.text(font, (x + 16) as f32, (y + 38) as f32, 15, &name, 0xf6e8d8);
     c.text(font, (x + 16) as f32, (y + 58) as f32, 14, &host, 0xf6e8d8);
-    c.text(font, (x + 16) as f32, (y + 88) as f32, 14, "Enter: Downloads   Esc: Abbrechen", 0xffc46b);
+    c.round_rect(x + 12, y + 88, width / 2 - 16, 30, 8, 0x61445c, 255);
+    c.round_rect(x + width / 2 + 4, y + 88, width / 2 - 16, 30, 8, 0x49364c, 255);
+    c.text(font, (x + 20) as f32, (y + 92) as f32, 14, "Laden (Enter)", 0xffc46b);
+    c.text(font, (x + width / 2 + 12) as f32, (y + 92) as f32, 14, "Abbrechen (Esc)", 0xffc46b);
 }
 fn choice_rect(w: usize, h: usize, count: usize, selected: usize) -> (i32, i32, i32, usize, usize) {
     let rows = count.min(8).min((h.saturating_sub(84) / 26).max(1));
@@ -1201,6 +1215,16 @@ fn run() -> Result<(), String> {
             let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
             return snapshot(page, path, false);
         }
+        [flag, path] if flag == "--snapshot-download" => {
+            let page = Page::new("<h1>Download</h1><p>Choose a file to download.</p>", "https://example.org/".into(), false)?;
+            let mut browser = Browser::new(page);
+            browser.request_download("/example.pdf");
+            let mut scene = Scene::new(1000, 720);
+            let font = font();
+            scene.draw(&mut browser, &font);
+            download_dialog(&mut scene, &browser, &font);
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
         [flag, file, path] if flag == "--snapshot-textarea" => {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             let id = page.doc.forms().iter().flat_map(|f| &f.fields).find(|f| f.kind == "textarea")
@@ -1324,7 +1348,7 @@ fn run() -> Result<(), String> {
         if smoke && started.elapsed() > Duration::from_secs(2) { break; }
         let now = Local::now();
         let progress = now.timestamp_millis() / 100;
-        if browser.tab().pending.is_some() && progress != last_progress { dirty = true; }
+        if (browser.tab().pending.is_some() || browser.download_status().is_some()) && progress != last_progress { dirty = true; }
         last_progress = progress;
         if now.timestamp() / 60 != last_minute {
             last_minute = now.timestamp() / 60;
@@ -1383,8 +1407,19 @@ fn run() -> Result<(), String> {
             continue;
         }
         if browser.download_prompt.is_some() {
+            let (w, h) = window.get_size();
+            if w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w, h) != (scene.width, scene.height) {
+                let zoom = scene.zoom; scene = Scene::new(w, h); scene.set_zoom(zoom);
+            }
             if pressed_key(Key::Escape) { browser.answer_download(false); }
             else if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) { browser.answer_download(true); }
+            let down = window.get_mouse_down(MouseButton::Left);
+            if down && !pressed {
+                if let Some((x, y)) = window.get_mouse_pos(MouseMode::Discard) {
+                    if let Some(accept) = download_button(scene.width, scene.height, x, y) { browser.answer_download(accept); }
+                }
+            }
+            pressed = down;
             scene.draw(&mut browser, &font);
             download_dialog(&mut scene, &browser, &font);
             window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
@@ -1576,6 +1611,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn download_buttons_only_accept_clicks_inside_their_row() {
+        let (x, y, width) = super::download_rect(1000, 720);
+        assert_eq!(super::download_button(1000, 720, (x + 20) as f32, (y + 95) as f32), Some(true));
+        assert_eq!(super::download_button(1000, 720, (x + width - 20) as f32, (y + 95) as f32), Some(false));
+        assert_eq!(super::download_button(1000, 720, (x + 20) as f32, (y + 40) as f32), None);
+    }
     #[test] fn document_encodings_follow_bom_header_and_meta() {
         assert_eq!(document_text(b"<meta charset=windows-1252>Gr\xf6\xdfe", None), "<meta charset=windows-1252>Größe");
         assert_eq!(document_text(b"\x80", Some("text/html; charset=ISO-8859-1")), "€");

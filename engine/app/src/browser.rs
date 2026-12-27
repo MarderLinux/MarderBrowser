@@ -208,7 +208,7 @@ pub struct Browser {
     pub download_prompt: Option<(String, String)>,
     pub select_prompt: Option<(usize, usize)>,
     select_draft: Vec<bool>,
-    download: Option<mpsc::Receiver<Result<String, String>>>,
+    download: Option<(mpsc::Receiver<Result<String, String>>, Arc<crate::downloads::Transfer>)>,
     /// How often a part of a page was opened or closed
     folds: u64,
     next_id: u64, next_token: u64, inflight: Option<Inflight>,
@@ -311,14 +311,23 @@ impl Browser {
     pub fn answer_download(&mut self, accept: bool) {
         self.answer_download_with(accept, crate::downloads::save);
     }
+    pub fn download_status(&self) -> Option<String> {
+        let (_, transfer) = self.download.as_ref()?;
+        Some(if transfer.cancelled() { "Download wird abgebrochen …".into() }
+            else { format!("Download: {} KiB", transfer.bytes() / 1024) })
+    }
+    pub fn cancel_download(&self) {
+        if let Some((_, transfer)) = &self.download { transfer.cancel(); }
+    }
     fn answer_download_with<F>(&mut self, accept: bool, save: F)
-    where F: FnOnce(&str, &str) -> Result<String, String> + Send + 'static {
+    where F: FnOnce(&str, &str, &crate::downloads::Transfer) -> Result<String, String> + Send + 'static {
         let Some((address, name)) = self.download_prompt.take() else { return; };
         if !accept { self.notice = "Download abgebrochen".into(); return; }
         let (sender, receiver) = mpsc::channel();
-        self.download = Some(receiver);
+        let transfer = Arc::new(crate::downloads::Transfer::default());
+        self.download = Some((receiver, transfer.clone()));
         self.notice = "Download läuft".into();
-        std::thread::spawn(move || { let _ = sender.send(save(&address, &name)); });
+        std::thread::spawn(move || { let _ = sender.send(save(&address, &name, &transfer)); });
     }
     pub fn bookmark(&mut self) {
         let address = self.tab().entry().page.address.clone();
@@ -473,7 +482,7 @@ impl Browser {
         true
     }
     pub fn poll(&mut self) -> bool {
-        if let Some(result) = self.download.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(result) = self.download.as_ref().and_then(|(rx, _)| rx.try_recv().ok()) {
             self.download = None;
             self.notice = match result { Ok(name) => format!("Gespeichert in Downloads: {name}"), Err(error) => error };
             return true;
@@ -651,7 +660,7 @@ mod tests {
         let mut b = Browser::new(page);
         b.request_download("/");
         assert!(b.download_prompt.is_some());
-        b.answer_download_with(true, move |address, name| crate::downloads::save_to(address, name, &destination));
+        b.answer_download_with(true, move |address, name, transfer| crate::downloads::save_to(address, name, &destination, transfer));
         let deadline = Instant::now() + Duration::from_secs(60);
         while b.download.is_some() && Instant::now() < deadline {
             b.poll(); std::thread::sleep(Duration::from_millis(20));
@@ -782,6 +791,27 @@ mod tests {
         assert!(browser.download_prompt.is_none() && browser.download.is_none());
         browser.request_download("file:///private");
         assert!(browser.download_prompt.is_none());
+    }
+    #[test] fn active_download_can_be_cancelled_from_the_toolbar() {
+        let page = Page::new("<p>Page</p>", "https://example.org/".into(), false).unwrap();
+        let mut browser = Browser::new(page);
+        let (release, wait) = mpsc::channel();
+        browser.request_download("/file.txt");
+        browser.answer_download_with(true, move |_, _, transfer| {
+            wait.recv().unwrap();
+            if transfer.cancelled() { Err("Download abgebrochen".into()) } else { Ok("file.txt".into()) }
+        });
+        assert!(browser.download_status().is_some());
+        assert!(crate::chrome::click(&mut browser, 30, 103, 1000));
+        assert!(browser.download_status().unwrap().contains("abgebrochen"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while browser.download.is_some() && Instant::now() < deadline {
+            browser.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(browser.download.is_none());
+        assert_eq!(browser.notice, "Download abgebrochen");
     }
     #[test] fn form_fields_edit_and_reject_cross_origin_submission() {
         let page = Page::new("<form action='https://other.example/search'><input name='q'><button>Go</button></form>",

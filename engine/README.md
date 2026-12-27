@@ -32,6 +32,10 @@ Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a 
 
 A middle click opens a link in a new tab, a right click downloads it. Downloads never replace a file that is already there. The shield next to the address shows how many hosts of advertising and tracking were blocked, a click turns it off for this page.
 
+Downloads ask for confirmation. The toolbar shows the amount received and offers
+cancel. Cancellation is checked between reads, so a stalled connection can delay it.
+Interrupted downloads are removed and cannot yet be resumed.
+
 ## What works
 
 - Block, inline, flex, grid, table and floating layout, media queries, variables, gradients and round corners
@@ -63,6 +67,7 @@ Only HTTPS is loaded, and certificates are always checked. Only HTML can run scr
 | `--snapshot-file PAGE.html FILE.png [WIDTH]` | The same for a local file |
 | `--snapshot-choice PAGE.html FILE.png` | Paints the first single-choice menu open |
 | `--snapshot-textarea PAGE.html FILE.png` | Paints the text area editor open |
+| `--snapshot-download FILE.png` | Paints the download confirmation |
 | `--check-url URL`, `--check-file PAGE.html` | Load a page without a window |
 | `--no-scripts` | Turns scripts off |
 
