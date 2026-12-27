@@ -650,6 +650,85 @@ impl Browser {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[cfg(windows)]
+    #[allow(deprecated)]
+    #[test] fn password_form_reaches_a_verified_local_https_server() {
+        use std::{io::{BufRead, Read, Write}, process::Command};
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("../tests/login-certificate.ps1")])
+            .output().expect("Create an in-memory test certificate");
+        assert!(output.status.success(), "Certificate generation failed: {}", String::from_utf8_lossy(&output.stderr));
+        let line = String::from_utf8(output.stdout).unwrap();
+        let (cert, key) = line.trim().split_once(':').expect("Read local certificate");
+        let decode = |hex: &str| -> Vec<u8> { (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect() };
+        let cert = ureq::rustls::pki_types::CertificateDer::from(decode(cert));
+        let key = ureq::rustls::pki_types::PrivatePkcs8KeyDer::from(decode(key)).into();
+        let mut roots = ureq::rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let provider = Arc::new(ureq::rustls::crypto::ring::default_provider());
+        let server_config = ureq::rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert], key).unwrap();
+        let tls = ureq::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let agent = ureq::AgentBuilder::new().tls_config(Arc::new(tls)).try_proxy_from_env(false)
+            .resolver(crate::resolve).redirects(0).build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let socket = loop {
+                if let Ok((socket, _)) = listener.accept() { break socket; }
+                assert!(Instant::now() < deadline, "No test connection");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let connection = ureq::rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
+            let mut stream = ureq::rustls::StreamOwned::new(connection, socket);
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "POST /login HTTP/1.1");
+            let mut length = 0;
+            let mut content_type = false;
+            loop {
+                line.clear(); reader.read_line(&mut line).unwrap();
+                if line == "\r\n" { break; }
+                let lower = line.to_ascii_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length:") { length = n.trim().parse::<usize>().unwrap(); }
+                if let Some(v) = lower.strip_prefix("content-type:") { content_type = v.trim() == "application/x-www-form-urlencoded"; }
+            }
+            assert!(length <= 8192);
+            let mut body = vec![0; length]; reader.read_exact(&mut body).unwrap();
+            assert!(content_type);
+            assert_eq!(body, b"user=test-user&password=test-pass");
+            drop(reader);
+            let html = "<title>Login accepted</title><h1>Login accepted</h1>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).unwrap();
+            stream.flush().unwrap();
+        });
+        let address = format!("https://localhost:{port}/login");
+        let page = Page::new("<form method=post action=/login><input name=user><input type=password name=password><button>Go</button></form>",
+            address.clone(), false).unwrap();
+        let fields = page.doc.forms()[0].fields.clone();
+        let mut browser = Browser::new(page);
+        for (field, value) in fields.iter().zip(["test-user", "test-pass"]) {
+            browser.form_control(field.id);
+            browser.editor.insert(value);
+            assert!(browser.save_form_edit());
+        }
+        assert!(!browser.form_values.values().any(|v| v == "test-pass"));
+        let form = browser.tab().entry().page.doc.forms().remove(0);
+        let body = browser.form_query(&form, 2).unwrap();
+        let (target, _) = form_target(&address, &form.action, &form.method, body.clone()).unwrap();
+        let (result, _) = crate::post_page_using(target.as_str(), &body, &agent).unwrap();
+        assert_eq!(result.title(), "Login accepted");
+        assert_eq!(result.address, address);
+        server.join().unwrap();
+    }
     #[test] #[ignore = "Requires HTTPS access to example.org and a project-local test directory"]
     fn live_https_download() {
         let parent = std::path::PathBuf::from(std::env::var_os("MARDER_DOWNLOAD_TEST_DIR").expect("Set the project-local test directory"));

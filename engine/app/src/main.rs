@@ -246,11 +246,15 @@ fn load_url(address: &str) -> Result<Page, String> {
 
 /// Submit a bounded form to its own HTTPS origin. Never replay a POST on redirect.
 fn post_page(address: &str, body: &str) -> Result<Done, String> {
+    post_page_using(address, body, http_agent())
+}
+
+fn post_page_using(address: &str, body: &str, agent: &ureq::Agent) -> Result<Done, String> {
     let url = https(address)?;
     if body.len() > 8192 { return Err("Form is too large".into()); }
     let deadline = Instant::now() + LOAD_TIMEOUT;
     let cookie = cookie_jar().lock().ok().and_then(|mut j| j.header(&url));
-    let mut request = http_agent().post(url.as_str()).timeout(remaining(deadline)?)
+    let mut request = agent.post(url.as_str()).timeout(remaining(deadline)?)
         .set("Content-Type", "application/x-www-form-urlencoded");
     if let Some(cookie) = cookie { request = request.set("Cookie", &cookie); }
     let response = match request.send_string(body) {

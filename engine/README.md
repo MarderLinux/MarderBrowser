@@ -17,6 +17,10 @@ The optional HTTPS download test contacts example.org. Set
 `MARDER_DOWNLOAD_TEST_DIR` to an existing project-local build directory and run
 `cargo test -p marder-browser browser::tests::live_https_download -- --ignored --exact --test-threads=1`.
 
+On Windows, the password form test creates a temporary certificate in memory
+with PowerShell and verifies a local HTTPS POST. It uses synthetic credentials
+and a test-only trust store. The normal browser trust store is unchanged.
+
 Linux needs X11 or Xwayland. On Windows, `run-windows.ps1` does the same with a portable toolchain, see [below](#windows).
 
 | Key | What it does |
