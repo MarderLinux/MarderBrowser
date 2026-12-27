@@ -39,6 +39,8 @@ A middle click opens a link in a new tab, a right click downloads it. Downloads 
 Downloads ask for confirmation. The toolbar shows the amount received and offers
 pause, resume and cancel. These controls are checked between reads, so a stalled
 connection can delay them.
+The completed file is created without replacing an existing file. On file
+systems without hard links, the browser copies it to a new file.
 An interrupted download is retried once while the browser is running if the
 server supplies a length and a strong ETag. The remaining range and ETag must
 match. Failed or cancelled downloads are removed. Restarting the browser cannot

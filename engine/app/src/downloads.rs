@@ -97,6 +97,27 @@ pub fn save(address: &str, name: &str, transfer: &Transfer) -> Result<String, St
     save_to(address, name, &folder, transfer)
 }
 
+fn copy_new(part: &Path, path: &Path, transfer: &Transfer) -> std::io::Result<()> {
+    let mut input = fs::File::open(part)?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let result = (|| {
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            if !transfer.ready() { return Err(std::io::Error::other("Download abgebrochen")); }
+            let n = input.read(&mut buffer)?;
+            if n == 0 { return output.flush(); }
+            output.write_all(&buffer[..n])?;
+        }
+    })();
+    drop(output);
+    if result.is_err() { let _ = fs::remove_file(path); }
+    result
+}
+
+fn publish(part: &Path, path: &Path, transfer: &Transfer) -> std::io::Result<()> {
+    fs::hard_link(part, path).or_else(|_| copy_new(part, path, transfer))
+}
+
 pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Transfer) -> Result<String, String> {
     if transfer.cancelled() { return Err("Download abgebrochen".into()); }
     let url = crate::https(address)?;
@@ -110,10 +131,9 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
     if total.is_some_and(|n| n > MAX_FILE) { return Err("Die Datei ist zu groß".into()); }
     let tag = response.header("ETag").filter(|v| strong_tag(v)).map(str::to_owned);
     let (path, part) = (folder.join(name), folder.join(format!("{name}.part")));
-    let create = |path: &Path| fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_| "Die Datei gibt es schon");
-    // The empty file keeps the name free until the download is complete
-    create(&path)?;
-    let mut file = match create(&part) { Ok(file) => file, Err(e) => { let _ = fs::remove_file(&path); return Err(e.into()); } };
+    if path.exists() { return Err("Die Datei gibt es schon".into()); }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part)
+        .map_err(|_| "Die Teildatei konnte nicht angelegt werden")?;
     let copied = (|| {
         let first = copy_file(response.into_reader(), &mut file, transfer, total.unwrap_or(MAX_FILE));
         let offset = transfer.bytes();
@@ -130,16 +150,42 @@ pub(super) fn save_to(address: &str, name: &str, folder: &Path, transfer: &Trans
     drop(file);
     let done = match copied {
         Ok(()) if transfer.cancelled() => Err("Download abgebrochen"),
-        Ok(()) => fs::rename(&part, &path).map_err(|_| "Die Datei konnte nicht gespeichert werden"),
+        Ok(()) => publish(&part, &path, transfer).map_err(|_| if transfer.cancelled() { "Download abgebrochen" } else { "Die Datei konnte nicht gespeichert werden" }),
         Err(error) => Err(error),
     };
-    if let Err(e) = done { let _ = fs::remove_file(&part); let _ = fs::remove_file(&path); return Err(e.into()); }
+    let _ = fs::remove_file(&part);
+    if let Err(e) = done { return Err(e.into()); }
     Ok(match from.host_str() { Some(host) if from.host_str() != url.host_str() => format!("{name} (von {host})"), _ => name.into() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn publishing_never_replaces_an_existing_file() {
+        struct Folder(PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                for name in ["file.part", "file", "copy"] { let _ = fs::remove_file(self.0.join(name)); }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(".download-test-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let folder = Folder(folder);
+        let (part, file, copy) = (folder.0.join("file.part"), folder.0.join("file"), folder.0.join("copy"));
+        fs::write(&part, b"new").unwrap();
+        fs::write(&file, b"existing").unwrap();
+        let transfer = Transfer::default();
+        assert!(publish(&part, &file, &transfer).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"existing");
+        copy_new(&part, &copy, &transfer).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"new");
+        fs::remove_file(&copy).unwrap();
+        transfer.cancel();
+        assert!(copy_new(&part, &copy, &transfer).is_err());
+        assert!(!copy.exists());
+        assert_eq!(fs::read(&part).unwrap(), b"new");
+    }
     #[test] fn paused_copies_wake_on_resume_and_cancel() {
         use std::{sync::{mpsc, Arc}, time::Duration};
         for cancel in [false, true] {
