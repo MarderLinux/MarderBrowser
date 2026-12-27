@@ -1,4 +1,4 @@
-use std::{env, fs, io::Read, path::PathBuf};
+use std::{env, fs, io::Read, path::{Path, PathBuf}};
 use url::Url;
 
 /// Letters that nobody sees, some of them turn the order of the others around.
@@ -24,13 +24,18 @@ fn folder() -> Option<PathBuf> {
 const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn save(address: &str, name: &str) -> Result<String, String> {
+    let folder = folder().filter(|p| p.is_dir()).ok_or("Der Ordner Downloads fehlt")?;
+    save_to(address, name, &folder)
+}
+
+pub(super) fn save_to(address: &str, name: &str, folder: &Path) -> Result<String, String> {
     let url = crate::https(address)?;
     if filename(&url) != name { return Err("Ungültiger Dateiname".into()); }
-    let folder = folder().filter(|p| p.is_dir()).ok_or("Der Ordner Downloads fehlt")?;
+    if !folder.is_dir() { return Err("Der Ordner Downloads fehlt".into()); }
     let (response, from) = crate::open(url.as_str(), crate::Want::File, std::time::Instant::now() + std::time::Duration::from_secs(3600)).map_err(|_| "Der Server antwortet nicht")?;
     if response.status() >= 400 { return Err(format!("Der Server meldet Fehler {}", response.status())); }
     let (path, part) = (folder.join(name), folder.join(format!("{name}.part")));
-    let create = |path: &PathBuf| fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_| "Die Datei gibt es schon");
+    let create = |path: &Path| fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_| "Die Datei gibt es schon");
     // The empty file keeps the name free until the download is complete
     create(&path)?;
     let mut file = match create(&part) { Ok(file) => file, Err(e) => { let _ = fs::remove_file(&path); return Err(e.into()); } };

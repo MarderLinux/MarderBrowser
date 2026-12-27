@@ -309,12 +309,16 @@ impl Browser {
         self.download_prompt = Some((target.to_string(), crate::downloads::filename(&target)));
     }
     pub fn answer_download(&mut self, accept: bool) {
+        self.answer_download_with(accept, crate::downloads::save);
+    }
+    fn answer_download_with<F>(&mut self, accept: bool, save: F)
+    where F: FnOnce(&str, &str) -> Result<String, String> + Send + 'static {
         let Some((address, name)) = self.download_prompt.take() else { return; };
         if !accept { self.notice = "Download abgebrochen".into(); return; }
         let (sender, receiver) = mpsc::channel();
         self.download = Some(receiver);
         self.notice = "Download läuft".into();
-        std::thread::spawn(move || { let _ = sender.send(crate::downloads::save(&address, &name)); });
+        std::thread::spawn(move || { let _ = sender.send(save(&address, &name)); });
     }
     pub fn bookmark(&mut self) {
         let address = self.tab().entry().page.address.clone();
@@ -636,6 +640,30 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    #[test] #[ignore = "Requires HTTPS access to example.org and a project-local test directory"]
+    fn live_https_download() {
+        let parent = std::path::PathBuf::from(std::env::var_os("MARDER_DOWNLOAD_TEST_DIR").expect("Set the project-local test directory"));
+        let folder = parent.join(format!("download-test-{}", std::process::id()));
+        std::fs::create_dir(&folder).expect("Create an unused test directory");
+        let destination = folder.clone();
+        let page = Page::new("<p>Test</p>", "https://example.org/".into(), false).unwrap();
+        let mut b = Browser::new(page);
+        b.request_download("/");
+        assert!(b.download_prompt.is_some());
+        b.answer_download_with(true, move |address, name| crate::downloads::save_to(address, name, &destination));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while b.download.is_some() && Instant::now() < deadline {
+            b.poll(); std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.download.is_none(), "Download timed out; test directory retained");
+        let body = std::fs::read(folder.join("download.bin"));
+        let _ = std::fs::remove_file(folder.join("download.bin"));
+        let _ = std::fs::remove_file(folder.join("download.bin.part"));
+        let _ = std::fs::remove_dir(&folder);
+        assert!(b.notice.starts_with("Gespeichert in Downloads:"), "{}", b.notice);
+        assert!(String::from_utf8_lossy(&body.unwrap()).contains("Example Domain"));
+    }
     #[test] fn textarea_keeps_line_breaks_and_encodes_them_for_forms() {
         let page = Page::new("<form><textarea name=note>Erste</textarea><button name=go value=1>Go</button></form>",
             "https://example.org/".into(), false).unwrap();
