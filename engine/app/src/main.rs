@@ -829,7 +829,7 @@ struct Scene {
 }
 fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, browser: &Browser, x: i32, y: i32) {
     let Some(id) = browser.form_edit else { return; };
-    if !browser.editor.focused { return; }
+    if !browser.editor.focused || browser.multiline_edit() { return; }
     let target = format!("marder:field/{id}");
     let Some(run) = layout.runs.iter().find(|r| r.href.as_deref() == Some(target.as_str())) else { return; };
     let left = x + run.x as i32;
@@ -844,6 +844,74 @@ fn draw_field_editor(c: &mut Canvas<'_>, font: &Typeface, layout: &Layout, brows
     let before = if browser.password_edit() { "•".repeat(browser.editor.before_caret().chars().count()) } else { browser.editor.before_caret() };
     let caret = left + font.measure(&before, run.size) as i32;
     if caret < left + width - 8 { c.round_rect(caret, top, 2, run.size as i32 + 3, 0, 0xffc46b, 255); }
+}
+
+fn field_lines(value: &str, font: &Typeface, width: f32) -> Vec<(usize, String)> {
+    let mut lines = vec![(0, String::new())];
+    for (i, ch) in value.chars().enumerate() {
+        if ch == '\n' { lines.push((i + 1, String::new())); continue; }
+        let line = &mut lines.last_mut().unwrap().1;
+        let mut next = line.clone(); next.push(ch);
+        if !line.is_empty() && font.measure(&next, 16) > width {
+            lines.push((i, ch.to_string()));
+        } else { line.push(ch); }
+    }
+    lines
+}
+fn field_rect(w: usize, h: usize) -> (i32, i32, i32, i32, usize) {
+    let width = (w as i32 - 24).clamp(1, 560);
+    let height = (h as i32 - 24).clamp(1, 270);
+    let rows = ((height - 76) / 22).max(1) as usize;
+    (((w as i32 - width) / 2).max(0), ((h as i32 - height) / 2).max(0), width, height, rows)
+}
+fn field_view(browser: &Browser, font: &Typeface, width: i32, rows: usize) -> (Vec<(usize, String)>, usize, usize) {
+    let lines = field_lines(&browser.editor.value(), font, (width - 40).max(1) as f32);
+    let caret = browser.editor.caret_position();
+    let line = lines.iter().rposition(|(start, _)| *start <= caret).unwrap_or(0);
+    let first = line.saturating_sub(rows - 1).min(lines.len().saturating_sub(rows));
+    (lines, line, first)
+}
+fn field_dialog(scene: &mut Scene, browser: &Browser, font: &Typeface) {
+    if !browser.multiline_edit() || !browser.editor.focused { return; }
+    let (x, y, width, height, rows) = field_rect(scene.width, scene.height);
+    let (lines, caret_line, first) = field_view(browser, font, width, rows);
+    let caret = browser.editor.caret_position();
+    let selected = browser.editor.selection_range();
+    let mut c = Canvas::new(&mut scene.pixels, scene.width, scene.height, 0, scene.height as i32);
+    c.round_rect(x, y, width, height, 12, 0x281a2b, 255);
+    c.text(font, (x + 16) as f32, (y + 8) as f32, 18, "Text bearbeiten", 0xffe6c6);
+    for (row, (start, line)) in lines.iter().enumerate().skip(first).take(rows) {
+        let top = y + 34 + (row - first) as i32 * 22;
+        let chars: Vec<char> = line.chars().collect();
+        let left = selected.start.saturating_sub(*start).min(chars.len());
+        let right = selected.end.saturating_sub(*start).min(chars.len());
+        let measure = |n: usize| font.measure(&chars[..n].iter().collect::<String>(), 16) as i32;
+        if right > left { c.round_rect(x + 16 + measure(left), top, measure(right) - measure(left), 20, 2, 0x996c8d, 255); }
+        c.text(font, (x + 16) as f32, top as f32, 16, line, 0xf6e8d8);
+        if row == caret_line {
+            let pos = caret.saturating_sub(*start).min(chars.len());
+            c.round_rect(x + 16 + measure(pos), top, 2, 19, 0, 0xffc46b, 255);
+        }
+    }
+    c.text(font, (x + 16) as f32, (y + height - 27) as f32, 13, "Enter: neue Zeile   Strg+Enter: übernehmen   Esc: verwerfen", 0xffc46b);
+}
+fn field_click(scene: &Scene, browser: &mut Browser, font: &Typeface, mx: f32, my: f32) -> bool {
+    let (x, y, width, height, rows) = field_rect(scene.width, scene.height);
+    if mx < x as f32 || mx >= (x + width) as f32 || my < y as f32 || my >= (y + height) as f32 { return false; }
+    let (lines, _, first) = field_view(browser, font, width, rows);
+    let row = ((my as i32 - y - 34) / 22).clamp(0, rows as i32 - 1) as usize;
+    if let Some((start, line)) = lines.get(first + row) {
+        let mut prefix = String::new(); let mut pos = 0;
+        for ch in line.chars() {
+            let before = font.measure(&prefix, 16);
+            prefix.push(ch);
+            let after = font.measure(&prefix, 16);
+            if (mx - (x + 16) as f32) < (before + after) / 2.0 { break; }
+            pos += 1;
+        }
+        browser.editor.set_caret(start + pos);
+    }
+    true
 }
 
 fn paint_contents(c: &mut Canvas<'_>, font: &Typeface, page: &Page, browser: &Browser, layout: &Layout,
@@ -1133,6 +1201,18 @@ fn run() -> Result<(), String> {
             let page = Page::new(include_str!("../../example.html"), "marder:css-demo".into(), false)?;
             return snapshot(page, path, false);
         }
+        [flag, file, path] if flag == "--snapshot-textarea" => {
+            let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
+            let id = page.doc.forms().iter().flat_map(|f| &f.fields).find(|f| f.kind == "textarea")
+                .map(|f| f.id).ok_or("Kein Textfeld auf der Seite")?;
+            let mut browser = Browser::new(page);
+            browser.link(&format!("marder:field/{id}"));
+            let mut scene = Scene::new(1000, 720);
+            let font = font();
+            scene.draw(&mut browser, &font);
+            field_dialog(&mut scene, &browser, &font);
+            return scene.snapshot(Path::new(path)).map_err(|e| e.to_string());
+        }
         [flag, file, path] if flag == "--snapshot-choice" => {
             let page = Page::new(&read_file(Path::new(file))?, file.clone(), false)?;
             let id = page.selects.keys().max().copied().ok_or("Keine Auswahl auf der Seite")?;
@@ -1332,7 +1412,9 @@ fn run() -> Result<(), String> {
         else if pressed_key(Key::F5) || (ctrl && pressed_key(Key::R)) { browser.reload(); dirty = true; }
         else if browser.editor.focused {
             if pressed_key(Key::Enter) || pressed_key(Key::NumPadEnter) {
-                if browser.find_edit {
+                if browser.multiline_edit() {
+                    if ctrl { browser.save_form_edit(); } else { browser.editor.insert_text("\n", true); }
+                } else if browser.find_edit {
                     let query = browser.editor.value(); browser.find_edit = false; browser.editor.focused = false;
                     scene.find(&query, &mut browser);
                 } else if !browser.enter_form() {
@@ -1351,14 +1433,16 @@ fn run() -> Result<(), String> {
             } else if ctrl && pressed_key(Key::V) {
                 if clipboard.is_none() { clipboard = arboard::Clipboard::new().ok(); }
                 if let Some(clipboard) = clipboard.as_mut() {
-                    if let Ok(value) = clipboard.get_text() { browser.editor.insert(&value); dirty = true; }
+                    if let Ok(value) = clipboard.get_text() { browser.editor.insert_text(&value, browser.multiline_edit()); dirty = true; }
                 }
             } else if window.is_key_pressed(Key::Backspace, KeyRepeat::Yes) { browser.editor.backspace(); dirty = true; }
             else if window.is_key_pressed(Key::Delete, KeyRepeat::Yes) { browser.editor.delete(); dirty = true; }
             else if window.is_key_pressed(Key::Left, KeyRepeat::Yes) { browser.editor.move_to(-1); dirty = true; }
             else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) { browser.editor.move_to(1); dirty = true; }
-            else if pressed_key(Key::Home) { browser.editor.move_to(-2); dirty = true; }
-            else if pressed_key(Key::End) { browser.editor.move_to(2); dirty = true; }
+            else if window.is_key_pressed(Key::Up, KeyRepeat::Yes) && browser.multiline_edit() { browser.editor.line_move(-1); dirty = true; }
+            else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) && browser.multiline_edit() { browser.editor.line_move(1); dirty = true; }
+            else if pressed_key(Key::Home) { if browser.multiline_edit() && !ctrl { browser.editor.line_move(-2); } else { browser.editor.move_to(-2); } dirty = true; }
+            else if pressed_key(Key::End) { if browser.multiline_edit() && !ctrl { browser.editor.line_move(2); } else { browser.editor.move_to(2); } dirty = true; }
             else if !ctrl && !alt && !typed.is_empty() { browser.editor.insert(&typed); dirty = true; }
         } else {
             if ctrl && pressed_key(Key::A) && !scene.layout.runs.is_empty() {
@@ -1411,6 +1495,15 @@ fn run() -> Result<(), String> {
         let down = window.get_mouse_down(MouseButton::Left);
         let home = browser.tab().entry().page.home;
         let mouse = window.get_mouse_pos(MouseMode::Discard);
+        if down && !pressed && browser.multiline_edit() {
+            if let Some((x, y)) = mouse {
+                if !field_click(&scene, &mut browser, &font, x, y) { browser.save_form_edit(); }
+                pressed = true;
+                scene.draw(&mut browser, &font); field_dialog(&mut scene, &browser, &font);
+                window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
+                dirty = true; continue;
+            }
+        }
         if down && !home && !dragging {
             if let Some((x, y)) = mouse {
                 if !pressed && scene.link_at(x, y, false).is_none() {
@@ -1471,7 +1564,7 @@ fn run() -> Result<(), String> {
             }
         }
         pressed = down;
-        if dirty { scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); dirty = false; }
+        if dirty { scene.draw(&mut browser, &font); download_dialog(&mut scene, &browser, &font); field_dialog(&mut scene, &browser, &font); dirty = false; }
         window.update_with_buffer(&scene.pixels, scene.width, scene.height).map_err(|e| e.to_string())?;
     }
     Ok(())

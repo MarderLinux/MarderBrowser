@@ -39,6 +39,9 @@ pub struct Entry { pub page: Arc<Page>, pub scroll: f32 }
 impl Entry { fn new(page: Page) -> Self { Self { page: Arc::new(page), scroll: 0.0 } } }
 
 type Values = std::collections::HashMap<usize, String>;
+fn form_lines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")
+}
 /// Gives what was typed to the same fields of the changed page. They are known by their form and their name,
 /// because the numbers are new.
 fn carry(old: &Page, new: &mut Page, values: &mut Values, passwords: &mut Values, edit: &mut Option<usize>) {
@@ -146,10 +149,38 @@ impl Editor {
         true
     }
     pub fn insert(&mut self, text: &str) {
+        self.insert_text(text, false);
+    }
+    pub fn insert_text(&mut self, text: &str, multiline: bool) {
         self.erase_selection();
-        for c in text.chars().filter(|c| !c.is_control()).take(2048 - self.chars.len()) {
+        let text = if multiline { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.to_owned() };
+        for c in text.chars().filter(|c| !c.is_control() || (multiline && *c == '\n')).take(2048 - self.chars.len()) {
             self.chars.insert(self.caret, c); self.caret += 1;
         }
+        self.anchor = self.caret;
+    }
+    pub fn caret_position(&self) -> usize { self.caret }
+    pub fn selection_range(&self) -> std::ops::Range<usize> { self.caret.min(self.anchor)..self.caret.max(self.anchor) }
+    pub fn set_caret(&mut self, position: usize) {
+        self.caret = position.min(self.chars.len()); self.anchor = self.caret;
+    }
+    pub fn line_move(&mut self, direction: i32) {
+        let start = self.chars[..self.caret].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+        let end = self.chars[self.caret..].iter().position(|c| *c == '\n').map_or(self.chars.len(), |i| self.caret + i);
+        let column = self.caret - start;
+        self.caret = match direction {
+            -2 => start,
+            2 => end,
+            -1 if start > 0 => {
+                let prev = self.chars[..start - 1].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                (prev + column).min(start - 1)
+            }
+            1 if end < self.chars.len() => {
+                let next_end = self.chars[end + 1..].iter().position(|c| *c == '\n').map_or(self.chars.len(), |i| end + 1 + i);
+                (end + 1 + column).min(next_end)
+            }
+            _ => self.caret,
+        };
         self.anchor = self.caret;
     }
     pub fn backspace(&mut self) {
@@ -185,6 +216,10 @@ pub struct Browser {
     late: (mpsc::Sender<Late>, mpsc::Receiver<Late>),
 }
 impl Browser {
+    pub fn multiline_edit(&self) -> bool {
+        self.form_edit.is_some_and(|id| self.tab().entry().page.doc.forms().iter()
+            .flat_map(|f| &f.fields).any(|f| f.id == id && f.kind == "textarea"))
+    }
     pub fn multiple_prompt(&self) -> bool {
         self.select_prompt.and_then(|(id, _)| self.tab().entry().page.selects.get(&id)).is_some_and(|s| s.multiple)
     }
@@ -226,7 +261,7 @@ impl Browser {
         form.fields.iter().enumerate().filter_map(|(i, f)|
             page.selects.get(&f.id).and_then(|s| s.options.get(s.chosen)).map(|(_, v)| v)
                 .or_else(|| self.passwords.get(&f.id)).or_else(|| self.form_values.get(&f.id))
-                .map(|v| (i, v.clone()))).collect()
+                .map(|v| (i, if f.kind == "textarea" { form_lines(v) } else { v.clone() }))).collect()
     }
     fn form_query(&self, form: &marder_html::Form, submit: usize) -> Option<String> {
         let submit_id = form.fields.get(submit)?.id;
@@ -243,7 +278,11 @@ impl Browser {
                         encoded.fields.push(item);
                     }
                 }
-            } else { encoded.fields.push(field.clone()); }
+            } else {
+                let mut field = field.clone();
+                if field.kind == "textarea" { field.value = form_lines(&field.value); }
+                encoded.fields.push(field);
+            }
         }
         let submit = encoded.fields.iter().position(|f| f.id == submit_id);
         encoded.get_query(&self.form_edits(&encoded), submit)
@@ -536,7 +575,8 @@ impl Browser {
                 let value = if self.tab().entry().page.password_fields.contains(&id) { self.passwords.get(&id).cloned().unwrap_or_default() }
                     else { self.form_values.get(&id).unwrap_or(&field.value).clone() };
                 self.form_edit = Some(id); self.editor.focus(&value);
-                self.notice = "Feld bearbeiten, Enter zum Absenden".into();
+                if field.kind == "textarea" { self.editor.move_to(2); }
+                self.notice = if field.kind == "textarea" { "Strg+Enter übernimmt den Text" } else { "Feld bearbeiten, Enter zum Absenden" }.into();
             }
             "submit" => {
                 if form.method != "post" && form.fields.iter().any(|f| self.tab().entry().page.password_fields.contains(&f.id)) {
@@ -596,6 +636,22 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn textarea_keeps_line_breaks_and_encodes_them_for_forms() {
+        let page = Page::new("<form><textarea name=note>Erste</textarea><button name=go value=1>Go</button></form>",
+            "https://example.org/".into(), false).unwrap();
+        let fields = page.doc.forms()[0].fields.clone();
+        let mut b = Browser::new(page);
+        b.form_control(fields[0].id);
+        assert!(b.multiline_edit());
+        b.editor.insert_text("\r\nZweite\nDritte", true);
+        b.editor.line_move(-1);
+        assert_eq!(b.editor.before_caret(), "Erste\nZweite");
+        b.editor.line_move(-2);
+        b.editor.insert("!");
+        assert!(b.save_form_edit());
+        let form = b.tab().entry().page.doc.forms().remove(0);
+        assert_eq!(b.form_query(&form, 1).as_deref(), Some("note=Erste%0D%0A%21Zweite%0D%0ADritte&go=1"));
+    }
     #[test] fn multiple_choices_commit_cancel_and_send_each_value() {
         let html = "<form><select name=lang multiple><option value=en selected>English<option value=de>Deutsch<option value=fr selected>Français</select><button name=go value=1>Go</button></form>";
         let page = || Page::new(html, "https://example.org/".into(), false).unwrap();
